@@ -1,0 +1,17 @@
+[workspace]
+members = ["src-core", "src-gui"]
+resolver = "2"
+
+[workspace.package]
+version = "2026.12.13"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

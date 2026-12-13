@@ -1,0 +1,43 @@
+# QuteBee-Debug PC-9801VX configuration template.
+# Copy to config.toml and fill in your local ROM/disk paths (relative to config.toml or absolute).
+
+[machine]
+clock_mhz = 10.0
+
+[machine.pc98]
+# bios_rom = "./roms98/bios.rom"
+# itf_rom = "./roms98/itf.rom"
+# font_rom = "./roms98/font.rom"
+# sound_rom = "./roms98/sound.rom"
+# sasi_rom = "./roms98/sasi.rom"
+# fd0 = "./disks/boot.fdi"
+# fd1 = ""
+# hd0 = ""
+# hd1 = ""
+# midi_sf2 = ""
+cpu = "v30"
+ext_mem_kb = 0
+mem_hole_15m = false
+fd0_write_protect = false
+fd1_write_protect = false
+enable_sound86 = true
+sound86_irq = 12
+sound86_adpcm = false
+enable_mpu98ii = true
+mpu98ii_port = 0xE0D0
+mpu98ii_irq = 6
+io_wait_enabled = true
+pit_clock_8mhz = false
+
+[machine.pc98.volume]
+master = 1.0
+opna = 1.0
+pcm86 = 1.0
+beep = 1.0
+midi = 1.0
+
+[ui]
+language = "eng"
+mouse_sensitivity = 0.55
+mouse_input_mode = "auto"
+soft_keyboard_physical_input = false

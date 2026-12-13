@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- QuteBee character only (for 64x64 / 32x32 icons) -->
+  <defs>
+    <clipPath id="beeBodyClipSolo">
+      <ellipse cx="0" cy="0" rx="34" ry="24"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(102.00, 155.00) rotate(38.00) scale(2.1600)">
+    <!-- Wings (subtly '8'-shaped double lobe, drawn behind body) -->
+    <path d="M -15.00 -16.00 C -17.00 -49.00, 11.00 -64.00, 20.00 -44.00 C 24.00 -35.00, 16.00 -26.00, 14.00 -23.00 C 24.00 -29.00, 47.00 -37.00, 50.00 -17.00 C 53.00 2.00, 28.00 5.00, 16.00 -5.00 C 6.00 -11.00, -5.00 -13.00, -15.00 -16.00 Z" fill="#FFE24A" stroke="#1F1B18" stroke-width="5.20" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M -8.50 -18.50 C -10.50 -42.50, 9.00 -54.50, 15.00 -40.50 C 18.00 -33.00, 11.00 -24.50, 6.00 -20.50 C 1.50 -17.50, -6.50 -15.50, -8.50 -18.50 Z" fill="#FFFFFF"/>
+    <path d="M 17.00 -18.00 C 26.00 -23.50, 41.50 -28.50, 43.50 -15.50 C 45.50 -3.00, 28.50 -1.00, 19.00 -8.50 C 14.00 -12.00, 13.50 -16.00, 17.00 -18.00 Z" fill="#FFFFFF"/>
+
+    <!-- Antennae (playful diverging curves with round ball tips) -->
+    <path d="M -22 -16 C -30 -27, -40 -31, -47 -29" fill="none" stroke="#1F1B18" stroke-width="4.42" stroke-linecap="round"/>
+    <circle cx="-48" cy="-29" r="4.60" fill="#1F1B18"/>
+    <path d="M -13 -21 C -15 -34, -18 -43, -21 -48" fill="none" stroke="#1F1B18" stroke-width="4.42" stroke-linecap="round"/>
+    <circle cx="-21.5" cy="-49" r="4.60" fill="#1F1B18"/>
+
+    <!-- Cute tiny stinger peeking cleanly from lower-rear tail -->
+    <path d="M 31 6 L 41 11.5 L 27 14.5 Z" fill="#1F1B18" stroke="#1F1B18" stroke-width="2.34" stroke-linejoin="round"/>
+
+    <!-- Bee body interior (clipped to plump oval) -->
+    <g clip-path="url(#beeBodyClipSolo)">
+      <ellipse cx="0" cy="0" rx="34" ry="24" fill="#FFFDF4"/>
+      <!-- Yellow base for abdomen -->
+      <path d="M -9 -28 Q -1 0 -9 28 L 40 28 L 40 -28 Z" fill="#FFD22E"/>
+      <!-- Neck divider band -->
+      <path d="M -11 -28 Q -3 0 -11 28 L -5 28 Q 3 0 -5 -28 Z" fill="#1F1B18"/>
+      <!-- Middle black stripe -->
+      <path d="M 5.5 -28 Q 13.5 0 5.5 28 L 15.0 28 Q 23.0 0 15.0 -28 Z" fill="#1F1B18"/>
+      <!-- Rear black tail cap -->
+      <path d="M 23.5 -28 Q 31.0 0 23.5 28 L 40 28 L 40 -28 Z" fill="#1F1B18"/>
+    </g>
+
+    <!-- Bee body crisp outline -->
+    <ellipse cx="0" cy="0" rx="34" ry="24" fill="none" stroke="#1F1B18" stroke-width="5.20"/>
+
+    <!-- Eye -->
+    <circle cx="-21.5" cy="4.0" r="5.50" fill="#1F1B18"/>
+  </g>
+</svg>

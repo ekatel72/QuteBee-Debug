@@ -1,0 +1,38 @@
+.vs/
+.kilo
+.vscode
+.cargo
+bin/
+roms
+/*.txt
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+target/
+*.raw
+*.log
+AGENTS.md
+dist/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# PC98
+bin98/
+roms98/
+config.toml
+
+# Python
+__pycache__/
+.venv/
+venv/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+.mypy_cache/
+.ruff_cache/

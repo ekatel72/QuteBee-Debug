@@ -1,0 +1,27 @@
+[package]
+name = "qutebee-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qutebee-debug"
+path = "src/main.rs"
+
+[dependencies]
+qutebee-core = { path = "../src-core" }
+anyhow = "1.0.104"
+cpal = "0.18.2"
+directories = "6.0.0"
+eframe = "0.37.0"
+env_logger = "0.11.11"
+icns = "0.3"
+log = { version = "0.4", features = ["release_max_level_warn"] }
+rfd = "0.17"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.0.7"
+toml_edit = "0.25.21"
+chrono = "0.4"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

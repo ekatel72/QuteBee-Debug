@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# pc98dos.py - PC-98 MS-DOS disk image file transfer tool.
+#
+# Works on raw disk images (*.img) as created by QuteBee (blank FDD 2HD/2DD/1.44MB
+# and SASI/IDE HDD images) after they have been formatted with PC-98 MS-DOS
+# (FORMAT command inside the emulator), plus common HDD containers (HDI / NHD /
+# THD / VHD of Virtual98).
+#
+# Supported volumes: FAT12 / FAT16 (standard BPB at offset 0x0B written by
+# PC-98 MS-DOS; 256/512/1024/2048 bytes per logical sector, 8.3 Shift-JIS names).
+#
+# NOT supported (by design): disks formatted by N88-BASIC(86) or game-proprietary
+# formats.  Such disks have no valid FAT BPB and are rejected with a clear error.
+#
+# Commands:
+#   info  <image>                          image / volume overview
+#   ls    <image> [dir]                    list a directory
+#   tree  <image> [dir]                    recursive directory structure
+#   get   <image> <guest path>... -o DIR   extract files/directories
+#   put   <image> <host path>... [-d DIR]  import files/directories
+#
+# Examples:
+#   python3 tools/pc98dos.py info newdisk.img
+#   python3 tools/pc98dos.py tree newdisk.img
+#   python3 tools/pc98dos.py get  newdisk.img "AUTOEXEC.BAT" -o ./out
+#   python3 tools/pc98dos.py put  newdisk.img ./dist/game.exe -d "\\GAME"
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import struct
+import sys
+from dataclasses import dataclass
+from typing import Iterator, Optional
+
+# ---------------------------------------------------------------------------
+# Constants (PC-98 disk geometry, mirroring src-core disk/creator.rs & hdd.rs)
+# ---------------------------------------------------------------------------
+
+SASI_SECTOR_SIZE = 256
+IDE_SECTOR_SIZE = 512
+
+# (media_type, label, sectors, surfaces, cylinders) - standard NEC SASI HDDs
+SASI_SPECS = [
+    (0, "SASI 5MB", 33, 4, 153),
+    (1, "SASI 10MB", 33, 4, 310),
+    (2, "SASI 15MB", 33, 6, 310),
+    (3, "SASI 20MB", 33, 8, 310),
+    (4, "SASI 20MB (4H)", 33, 4, 615),
+    (5, "SASI 30MB", 33, 6, 615),
+    (6, "SASI 40MB (SASI Max)", 33, 8, 615),
+]
+
+# (label, cylinders, surfaces, sectors) - QuteBee IDE raw presets (512B/sector)
+IDE_RAW_SPECS = [
+    ("IDE 64MB", 256, 16, 32),
+    ("IDE 128MB", 512, 16, 32),
+    ("IDE 256MB", 1024, 16, 32),
+    ("IDE 512MB", 2048, 16, 32),
+    ("IDE 1GB", 4096, 16, 32),
+]
+
+# Fallback (surfaces, sectors) pairs used by the emulator for generic raw IDE
+IDE_FALLBACK_HS = [(16, 32), (16, 63), (8, 32), (8, 17), (16, 17), (8, 33)]
+
+# QuteBee floppy raw image sizes
+FLOPPY_SIZES = {
+    77 * 2 * 8 * 1024: "2HD 1.25MB (PC-98 Standard)",
+    80 * 2 * 8 * 512: "2DD 640KB",
+    80 * 2 * 18 * 512: "2HD 1.44MB",
+}
+
+DIR_ENTRY_SIZE = 32
+ATTR_READ_ONLY = 0x01
+ATTR_HIDDEN = 0x02
+ATTR_SYSTEM = 0x04
+ATTR_VOLUME = 0x08
+ATTR_DIRECTORY = 0x10
+ATTR_ARCHIVE = 0x20
+ATTR_VFAT = 0x0F
+
+NHD_SIG = b"T98HDDIMAGE.R0\x00"
+VHD_SIG = b"VHD1."
+THD_HEADER_SIZE = 0x100
+HDD_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+ERR_NO_VOLUME = 3  # exit code: no MS-DOS volume found (e.g. N88-BASIC(86) disk)
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def sjis_decode(raw: bytes) -> str:
+    """Decode a Shift-JIS byte string (PC-98 DOS name field) to host text."""
+    try:
+        return raw.decode("cp932")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("shift_jis")
+        except UnicodeDecodeError:
+            return raw.decode("latin-1")
+
+
+def sjis_encode(name: str) -> bytes:
+    """Encode host text to Shift-JIS (cp932); unsupported chars become '_'."""
+    cleaned = name.replace("\u00a5", "Y")  # yen-sign lookalike
+    try:
+        return cleaned.encode("cp932")
+    except UnicodeEncodeError:
+        out = bytearray()
+        for ch in cleaned:
+            try:
+                out += ch.encode("cp932")
+            except UnicodeEncodeError:
+                out += b"_"
+        return bytes(out)
+
+
+def fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    for unit in ("KiB", "MiB", "GiB"):
+        n /= 1024.0
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+    return f"{n:.1f} TiB"
+
+
+def dos_time_to_dt(d: int, t: int) -> str:
+    try:
+        year = 1980 + (d >> 9)
+        month = (d >> 5) & 0x0F
+        day = d & 0x1F
+        hour = t >> 11
+        minute = (t >> 5) & 0x3F
+        second = (t & 0x1F) * 2
+        return f"{year:04d}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:{second:02d}"
+    except Exception:
+        return "????-??-?? ??:??:??"
+
+
+def dt_to_dos_time(dt: datetime.datetime) -> tuple[int, int]:
+    year = max(1980, min(2107, dt.year)) - 1980
+    d = (year << 9) | (dt.month << 5) | dt.day
+    t = (dt.hour << 11) | (dt.minute << 5) | (dt.second // 2)
+    return d, t
+
+
+def attr_str(a: int) -> str:
+    return "".join(
+        c
+        for c, bit in (
+            ("R", ATTR_READ_ONLY),
+            ("H", ATTR_HIDDEN),
+            ("S", ATTR_SYSTEM),
+            ("A", ATTR_ARCHIVE),
+        )
+        if a & bit
+    ) or "-"
+
+
+# ---------------------------------------------------------------------------
+# Container detection
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Container:
+    """Physical image layout before any FAT volume content."""
+
+    label: str
+    body_offset: int  # byte offset of physical sector 0
+    sector_size: int
+    surfaces: int = 0
+    sectors: int = 0
+    cylinders: int = 0
+
+    @property
+    def cylinder_bytes(self) -> int:
+        return self.surfaces * self.sectors * self.sector_size
+
+
+def detect_container(file_len: int, head: bytes) -> Container:
+    # --- HDD container headers -------------------------------------------
+    if head[:15] == NHD_SIG and len(head) >= 0x11E:
+        hs, cyl = struct.unpack_from("<II", head, 0x110)
+        sur, sec, ssz = struct.unpack_from("<HHH", head, 0x118)
+        return Container("NHD (T98-Next)", hs, ssz, sur, sec, cyl)
+    if head[:5] == VHD_SIG and len(head) >= 0xDC:
+        ssz = struct.unpack_from("<H", head, 0x8E)[0]
+        sec, sur = head[0x90], head[0x91]
+        cyl = struct.unpack_from("<H", head, 0x92)[0]
+        return Container("VHD (Virtual98)", 0xDC, ssz, sur, sec, cyl)
+    if len(head) >= 32:
+        hs = struct.unpack_from("<I", head, 8)[0]
+        ssz, sec, sur, cyl = struct.unpack_from("<IIII", head, 16)
+        if (
+            32 <= hs <= file_len
+            and ssz in (SASI_SECTOR_SIZE, IDE_SECTOR_SIZE)
+            and 0 < sec < 256
+            and 0 < sur <= 16
+            and 0 < cyl <= 0xFFFF
+            and hs + cyl * sur * sec * ssz <= file_len
+        ):
+            return Container("HDI (Anex86)", hs, ssz, sur, sec, cyl)
+    if file_len > THD_HEADER_SIZE and len(head) >= 2:
+        cyl = struct.unpack_from("<H", head, 0)[0]
+        if cyl > 0 and THD_HEADER_SIZE + cyl * 8 * 33 * SASI_SECTOR_SIZE == file_len:
+            return Container("THD (T98)", THD_HEADER_SIZE, SASI_SECTOR_SIZE, 8, 33, cyl)
+
+    # --- Raw floppy -------------------------------------------------------
+    if file_len in FLOPPY_SIZES:
+        return Container(f"RAW FDD ({FLOPPY_SIZES[file_len]})", 0, IDE_SECTOR_SIZE, 2, 8, 0)
+    if file_len < 4 * 1024 * 1024 and file_len % 128 == 0:
+        return Container("RAW FDD (unknown size)", 0, IDE_SECTOR_SIZE, 0, 0, 0)
+
+    # --- Raw SASI (exact standard sizes only, like the emulator) ----------
+    for media_type, label, sec, sur, cyl in SASI_SPECS:
+        if file_len == sec * sur * cyl * SASI_SECTOR_SIZE:
+            return Container(f"RAW {label}", 0, SASI_SECTOR_SIZE, sur, sec, cyl)
+
+    # --- Raw IDE (512B/sector) --------------------------------------------
+    if file_len <= HDD_MAX_BYTES and file_len % IDE_SECTOR_SIZE == 0 and file_len > 0:
+        total_sectors = file_len // IDE_SECTOR_SIZE
+        for label, cyl, sur, sec in IDE_RAW_SPECS:
+            if total_sectors == cyl * sur * sec:
+                return Container(f"RAW {label}", 0, IDE_SECTOR_SIZE, sur, sec, cyl)
+        if total_sectors * IDE_SECTOR_SIZE > 40 * 1024 * 1024:
+            for sur, sec in IDE_FALLBACK_HS:
+                if total_sectors % (sur * sec) == 0:
+                    cyl = total_sectors // (sur * sec)
+                    if 1 <= cyl <= 0xFFFF:
+                        return Container("RAW IDE HDD", 0, IDE_SECTOR_SIZE, sur, sec, cyl)
+
+    raise ToolError(
+        f"未対応のディスクイメージ形式です (size={fmt_size(file_len)})。\n"
+        "QuteBeeで作成した *.img (FDD / SASI・IDE HDD) か、HDI / NHD / THD / VHD を指定してください。"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Partition table (PC-98 system partition table, located in physical sector 1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PartitionEntry:
+    index: int
+    mid: int
+    sid: int
+    name: str
+    cyl: int
+    head: int
+    sct: int
+
+    @property
+    def used(self) -> bool:
+        return self.mid != 0 or self.name.strip("\x00 ") != ""
+
+
+def parse_partition_table(f, cont: Container) -> list[PartitionEntry]:
+    """Best-effort parse of the PC-98 partition table (display hints only).
+
+    Observed layout (written by MS-DOS 3.30/5.00 FDISK, verified against real
+    images): 32-byte entries starting at physical sector 1, offset 0.
+    +0 mid, +1 sid, +4 ipl CHS, +8 start sector/head, +10 start cylinder
+    (16-bit little-endian in real images), +16 name (16 bytes, Shift-JIS).
+    Start cylinder is cross-checked against an FAT scan later, so an
+    endianness misinterpretation cannot produce a wrong volume list.
+    """
+    entries: list[PartitionEntry] = []
+    f.seek(cont.body_offset + cont.sector_size)
+    buf = f.read(cont.sector_size * 2)  # sector 1 (+2 for 256B-sector media)
+    max_entries = min(16, len(buf) // DIR_ENTRY_SIZE)
+    for i in range(max_entries):
+        e = buf[i * 32 : (i + 1) * 32]
+        if len(e) < 32:
+            break
+        mid, sid = e[0], e[1]
+        cyl_le = struct.unpack_from("<H", e, 10)[0]
+        cyl_be = struct.unpack_from(">H", e, 10)[0]
+        # pick the interpretation that keeps CHS inside the disk geometry
+        cyl = cyl_le
+        if cont.cylinders and cyl_le >= cont.cylinders and cyl_be < cont.cylinders:
+            cyl = cyl_be
+        name = sjis_decode(e[16:32]).rstrip("\x00 ")
+        entries.append(PartitionEntry(i, mid, sid, name, cyl, e[9], e[8]))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# FAT volume
+# ---------------------------------------------------------------------------
+
+
+class ToolError(Exception):
+    pass
+
+
+class NoVolumeError(ToolError):
+    pass
+
+
+@dataclass
+class DirEntry:
+    name: str  # decoded "BASE.EXT" or "BASE"
+    raw_name: bytes  # 11 bytes as stored
+    attr: int
+    cluster: int
+    size: int
+    mtime: str
+    index: int  # entry slot index within its directory
+    dir_cluster: Optional[int]  # None for root directory
+
+    @property
+    def is_dir(self) -> bool:
+        return bool(self.attr & ATTR_DIRECTORY)
+
+
+class Volume:
+    """A single FAT12/FAT16 volume inside the image (BPB-driven)."""
+
+    def __init__(self, f, path: str, cont: Container, base: int):
+        self.f = f
+        self.image_path = path
+        self.cont = cont
+        self.base = base
+        f.seek(base)
+        boot = f.read(0x40)
+        if len(boot) < 0x40 or boot[0] not in (0xEB, 0xE9):
+            raise NoVolumeError("no FAT boot sector")
+        (self.bytes_per_sector,) = struct.unpack_from("<H", boot, 0x0B)
+        self.sectors_per_cluster = boot[0x0D]
+        (self.reserved_sectors,) = struct.unpack_from("<H", boot, 0x0E)
+        self.fat_count = boot[0x10]
+        (self.root_entries,) = struct.unpack_from("<H", boot, 0x11)
+        (self.total_sectors16,) = struct.unpack_from("<H", boot, 0x13)
+        self.media = boot[0x15]
+        (self.sectors_per_fat,) = struct.unpack_from("<H", boot, 0x16)
+        (self.total_sectors32,) = struct.unpack_from("<I", boot, 0x20)
+        self.oem = boot[3:11]
+        if not self._bpb_sane():
+            raise NoVolumeError("invalid BPB")
+        self.total_sectors = self.total_sectors16 or self.total_sectors32
+        self.root_dir_sectors = (self.root_entries * DIR_ENTRY_SIZE + self.bytes_per_sector - 1) // self.bytes_per_sector
+        self.first_fat_sector = self.reserved_sectors
+        self.first_data_sector = self.reserved_sectors + self.fat_count * self.sectors_per_fat + self.root_dir_sectors
+        data_sectors = self.total_sectors - self.first_data_sector
+        self.cluster_count = data_sectors // self.sectors_per_cluster
+        if self.cluster_count < 1:
+            raise NoVolumeError("no data area")
+        self.fat_type = "FAT12" if self.cluster_count < 4085 else "FAT16"
+        self.eof_marker = 0xFFF if self.fat_type == "FAT12" else 0xFFFF
+        self.fat_offset = self.base + self.first_fat_sector * self.bytes_per_sector
+        self.fat = self._read_fat()
+        if not self._fat_media_ok():
+            raise NoVolumeError("FAT media byte mismatch")
+        self.volume_end = self.base + self.total_sectors * self.bytes_per_sector
+
+    # -- validation -------------------------------------------------------
+
+    def _bpb_sane(self) -> bool:
+        return (
+            self.bytes_per_sector in (128, 256, 512, 1024, 2048, 4096)
+            and self.sectors_per_cluster in (1, 2, 4, 8, 16, 32, 64, 128)
+            and 1 <= self.reserved_sectors <= 64
+            and self.fat_count in (1, 2)
+            and self.root_entries % 16 == 0
+            and self.sectors_per_fat >= 1
+            and (self.total_sectors16 > 0 or self.total_sectors32 > 0)
+            and self.media & 0xF0 == 0xF0
+        )
+
+    def _fat_media_ok(self) -> bool:
+        # PC-98 MS-DOS quirk: the FAT[0] media byte does not always match the
+        # BPB media byte (e.g. FAT[0]=0xFE with BPB media=0xF8 on MS-DOS 5.00
+        # HDD partitions).  Only require both to be 0xF0-family descriptors.
+        if self.fat_type == "FAT12":
+            v0 = self._fat12_get(0)
+        else:
+            v0 = self._fat16_get(0)
+        return (v0 & 0xF0) == 0xF0 and (self.media & 0xF0) == 0xF0
+
+    # -- raw sector / FAT access ------------------------------------------
+
+    def read_logical_sectors(self, start: int, count: int) -> bytes:
+        off = self.base + start * self.bytes_per_sector
+        self.f.seek(off)
+        return self.f.read(count * self.bytes_per_sector)
+
+    def write_logical_sectors(self, start: int, data: bytes) -> None:
+        if len(data) % self.bytes_per_sector:
+            raise ToolError("internal error: unaligned sector write")
+        self.f.seek(self.base + start * self.bytes_per_sector)
+        self.f.write(data)
+
+    def _read_fat(self) -> bytes:
+        # read only the first FAT (mutable: updated on cluster allocation)
+        self.f.seek(self.base + self.first_fat_sector * self.bytes_per_sector)
+        return bytearray(self.f.read(self.sectors_per_fat * self.bytes_per_sector))
+
+    def _fat12_get(self, i: int) -> int:
+        off = i * 3 // 2
+        if off + 1 >= len(self.fat):
+            return self.eof_marker
+        w = self.fat[off] | (self.fat[off + 1] << 8)
+        return (w >> 4) & 0x0FFF if i & 1 else w & 0x0FFF
+
+    def _fat16_get(self, i: int) -> int:
+        off = i * 2
+        if off + 1 >= len(self.fat):
+            return self.eof_marker
+        return self.fat[off] | (self.fat[off + 1] << 8)
+
+    def fat_get(self, i: int) -> int:
+        return self._fat12_get(i) if self.fat_type == "FAT12" else self._fat16_get(i)
+
+    def _fat_set(self, i: int, value: int) -> None:
+        """Update in-memory first FAT and schedule write of both FAT copies."""
+        if self.fat_type == "FAT12":
+            off = i * 3 // 2
+            if off + 1 >= len(self.fat):
+                raise ToolError("FAT cluster index out of range")
+            if i & 1:
+                self.fat[off] = (self.fat[off] & 0x0F) | ((value & 0x0F) << 4)
+                self.fat[off + 1] = (value >> 4) & 0xFF
+            else:
+                self.fat[off] = value & 0xFF
+                self.fat[off + 1] = (self.fat[off + 1] & 0xF0) | ((value >> 8) & 0x0F)
+        else:
+            struct.pack_into("<H", self.fat, i * 2, value)
+        self._fat_dirty = True
+
+    _fat_dirty = False
+
+    def flush_fat(self) -> None:
+        if not self._fat_dirty:
+            return
+        for k in range(self.fat_count):
+            start = self.first_fat_sector + k * self.sectors_per_fat
+            self.write_logical_sectors(start, self.fat)
+        self._fat_dirty = False
+
+    def chain(self, first_cluster: int) -> Iterator[int]:
+        eof_min = 0xFF8 if self.fat_type == "FAT12" else 0xFFF8
+        c = first_cluster
+        seen: set[int] = set()
+        while 2 <= c < 2 + self.cluster_count:
+            if c in seen:
+                raise ToolError("FATクラスタチェーンがループしています (イメージが壊れている可能性)")
+            seen.add(c)
+            yield c
+            c = self.fat_get(c)
+        if c != 0x0000 and not (eof_min <= c <= 0xFFFF):
+            raise ToolError(f"FATクラスタチェーンが不正な値で終端しています (0x{c:03X})")
+
+    # -- cluster / free space ----------------------------------------------
+
+    def cluster_offset(self, cluster: int) -> int:
+        """Byte offset of a cluster's first sector inside the image."""
+        return self.base + (self.first_data_sector + (cluster - 2) * self.sectors_per_cluster) * self.bytes_per_sector
+
+    def read_clusters(self, first_cluster: int, size: int) -> bytes:
+        out = bytearray()
+        csz = self.sectors_per_cluster * self.bytes_per_sector
+        for c in self.chain(first_cluster):
+            self.f.seek(self.cluster_offset(c))
+            out += self.f.read(csz)
+            if len(out) >= size:
+                break
+        return bytes(out[:size])
+
+    def free_clusters(self) -> int:
+        free = 0
+        for i in range(2, 2 + self.cluster_count):
+            v = self.fat_get(i)
+            if v == 0:
+                free += 1
+        return free
+
+    # -- directory access ---------------------------------------------------
+
+    def _iter_root_entries(self) -> Iterator[Optional[bytes]]:
+        data = self.read_logical_sectors(
+            self.reserved_sectors + self.fat_count * self.sectors_per_fat,
+            self.root_dir_sectors,
+        )
+        for i in range(self.root_entries):
+            yield data[i * DIR_ENTRY_SIZE : (i + 1) * DIR_ENTRY_SIZE]
+
+    def _iter_dir_cluster_entries(self, cluster: int) -> Iterator[Optional[bytes]]:
+        csz = self.sectors_per_cluster * self.bytes_per_sector
+        for c in self.chain(cluster):
+            self.f.seek(self.cluster_offset(c))
+            data = self.f.read(csz)
+            for i in range(len(data) // DIR_ENTRY_SIZE):
+                yield data[i * DIR_ENTRY_SIZE : (i + 1) * DIR_ENTRY_SIZE]
+
+    def iter_entries(self, dir_cluster: Optional[int]) -> Iterator[DirEntry]:
+        raw_iter = (
+            self._iter_dir_cluster_entries(dir_cluster) if dir_cluster is not None else self._iter_root_entries()
+        )
+        idx = 0
+        for raw in raw_iter:
+            if raw is None:
+                break
+            idx += 1
+            first = raw[0]
+            if first == 0x00:
+                break  # end-of-directory marker
+            if first == 0x2E:
+                continue  # "." / ".." dot entries
+            if first == 0xE5 or raw[11] == ATTR_VFAT or raw[11] & ATTR_VOLUME:
+                continue
+            base = sjis_decode(raw[0:8]).rstrip("\x00 ")
+            ext = sjis_decode(raw[8:11]).rstrip("\x00 ")
+            if first == 0x05:
+                base = "\u00e5" + base[1:]
+            name = f"{base}.{ext}" if ext else base
+            cluster = raw[26] | (raw[27] << 8)
+            size = struct.unpack_from("<I", raw, 28)[0]
+            date, time_ = struct.unpack_from("<H", raw, 24)[0], struct.unpack_from("<H", raw, 22)[0]
+            yield DirEntry(name, bytes(raw[0:11]), raw[11], cluster, size, dos_time_to_dt(date, time_), idx - 1, dir_cluster)
+
+    def list_dir(self, dir_cluster: Optional[int]) -> list[DirEntry]:
+        return list(self.iter_entries(dir_cluster))
+
+    def volume_label(self) -> str:
+        if self.root_entries == 0:
+            return ""
+        data = self.read_logical_sectors(
+            self.reserved_sectors + self.fat_count * self.sectors_per_fat,
+            self.root_dir_sectors,
+        )
+        for i in range(self.root_entries):
+            raw = data[i * DIR_ENTRY_SIZE : (i + 1) * DIR_ENTRY_SIZE]
+            if raw[0] == 0x00:
+                break
+            if raw[11] & ATTR_VOLUME and raw[11] != ATTR_VFAT and raw[0] != 0xE5:
+                return sjis_decode(raw[0:11]).rstrip("\x00 ")
+        return ""
+
+    def _find_component(self, entries: list[DirEntry], component: str) -> Optional[DirEntry]:
+        want = self._normalize_component(component)
+        for e in entries:
+            if self._normalize_component(e.name) == want:
+                return e
+        return None
+
+    @staticmethod
+    def _normalize_component(name: str) -> str:
+        return name.upper().replace("/", "\\")
+
+    def resolve(self, guest_path: str) -> Optional[DirEntry]:
+        """Case-insensitive path lookup; '' or '/' means the root directory."""
+        parts = [p for p in guest_path.replace("\\", "/").split("/") if p not in ("", ".")]
+        if not parts:
+            return None
+        current: Optional[DirEntry] = None
+        entries = self.list_dir(None)
+        for part in parts[:-1]:
+            e = self._find_component(entries, part)
+            if e is None:
+                raise ToolError(f"ディレクトリが見つかりません: {part}")
+            if not e.is_dir:
+                raise ToolError(f"パスの途中がディレクトリではありません: {part}")
+            current = e
+            entries = self.list_dir(e.cluster)
+        e = self._find_component(entries, parts[-1])
+        if e is None:
+            return None
+        if current is not None:
+            e.dir_cluster = current.cluster
+        return e
+
+    # -- writing -------------------------------------------------------------
+
+    def _alloc_clusters(self, count: int) -> list[int]:
+        free = self.free_clusters()
+        if count > free:
+            raise ToolError(
+                f"空きクラスタが不足しています (必要 {count}, 空き {free} クラスタ / {fmt_size(free * self.sectors_per_cluster * self.bytes_per_sector)})"
+            )
+        clusters: list[int] = []
+        for i in range(2, 2 + self.cluster_count):
+            if self.fat_get(i) == 0:
+                clusters.append(i)
+                if len(clusters) == count:
+                    break
+        return clusters
+
+    def _write_file_data(self, clusters: list[int], data: bytes) -> None:
+        csz = self.sectors_per_cluster * self.bytes_per_sector
+        for i, c in enumerate(clusters):
+            chunk = data[i * csz : (i + 1) * csz]
+            if len(chunk) < csz:
+                chunk = chunk + b"\x00" * (csz - len(chunk))
+            self.f.seek(self.cluster_offset(c))
+            self.f.write(chunk)
+
+    def _link_chain(self, clusters: list[int]) -> None:
+        for i, c in enumerate(clusters):
+            nxt = clusters[i + 1] if i + 1 < len(clusters) else self.eof_marker
+            self._fat_set(c, nxt)
+
+    def _free_chain(self, first_cluster: int) -> None:
+        for c in list(self.chain(first_cluster)):
+            self._fat_set(c, 0)
+
+    def _free_dir_slot(self, dir_cluster: Optional[int]):
+        """Find a free directory slot.  Returns a writer callable."""
+        if dir_cluster is None:
+            start_sector = self.reserved_sectors + self.fat_count * self.sectors_per_fat
+            total_entries = self.root_entries
+        else:
+            chain_sectors = list(self.chain(dir_cluster))
+            total_entries = (
+                len(chain_sectors) * self.sectors_per_cluster * self.bytes_per_sector // DIR_ENTRY_SIZE
+            )
+
+        def slot_offset(idx: int) -> int:
+            if dir_cluster is None:
+                return self.base + start_sector * self.bytes_per_sector + idx * DIR_ENTRY_SIZE
+            csz = self.sectors_per_cluster * self.bytes_per_sector
+            c = chain_sectors[idx * DIR_ENTRY_SIZE // csz]
+            within = idx * DIR_ENTRY_SIZE % csz
+            return self.cluster_offset(c) + within
+
+        # prefer never-used slots (0x00), then deleted (0xE5)
+        chosen: Optional[int] = None
+        for scan in (0x00, 0xE5):
+            for idx in range(total_entries):
+                self.f.seek(slot_offset(idx))
+                b = self.f.read(1)
+                if b and b[0] == scan:
+                    chosen = idx
+                    break
+            if chosen is not None:
+                break
+        if chosen is None:
+            raise ToolError("ディレクトリエントリがいっぱいです (空きスロットがありません)")
+
+        def writer(entry_bytes: bytes) -> None:
+            self.f.seek(slot_offset(chosen))
+            self.f.write(entry_bytes)
+
+        return writer
+
+    def _make_entry_bytes(self, name83: str, attr: int, first_cluster: int, size: int) -> bytes:
+        base, _, ext = name83.partition(".")
+        raw = sjis_encode(base.upper())[:8].ljust(8) + sjis_encode(ext.upper())[:3].ljust(3)
+        now = datetime.datetime.now()
+        d, t = dt_to_dos_time(now)
+        entry = bytearray(DIR_ENTRY_SIZE)
+        entry[0:11] = raw
+        entry[11] = attr
+        struct.pack_into("<H", entry, 22, t)
+        struct.pack_into("<H", entry, 24, d)
+        entry[26] = first_cluster & 0xFF
+        entry[27] = (first_cluster >> 8) & 0xFF
+        struct.pack_into("<I", entry, 28, size)
+        return bytes(entry)
+
+    @staticmethod
+    def sanitize_name(name: str) -> str:
+        """Convert a host file name to an 8.3 upper-case DOS name."""
+        name = name.replace("/", ".").replace("\\", ".")
+        base, _, ext = name.rpartition(".")
+        if not base:
+            base, ext = ext, ""
+        bad = set('\\"*+:;<=>?| \t')
+        base = "".join("_" if (ord(c) < 0x20 or c in bad) else c for c in base).upper()
+        ext = "".join("_" if (ord(c) < 0x20 or c in bad) else c for c in ext).upper()
+        if not base:
+            base = "NONAME"
+        return f"{base[:8]}.{ext[:3]}" if ext else base[:8]
+
+    def _unique_name(self, dir_cluster: Optional[int], name83: str) -> str:
+        entries = {self._normalize_component(e.name) for e in self.list_dir(dir_cluster)}
+        if self._normalize_component(name83) not in entries:
+            return name83
+        base, _, ext = name83.partition(".")
+        ext_part = f".{ext}" if ext else ""
+        for n in range(1, 10000):
+            stem = base[: 8 - 1 - len(str(n))] + "~" + str(n)
+            cand = f"{stem}{ext_part}"
+            if self._normalize_component(cand) not in entries:
+                return cand
+        raise ToolError(f"同じ名前のファイルが多すぎてリネームできません: {name83}")
+
+    def mkdir(self, guest_path: str) -> DirEntry:
+        """Create a directory (including intermediate components).  Returns entry."""
+        if self.resolve(guest_path) is not None:
+            raise ToolError(f"既に存在します: {guest_path}")
+        parts = [p for p in guest_path.replace("\\", "/").split("/") if p not in ("", ".")]
+        if not parts:
+            raise ToolError("ディレクトリ名が空です")
+        parent_cluster: Optional[int] = None
+        for part in parts:
+            entries = self.list_dir(parent_cluster)
+            existing = self._find_component(entries, part)
+            if existing:
+                if not existing.is_dir:
+                    raise ToolError(f"同名のファイルが存在するためディレクトリを作成できません: {part}")
+                parent_cluster = existing.cluster
+                continue
+            name83 = self._unique_name(parent_cluster, self.sanitize_name(part))
+            clusters = self._alloc_clusters(1)
+            self._link_chain(clusters)
+            cluster_no = clusters[0]
+            parent_no = parent_cluster or 0
+            now = datetime.datetime.now()
+            d, t = dt_to_dos_time(now)
+            dot = bytearray(DIR_ENTRY_SIZE)
+            dot[0:11] = b".          "
+            dot[11] = ATTR_DIRECTORY
+            dot[26], dot[27] = cluster_no & 0xFF, cluster_no >> 8
+            struct.pack_into("<H", dot, 22, t)
+            struct.pack_into("<H", dot, 24, d)
+            dotdot = bytearray(DIR_ENTRY_SIZE)
+            dotdot[0:11] = b"..         "
+            dotdot[11] = ATTR_DIRECTORY
+            dotdot[26], dotdot[27] = parent_no & 0xFF, parent_no >> 8
+            struct.pack_into("<H", dotdot, 22, t)
+            struct.pack_into("<H", dotdot, 24, d)
+            csize = self.sectors_per_cluster * self.bytes_per_sector
+            block = bytes(dot) + bytes(dotdot) + b"\x00" * (csize - 2 * DIR_ENTRY_SIZE)
+            self._write_file_data(clusters, block)
+            # flush the FAT before writing the entry: an aborted run then
+            # leaves at most an orphaned cluster, never a dangling entry
+            self.flush_fat()
+            writer = self._free_dir_slot(parent_cluster)
+            writer(self._make_entry_bytes(name83, ATTR_DIRECTORY, cluster_no, 0))
+            parent_cluster = cluster_no
+        e = self.resolve(guest_path)
+        assert e is not None
+        return e
+
+    def put_file(self, dir_cluster: Optional[int], name83: str, data: bytes, force: bool = False) -> tuple[str, bool]:
+        """Write a file into dir_cluster.  Returns (final name, overwritten)."""
+        existing = self._find_component(self.list_dir(dir_cluster), name83)
+        if existing and existing.is_dir:
+            raise ToolError(f"ゲスト側に同名のディレクトリがあります: {name83}")
+        if existing and not force:
+            raise ToolError(
+                f"ゲスト側に同名のファイルがあります: {name83}  (-f で上書き、または -n で別名を指定してください)"
+            )
+        csz = self.sectors_per_cluster * self.bytes_per_sector
+        if existing:
+            self._free_chain(existing.cluster)
+        clusters = self._alloc_clusters((len(data) + csz - 1) // csz)
+        self._link_chain(clusters)
+        self._write_file_data(clusters, data)
+        # flush the FAT before touching the directory entry: an aborted run
+        # then leaves at most orphaned clusters, never a dangling entry
+        self.flush_fat()
+        if existing:
+            # reuse the old directory slot for the rewritten file
+            writer = self._reuse_slot(existing)
+            overwritten = True
+        else:
+            name83 = self._unique_name(dir_cluster, name83)
+            writer = self._free_dir_slot(dir_cluster)
+            overwritten = False
+        writer(self._make_entry_bytes(name83, ATTR_ARCHIVE, clusters[0] if clusters else 0, len(data)))
+        return name83, overwritten
+
+    def _reuse_slot(self, entry: DirEntry):
+        """Return a writer that overwrites the existing entry's slot."""
+        if entry.dir_cluster is None:
+            start_sector = self.reserved_sectors + self.fat_count * self.sectors_per_fat
+
+            def writer(entry_bytes: bytes) -> None:
+                self.f.seek(self.base + start_sector * self.bytes_per_sector + entry.index * DIR_ENTRY_SIZE)
+                self.f.write(entry_bytes)
+
+            return writer
+        csz = self.sectors_per_cluster * self.bytes_per_sector
+        chain_sectors = list(self.chain(entry.dir_cluster))
+        per_cluster_entries = csz // DIR_ENTRY_SIZE
+        c = chain_sectors[entry.index // per_cluster_entries]
+        within = entry.index % per_cluster_entries
+
+        def writer2(entry_bytes: bytes) -> None:
+            self.f.seek(self.cluster_offset(c) + within * DIR_ENTRY_SIZE)
+            self.f.write(entry_bytes)
+
+        return writer2
+
+    # -- deleting (used internally when overwriting) -------------------------
+
+    def delete(self, guest_path: str) -> None:
+        e = self.resolve(guest_path)
+        if e is None:
+            raise ToolError(f"ファイルが見つかりません: {guest_path}")
+        if e.is_dir:
+            if self.list_dir(e.cluster):
+                raise ToolError("ディレクトリが空ではありません")
+        else:
+            self._free_chain(e.cluster)
+        writer = self._reuse_slot(e)
+        writer(b"\xe5" + b"\x00" * 31)
+
+
+# ---------------------------------------------------------------------------
+# Image level: container + volume discovery
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class VolumeInfo:
+    volume: Volume
+    offset: int
+    part_index: Optional[int]
+    part_name: str
+    part_mid: int
+
+
+def open_image(path: str) -> tuple[object, Container, int, list[VolumeInfo], list[PartitionEntry]]:
+    """Open image, detect container, find all valid FAT volumes."""
+    try:
+        file_len = os.path.getsize(path)
+    except OSError as e:
+        raise ToolError(f"イメージを開けません: {e}")
+    if file_len == 0:
+        raise ToolError("イメージのサイズが0バイトです。QuteBeeで正しく作成されているか確認してください。")
+    f = open(path, "r+b" if os.access(path, os.W_OK) else "rb")
+    head = f.read(4096)
+    try:
+        cont = detect_container(file_len, head)
+    except ToolError:
+        f.close()
+        raise
+
+    def try_volume(base: int) -> Optional[Volume]:
+        vol = None
+        try:
+            vol = Volume(f, path, cont, base)
+        except NoVolumeError:
+            return None
+        if vol.volume_end > file_len:
+            return None  # volume claims more space than the image provides
+        return vol
+
+    volumes: list[VolumeInfo] = []
+    parts: list[PartitionEntry] = []
+    is_floppy = "FDD" in cont.label
+
+    if is_floppy:
+        vol = try_volume(cont.body_offset)
+        if vol is None:
+            f.close()
+            raise NoVolumeError(
+                "MS-DOS(FAT)ボリュームが見つかりませんでした。\n"
+                "このディスクは以下のいずれかの可能性があります:\n"
+                "  - N88-BASIC(86)でフォーマットされたディスク (対象外)\n"
+                "  - ゲーム独自形式のディスク (対象外)\n"
+                "  - まだフォーマットされていないブランクイメージ\n"
+                "    (QuteBee上でPC-98 MS-DOSのFORMATコマンドを実行してください)"
+            )
+        volumes.append(VolumeInfo(vol, cont.body_offset, None, "", 0))
+        return f, cont, file_len, volumes, parts
+
+    # --- HDD: direct FAT at offset 0 (whole-disk volume) -------------------
+    vol = try_volume(cont.body_offset)
+    if vol is not None:
+        volumes.append(VolumeInfo(vol, cont.body_offset, None, "(パーティションなし・全体)", 0))
+
+    # --- PC-98 partition table ---------------------------------------------
+    try:
+        parts = parse_partition_table(f, cont)
+    except Exception:
+        parts = []
+
+    # candidate volume offsets: partition-table CHS (both endiannesses) and
+    # every cylinder start; verified by BPB validation.
+    candidates: list[int] = []
+    for e in parts:
+        if not e.used:
+            continue
+        for cyl in {e.cyl}:
+            for s in {max(e.sct, 1)}:
+                if cont.sectors:
+                    lba = (cyl * cont.surfaces + e.head) * cont.sectors + (s - 1)
+                    if lba > 0:
+                        candidates.append(cont.body_offset + lba * cont.sector_size)
+    if cont.cylinders:
+        for cyl in range(cont.cylinders):
+            off = cont.body_offset + cyl * cont.cylinder_bytes
+            if off < file_len:
+                candidates.append(off)
+
+    seen_offsets = {v.offset for v in volumes}
+    for base in candidates:
+        if base in seen_offsets:
+            continue
+        vol = try_volume(base)
+        if vol is None:
+            continue
+        seen_offsets.add(base)
+        pe: Optional[PartitionEntry] = None
+        for e in parts:
+            if e.used:
+                for cyl in {e.cyl}:
+                    lba = (cyl * cont.surfaces + e.head) * cont.sectors + max(e.sct, 1) - 1
+                    if cont.body_offset + lba * cont.sector_size == base:
+                        pe = e
+        volumes.append(
+            VolumeInfo(
+                vol,
+                base,
+                pe.index if pe else None,
+                pe.name if pe else "(テーブル外)",
+                pe.mid if pe else 0,
+            )
+        )
+
+    if not volumes:
+        f.close()
+        raise NoVolumeError(
+            "MS-DOS(FAT)ボリュームが見つかりませんでした。\n"
+            "以下のいずれかの可能性があります:\n"
+            "  - N88-BASIC(86)でフォーマットされたディスク (対象外)\n"
+            "  - まだFdisk/FORMATされていないブランクイメージ\n"
+            "    (QuteBee上でPC-98 MS-DOSのFDISK/FORMATコマンドを実行してください)\n"
+            "  - FAT以外のシステム (HPFS等) のパーティション"
+        )
+    volumes.sort(key=lambda v: v.offset)
+    return f, cont, file_len, volumes, parts
+
+
+def pick_volume(vols: list[VolumeInfo], selector: Optional[int]) -> Volume:
+    if selector is not None:
+        if not (0 <= selector < len(vols)):
+            raise ToolError(f"パーティション番号 {selector} は存在しません (0..{len(vols) - 1})")
+        return vols[selector].volume
+    if len(vols) == 1:
+        return vols[0].volume
+    lines = [f"ボリュームが {len(vols)} 個あります。--partition N で選択してください:"]
+    for i, v in enumerate(vols):
+        lines.append(f"  [{i}] {v.part_name or '(無名)'}  {fmt_size(v.volume.total_sectors * v.volume.bytes_per_sector)}")
+    raise ToolError("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_info(args) -> int:
+    f, cont, file_len, vols, parts = open_image(args.image)
+    try:
+        print(f"イメージ     : {args.image}")
+        print(f"コンテナ     : {cont.label}  ({fmt_size(file_len)})")
+        if cont.cylinders:
+            print(f"ジオメトリ   : C{cont.cylinders} x H{cont.surfaces} x S{cont.sectors} x {cont.sector_size}B")
+        if parts and any(e.used for e in parts):
+            print("パーティションテーブル (セクター1):")
+            for e in parts:
+                if e.used:
+                    print(
+                        f"  [{e.index}] mid=0x{e.mid:02X} sid=0x{e.sid:02X}  開始C{e.cyl}  名前={e.name!r}"
+                    )
+        print(f"ボリューム数 : {len(vols)}")
+        for i, v in enumerate(vols):
+            vol = v.volume
+            mark = "*" if len(vols) == 1 else " "
+            used_clusters = vol.cluster_count - vol.free_clusters()
+            files = sum(1 for e in vol.list_dir(None) if not e.is_dir)
+            dirs = sum(1 for e in vol.list_dir(None) if e.is_dir)
+            print(
+                f" [{i}]{mark} offset=0x{v.offset:X}  {vol.fat_type}  bps={vol.bytes_per_sector}  spc={vol.sectors_per_cluster}"
+            )
+            print(f"      OEM={vol.oem!r}  ラベル={vol.volume_label()!r}  メディア=0x{vol.media:02X}")
+            print(
+                f"      容量={fmt_size(vol.total_sectors * vol.bytes_per_sector)}  "
+                f"使用={fmt_size(used_clusters * vol.sectors_per_cluster * vol.bytes_per_sector)}  "
+                f"空き={fmt_size(vol.free_clusters() * vol.sectors_per_cluster * vol.bytes_per_sector)}"
+            )
+            print(f"      ルート: ファイル{files}件 / ディレクトリ{dirs}件")
+            if v.part_name:
+                print(f"      パーティション名: {v.part_name!r} (mid=0x{v.part_mid:02X})")
+        return 0
+    finally:
+        f.close()
+
+
+def _volume_for(args):
+    f, cont, file_len, vols, parts = open_image(args.image)
+    return f, cont, vols, pick_volume(vols, args.partition)
+
+
+def cmd_ls(args) -> int:
+    f, cont, vols, vol = _volume_for(args)
+    try:
+        guest = args.path or "\\"
+        target = vol.resolve(guest)
+        entries: list[DirEntry]
+        if target is None:
+            if guest not in ("\\", "/", ""):
+                raise ToolError(f"ディレクトリが見つかりません: {guest}")
+            entries = vol.list_dir(None)
+        elif target.is_dir:
+            entries = vol.list_dir(target.cluster)
+        else:
+            entries = [target]
+        if args.long:
+            print(f"{'属性':<5} {'サイズ':>9}  更新日時            名前")
+            for e in entries:
+                print(f"{attr_str(e.attr):<5} {e.size:>9}  {e.mtime}  {e.name}{'/' if e.is_dir else ''}")
+        else:
+            for e in entries:
+                print(f"{e.name}{'/' if e.is_dir else ''}")
+        return 0
+    finally:
+        f.close()
+
+
+def cmd_tree(args) -> int:
+    f, cont, vols, vol = _volume_for(args)
+    try:
+        rootish = (args.path or "\\") in ("\\", "/", "")
+        root_entry = vol.resolve(args.path or "\\")
+        if args.path and root_entry is None and not rootish:
+            raise ToolError(f"ディレクトリが見つかりません: {args.path}")
+        start_cluster = root_entry.cluster if (root_entry and root_entry.is_dir) else None
+        root_name = (root_entry.name if root_entry else "") or ""
+        label = vol.volume_label()
+        header = f"{args.image}"
+        if root_name:
+            header += f" :\\{root_name}"
+        if label:
+            header += f"  [{label}]"
+        print(header)
+        counts = {"files": 0, "dirs": 0, "bytes": 0}
+
+        def walk(cluster: Optional[int], prefix: str) -> None:
+            entries = vol.list_dir(cluster)
+            for i, e in enumerate(entries):
+                last = i == len(entries) - 1
+                branch = "└─ " if last else "├─ "
+                name = e.name + ("/" if e.is_dir else "")
+                print(f"{prefix}{branch}{name}")
+                if e.is_dir:
+                    counts["dirs"] += 1
+                    walk(e.cluster, prefix + ("   " if last else "│  "))
+                else:
+                    counts["files"] += 1
+                    counts["bytes"] += e.size
+
+        walk(start_cluster, "")
+        print(
+            f"\n{counts['files']} ファイル, {counts['dirs']} ディレクトリ, 合計 {fmt_size(counts['bytes'])}"
+        )
+        return 0
+    finally:
+        f.close()
+
+
+def cmd_get(args) -> int:
+    f, cont, vols, vol = _volume_for(args)
+    try:
+        dest = args.dest
+        os.makedirs(dest, exist_ok=True)
+        count = 0
+        total = 0
+        guests = args.paths or ["\\"]  # no guest paths: extract the whole volume
+        for guest in guests:
+            e = vol.resolve(guest)
+            if e is None:
+                if guest in ("\\", "/", ""):
+                    for root_child in vol.list_dir(None):
+                        fc, tb = _extract(vol, root_child, root_child.name, dest)
+                        count += fc
+                        total += tb
+                    continue
+                raise ToolError(f"ゲスト側に見つかりません: {guest}")
+
+            fc, tb = _extract(vol, e, e.name, dest)
+            count += fc
+            total += tb
+        print(f"{count} ファイル抽出 ({fmt_size(total)}) → {dest}")
+        return 0
+    finally:
+        f.close()
+
+
+def _extract(vol: Volume, entry: DirEntry, rel: str, target_base: str) -> tuple[int, int]:
+    """Recursively write an entry tree to the host.  Returns (files, bytes)."""
+    target = os.path.join(target_base, rel)
+    if entry.is_dir:
+        os.makedirs(target, exist_ok=True)
+        files = bytes_total = 0
+        for child in vol.list_dir(entry.cluster):
+            c, b = _extract(vol, child, os.path.join(rel, child.name), target_base)
+            files += c
+            bytes_total += b
+        return files, bytes_total
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    data = vol.read_clusters(entry.cluster, entry.size)
+    with open(target, "wb") as out:
+        out.write(data)
+    return 1, entry.size
+
+
+def _gather_files(host_path: str) -> list[tuple[str, str]]:
+    """Return list of (absolute host path, relative path) to import."""
+    out = []
+    if os.path.isdir(host_path):
+        base = host_path.rstrip(os.sep)
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for fn in filenames:
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                out.append((full, rel))
+        if not out:
+            out.append((base, ""))  # empty directory itself
+    elif os.path.isfile(host_path):
+        out.append((host_path, os.path.basename(host_path)))
+    else:
+        raise ToolError(f"ホスト側のパスが見つかりません: {host_path}")
+    return out
+
+
+def _join_guest_dir(base: str, component: str) -> str:
+    if not base or base in ("\\", "/"):
+        return "\\" + component
+    return base.rstrip("\\/") + "\\" + component
+
+
+def cmd_put(args) -> int:
+    f, cont, vols, vol = _volume_for(args)
+    try:
+        if not f.writable():
+            raise ToolError(
+                "イメージが読み取り専用で開かれています (書き込み権限を確認してください)"
+            )
+        dest_dir = args.dir or "\\"
+        try:
+            return _put_impl(args, f, vol, dest_dir)
+        except Exception:
+            # keep the on-disk FAT consistent with what was written so far
+            vol.flush_fat()
+            raise
+    finally:
+        f.close()
+
+
+def _put_impl(args, f, vol: Volume, dest_dir: str) -> int:
+    target = vol.resolve(dest_dir)
+    if target is None and dest_dir not in ("\\", "/", ""):
+        if args.dry_run:
+            print(f"(dry-run) ディレクトリ作成: {dest_dir}")
+        else:
+            vol.mkdir(dest_dir)
+    elif target is not None and not target.is_dir:
+        raise ToolError(f"ゲスト側の転送先がディレクトリではありません: {dest_dir}")
+
+    if args.name and (
+        len(args.paths) > 1 or any(os.path.isdir(p) for p in args.paths)
+    ):
+        raise ToolError("-n は単一ファイルの転送時のみ使用できます")
+
+    count = 0
+    total = 0
+    dest_entry = vol.resolve(dest_dir)
+    walk_cluster0 = dest_entry.cluster if dest_entry is not None else None
+    for host_path in args.paths:
+        for full, rel in _gather_files(host_path):
+            with open(full, "rb") as fh:
+                data = fh.read()
+            if rel == "":
+                # empty source directory: create it on the guest side
+                dir_name = vol.sanitize_name(os.path.basename(full))
+                if args.dry_run:
+                    print(f"(dry-run) ディレクトリ作成: {dir_name}")
+                else:
+                    vol.mkdir(_join_guest_dir(dest_dir, dir_name))
+                count += 1
+                continue
+            if args.dry_run:
+                name83 = vol.sanitize_name(args.name) if args.name else vol.sanitize_name(os.path.basename(rel))
+                print(f"(dry-run) {full} → {dest_dir}\\{name83}  ({fmt_size(len(data))})")
+                count += 1
+                total += len(data)
+                continue
+            # walk/create intermediate directories
+            walk_cluster = walk_cluster0
+            cur = dest_dir
+            parts = rel.split("/")
+            for comp in parts[:-1]:
+                cur = _join_guest_dir(cur, comp)
+                e = vol.resolve(cur)
+                if e is None:
+                    e = vol.mkdir(cur)
+                walk_cluster = e.cluster
+            if args.name:
+                name83 = vol.sanitize_name(args.name)
+                if name83 != args.name.upper():
+                    print(f"警告: ゲスト側名を 8.3 形式に変換しました: {args.name} → {name83}")
+            else:
+                name83 = vol.sanitize_name(parts[-1])
+            final, overwritten = vol.put_file(walk_cluster, name83, data, force=args.force)
+            note = " (上書き)" if overwritten else ""
+            print(f"{full} → {final}{note}  ({fmt_size(len(data))})")
+            count += 1
+            total += len(data)
+    if args.dry_run:
+        print(f"(dry-run) {count} 件 ({fmt_size(total)}) を転送予定 (実際には書き込んでいません)")
+    else:
+        vol.flush_fat()
+        f.flush()
+        os.fsync(f.fileno())
+        print(
+            f"{count} 件転送完了 ({fmt_size(total)})  "
+            f"残り空き: {fmt_size(vol.free_clusters() * vol.sectors_per_cluster * vol.bytes_per_sector)}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="pc98dos.py",
+        description="PC-98 MS-DOS ディスクイメージ (*.img) 用ファイル転送CLIツール",
+        epilog=(
+            "対象: QuteBeeで作成したFDD(2HD/2DD/1.44MB)・SASI/IDE HDDのrawイメージ、および HDI/NHD/THD/VHD。\n"
+            "N88-BASIC(86)形式・ゲーム独自形式のディスクは対象外です。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def common(sp):
+        sp.add_argument("image", help="ディスクイメージファイル (*.img など)")
+        sp.add_argument("-p", "--partition", type=int, default=None, help="ボリューム番号 (HDDで複数ボリューム時)")
+
+    sp = sub.add_parser("info", help="イメージとボリュームの情報を表示")
+    common(sp)
+
+    sp = sub.add_parser("ls", help="ディレクトリの内容を一覧表示")
+    common(sp)
+    sp.add_argument("path", nargs="?", default="\\", help="ゲスト側パス (省略時はルート)")
+    sp.add_argument("-l", "--long", action="store_true", help="詳細表示")
+
+    sp = sub.add_parser("tree", help="ディレクトリ構造を再帰表示")
+    common(sp)
+    sp.add_argument("path", nargs="?", default="\\", help="起点ディレクトリ (省略時はルート)")
+
+    sp = sub.add_parser("get", help="イメージからファイル/ディレクトリを抽出")
+    common(sp)
+    sp.add_argument("paths", nargs="*", metavar="guest", help="ゲスト側のパス (省略時はボリューム全体)")
+    sp.add_argument("-o", "--dest", default=".", help="抽出先ディレクトリ (ホスト側)")
+
+    sp = sub.add_parser("put", help="ホストのファイル/ディレクトリをイメージへ転送")
+    common(sp)
+    sp.add_argument("paths", nargs="+", metavar="host", help="転送するファイル/ディレクトリ (ホスト側)")
+    sp.add_argument("-d", "--dir", default="\\", help="転送先ディレクトリ (ゲスト側, 無ければ作成)")
+    sp.add_argument("-n", "--name", default=None, help="単一ファイル転送時の名前指定 (8.3)")
+    sp.add_argument("-f", "--force", action="store_true", help="同名ファイルを上書き")
+    sp.add_argument("--dry-run", action="store_true", help="書き込みを行わず内容を表示")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "info": cmd_info,
+        "ls": cmd_ls,
+        "tree": cmd_tree,
+        "get": cmd_get,
+        "put": cmd_put,
+    }
+    try:
+        return handlers[args.command](args)
+    except NoVolumeError as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return ERR_NO_VOLUME
+    except ToolError as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 1
+    except PermissionError as e:
+        print(f"エラー: 書き込み権限がありません: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("中断しました", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
