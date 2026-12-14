@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qutebee-debug"
+version = "0.1.0"
+description = "Python 3 bindings for QuteBee-Debug PC-9801 analysis emulator"
+requires-python = ">=3.10"
+license = { text = "GPL-2.0-or-later" }
+dependencies = []
+
+[project.optional-dependencies]
+media = ["numpy>=1.24", "Pillow>=10.0"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qutebee_debug*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
