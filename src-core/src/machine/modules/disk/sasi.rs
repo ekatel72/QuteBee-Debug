@@ -159,6 +159,18 @@ impl Pc98Sasi {
         Ok(())
     }
 
+    pub fn mount_file_cow(&mut self, unit: usize, path: &Path) -> Result<()> {
+        if unit >= 2 {
+            bail!("Invalid PC-98 SASI drive unit: {unit}");
+        }
+        let img = HddImage::open_cow(path)?;
+        if let Some(ref mut prev) = self.drives[unit] {
+            prev.flush()?;
+        }
+        self.drives[unit] = Some(img);
+        Ok(())
+    }
+
     pub fn mount_image(&mut self, unit: usize, image: HddImage) -> Result<()> {
         if unit >= 2 {
             bail!("Invalid PC-98 SASI drive unit: {unit}");

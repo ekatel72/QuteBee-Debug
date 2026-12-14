@@ -9,19 +9,22 @@ pub use crate::machine::modules::disk::hdd::{
 pub use crate::machine::modules::video::pc98_grcg::PC98_GRAM_PLANE_SIZE;
 pub use crate::machine::{
     clear_sf2_cache, load_sf2_file, probe_sf2_file, AudioVolumeConfig, CbusSlotSnapshot,
-    CbusSnapshot, CpuModel, CpuSnapshot, DebugProbe, DescriptorTableSnapshot, DiagnosticCapture,
-    DiagnosticHotspot, DiagnosticIoEntry, DiagnosticProfileSummary, DiagnosticSoftInt,
-    DmaDirection, DmaTransferEvent, DmacChannelSnapshot, DmacSnapshot, EgcSnapshot, ExecutionLimit,
-    ExecutionObserver, GdcSnapshot, GdcTimingParams, GdcUnitSnapshot, GrcgSnapshot,
-    IdeStatusSnapshot, InstructionEvent, InstructionPostEvent, IoAccessEvent, IoTarget,
-    IrqDeliveredEvent, IrqEvent, LoadedSoundFont, MemoryAccessEvent, MidiMode, Mpu98iiStatus,
-    Mpu98iiStatusSnapshot, NoopObserver, ObserverControl, PicSnapshot, PicUnitSnapshot,
-    PitChannelSnapshot, PitSnapshot, PpiSnapshot, ResetKind, RtcClockSource, RtcDateTime,
-    RunOptions, RunResult, SasiStatusSnapshot, SegmentCacheSnapshot, Sf2Metadata, SoftwareIntEvent,
-    Sound86StatusSnapshot, StopReason, SysIoSnapshot, SystemSnapshot, CBUS_KIND_CUSTOM,
-    CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II, CBUS_KIND_SASI, CBUS_KIND_SOUND86,
-    CPU_MODEL_I286, CPU_MODEL_V30, PC98_DEFAULT_DIPSW, PC98_DEFAULT_MEMSW, PROFILE_FRAMES,
-    SNAPSHOT_ABI_VERSION, SNAPSHOT_CBUS_MAX_SLOTS, SNAPSHOT_NONE_U8,
+    CbusSnapshot, CpuModel, CpuRegPatch, CpuSnapshot, DebugProbe, DescriptorTableSnapshot,
+    DiagnosticCapture, DiagnosticHotspot, DiagnosticIoEntry, DiagnosticProfileSummary,
+    DiagnosticSoftInt, DmaDirection, DmaTransferEvent, DmacChannelSnapshot, DmacSnapshot,
+    EgcSnapshot, ExecutionLimit, ExecutionObserver, GdcSnapshot, GdcTimingParams, GdcUnitSnapshot,
+    GrcgSnapshot, IdeStatusSnapshot, InstructionEvent, InstructionPostEvent, IoAccessEvent,
+    IoTarget, IrqDeliveredEvent, IrqEvent, LoadedSoundFont, MemoryAccessEvent, MidiMode,
+    Mpu98iiStatus, Mpu98iiStatusSnapshot, NoopObserver, ObserverControl, PicSnapshot,
+    PicUnitSnapshot, PitChannelSnapshot, PitSnapshot, PpiSnapshot, ResetKind, RtcClockSource,
+    RtcDateTime, RunOptions, RunResult, SasiStatusSnapshot, SegmentCacheSnapshot, Sf2Metadata,
+    SoftwareIntEvent, Sound86StatusSnapshot, StopReason, SysIoSnapshot, SystemSnapshot,
+    CBUS_KIND_CUSTOM, CBUS_KIND_EMPTY, CBUS_KIND_IDE, CBUS_KIND_MPU98II, CBUS_KIND_SASI,
+    CBUS_KIND_SOUND86, CPU_MODEL_I286, CPU_MODEL_V30, CPU_PATCH_AX, CPU_PATCH_BP, CPU_PATCH_BX,
+    CPU_PATCH_CS, CPU_PATCH_CX, CPU_PATCH_DI, CPU_PATCH_DS, CPU_PATCH_DX, CPU_PATCH_ES,
+    CPU_PATCH_FLAGS, CPU_PATCH_IP, CPU_PATCH_SI, CPU_PATCH_SP, CPU_PATCH_SS, PC98_DEFAULT_DIPSW,
+    PC98_DEFAULT_MEMSW, PROFILE_FRAMES, SNAPSHOT_ABI_VERSION, SNAPSHOT_CBUS_MAX_SLOTS,
+    SNAPSHOT_NONE_U8,
 };
 use crate::machine::{Machine, MachineConfig};
 pub use crate::sync_state::{
@@ -168,13 +171,30 @@ impl EmuCore {
         out
     }
 
+    /// Headless convenience: executes one frame with a custom `ExecutionObserver`,
+    /// consuming `EmuCore`'s internal queued inputs.
+    pub fn step_frame_queued_with_observer<O: ExecutionObserver>(
+        &mut self,
+        capture: FrameCaptureOptions,
+        observer: &mut O,
+    ) -> FrameOutput {
+        let mut events = std::mem::take(&mut self.pending_inputs);
+        let out = self.run_frame_output_with_observer(&mut events, capture, observer);
+        self.pending_inputs = events;
+        out
+    }
+
     /// Packages current screen, audio, disk activity, counters, and optional extras into `FrameOutput`.
     pub fn capture_frame_output(
         &mut self,
         run_result: RunResult,
         capture: FrameCaptureOptions,
     ) -> FrameOutput {
-        let framebuffer = self.render_screen();
+        let framebuffer = if capture.skip_render {
+            FrameBuffer::empty()
+        } else {
+            self.render_screen()
+        };
         let audio_samples = self.drain_audio_samples();
         let fdd_activity = self.take_fdd_activity();
         let hdd_activity = self.take_hdd_activity();
@@ -418,6 +438,14 @@ impl EmuCore {
 
     pub fn set_rtc_clock_source(&mut self, source: RtcClockSource) {
         self.inner.set_rtc_clock_source(source);
+    }
+
+    pub fn poke_seg_off(&mut self, seg: u16, off: u16, src: &[u8]) {
+        self.inner.poke_seg_off(seg, off, src);
+    }
+
+    pub fn apply_cpu_patch(&mut self, patch: &CpuRegPatch) -> Result<(), String> {
+        self.inner.apply_cpu_patch(patch)
     }
 }
 

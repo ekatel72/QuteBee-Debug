@@ -586,3 +586,90 @@ fn i286_pc98_port_f0_shut0_protected_to_real_return() {
     m.data_bus.write_port_u8(0xF2, 0x00);
     assert_eq!(m.data_bus.read16(0x100000), 0x1234);
 }
+
+#[test]
+fn d1_i286_pm_apply_cpu_patch_valid_and_atomic_rollback() {
+    use super::cpu_state::CpuRegPatch;
+    use super::i286_types::DescriptorTableReg;
+
+    let mut m = make_286_machine(256 * 1024);
+    m.data_bus.write_port_u8(0xF2, 0x00); // A20 ON so 24-bit addresses above 1MB work
+
+    // GDT at physical 0x02000 (limit 0x0037 -> selectors 0x08..=0x30)
+    // 0x08: Ring-0 Code @ 0x020000, limit 0x0FFF, Present/Readable
+    write_desc(&mut m, 0x02000, 0x08, 0x020000, 0x0FFF, 0x9A);
+    // 0x10 (selector 0x13 with RPL=3): Ring-3 Code @ 0x030000, limit 0x0FFF, Present/Readable
+    write_desc(&mut m, 0x02000, 0x10, 0x030000, 0x0FFF, 0xFA);
+    // 0x18: Ring-0 Writable Data @ 0x110000 (above 1MB), limit 0x1FFF, Present
+    write_desc(&mut m, 0x02000, 0x18, 0x110000, 0x1FFF, 0x92);
+    // 0x20: Read-Only Data @ 0x040000 (valid for DS/ES, invalid for SS)
+    write_desc(&mut m, 0x02000, 0x20, 0x040000, 0x0FFF, 0x90);
+    // 0x28: Not-Present Code @ 0x050000 (invalid for CS)
+    write_desc(&mut m, 0x02000, 0x28, 0x050000, 0x0FFF, 0x1A);
+
+    m.cpu.gdtr = DescriptorTableReg {
+        base: 0x02000,
+        limit: 0x0037,
+    };
+    m.cpu.msw |= MSW_PE;
+    assert!(m.cpu.is_protected_mode());
+
+    // Place `INC AX` (0x40) at Ring-3 code 0x030010
+    write_phys(&mut m, 0x030010, &[0x40]);
+
+    // 1. Valid Protected Mode patch: Ring-3 CS, >1MB DS/SS, null ES, debugger-privileged FLAGS
+    let valid_patch = CpuRegPatch::empty()
+        .with_ax(0x4242)
+        .with_cs_ip(0x0013, 0x0010)
+        .with_ds(0x0018)
+        .with_ss(0x0018)
+        .with_es(0x0000)
+        .with_flags(0x7202); // NT=1, IOPL=3, IF=1
+    m.apply_cpu_patch(&valid_patch)
+        .expect("valid PM patch should succeed");
+
+    let snap = m.snapshot().cpu;
+    assert_eq!(snap.protected_mode, 1);
+    assert_eq!(snap.cpl, 3);
+    assert_eq!(snap.ax, 0x4242);
+    assert_eq!(snap.cs, 0x0013);
+    assert_eq!(snap.ip, 0x0010);
+    assert_eq!(snap.phys_pc, 0x030010);
+    assert_eq!(snap.seg_cache[0].valid, 0); // ES = null
+    assert_eq!(snap.seg_cache[1].base, 0x030000); // CS
+    assert_eq!(snap.seg_cache[2].base, 0x110000); // SS
+    assert_eq!(snap.seg_cache[3].base, 0x110000); // DS
+    assert_eq!(snap.flags & 0x7200, 0x7200); // NT=1, IOPL=3, IF=1
+    assert!(!m.cpu.is_faulted());
+
+    // 2. Invalid PM patches must fail atomically (no partial mutation, no guest fault)
+    let invalid_patches = [
+        // Null CS
+        CpuRegPatch::empty().with_ax(0x9999).with_cs(0x0000),
+        // Null SS
+        CpuRegPatch::empty().with_ax(0x9999).with_ss(0x0000),
+        // Read-only data segment for SS
+        CpuRegPatch::empty().with_ax(0x9999).with_ss(0x0020),
+        // Not-present code segment for CS
+        CpuRegPatch::empty().with_ax(0x9999).with_cs(0x0028),
+        // Out-of-limit GDT selector for DS
+        CpuRegPatch::empty().with_ax(0x9999).with_ds(0x0080),
+    ];
+    for bad in invalid_patches {
+        assert!(
+            m.apply_cpu_patch(&bad).is_err(),
+            "invalid PM patch should be rejected: {bad:?}"
+        );
+        let after = m.snapshot().cpu;
+        assert_eq!(after.ax, 0x4242, "AX must not be mutated on failed patch");
+        assert_eq!(after.cs, 0x0013);
+        assert_eq!(after.ss, 0x0018);
+        assert_eq!(after.ds, 0x0018);
+        assert!(!m.cpu.is_faulted());
+    }
+
+    // 3. Stepping executes the patched PM instruction stream cleanly
+    m.step_instruction();
+    assert_eq!(m.snapshot().cpu.ax, 0x4243);
+    assert_eq!(m.snapshot().cpu.ip, 0x0011);
+}

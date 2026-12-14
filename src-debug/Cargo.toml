@@ -1,0 +1,15 @@
+[package]
+name = "qutebee-debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "qutebee_debug"
+
+[dependencies]
+qutebee-core = { path = "../src-core" }
+anyhow = "1.0"
+log = { version = "0.4", features = ["release_max_level_warn"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.0"

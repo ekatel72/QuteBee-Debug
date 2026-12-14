@@ -12,6 +12,141 @@ use crate::machine::snapshot::{
     CpuSnapshot, DescriptorTableSnapshot, SegmentCacheSnapshot, CPU_MODEL_I286, CPU_MODEL_V30,
 };
 
+// --- Partial CPU register patch (C-ABI compatible for FFI & debugger) ---
+
+pub const CPU_PATCH_AX: u32 = 1 << 0;
+pub const CPU_PATCH_BX: u32 = 1 << 1;
+pub const CPU_PATCH_CX: u32 = 1 << 2;
+pub const CPU_PATCH_DX: u32 = 1 << 3;
+pub const CPU_PATCH_SP: u32 = 1 << 4;
+pub const CPU_PATCH_BP: u32 = 1 << 5;
+pub const CPU_PATCH_SI: u32 = 1 << 6;
+pub const CPU_PATCH_DI: u32 = 1 << 7;
+pub const CPU_PATCH_ES: u32 = 1 << 8;
+pub const CPU_PATCH_CS: u32 = 1 << 9;
+pub const CPU_PATCH_SS: u32 = 1 << 10;
+pub const CPU_PATCH_DS: u32 = 1 << 11;
+pub const CPU_PATCH_IP: u32 = 1 << 12;
+pub const CPU_PATCH_FLAGS: u32 = 1 << 13;
+
+/// Bitmask-driven partial update payload for architectural 16-bit CPU registers.
+/// Only fields whose corresponding `CPU_PATCH_*` bit is set in `mask` are written.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuRegPatch {
+    pub mask: u32,
+    pub ax: u16,
+    pub bx: u16,
+    pub cx: u16,
+    pub dx: u16,
+    pub sp: u16,
+    pub bp: u16,
+    pub si: u16,
+    pub di: u16,
+    pub es: u16,
+    pub cs: u16,
+    pub ss: u16,
+    pub ds: u16,
+    pub ip: u16,
+    pub flags: u16,
+}
+
+impl CpuRegPatch {
+    pub const fn empty() -> Self {
+        Self {
+            mask: 0,
+            ax: 0,
+            bx: 0,
+            cx: 0,
+            dx: 0,
+            sp: 0,
+            bp: 0,
+            si: 0,
+            di: 0,
+            es: 0,
+            cs: 0,
+            ss: 0,
+            ds: 0,
+            ip: 0,
+            flags: 0,
+        }
+    }
+
+    pub const fn with_ax(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_AX;
+        self.ax = v;
+        self
+    }
+    pub const fn with_bx(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_BX;
+        self.bx = v;
+        self
+    }
+    pub const fn with_cx(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_CX;
+        self.cx = v;
+        self
+    }
+    pub const fn with_dx(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_DX;
+        self.dx = v;
+        self
+    }
+    pub const fn with_sp(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_SP;
+        self.sp = v;
+        self
+    }
+    pub const fn with_bp(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_BP;
+        self.bp = v;
+        self
+    }
+    pub const fn with_si(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_SI;
+        self.si = v;
+        self
+    }
+    pub const fn with_di(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_DI;
+        self.di = v;
+        self
+    }
+    pub const fn with_es(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_ES;
+        self.es = v;
+        self
+    }
+    pub const fn with_cs(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_CS;
+        self.cs = v;
+        self
+    }
+    pub const fn with_ss(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_SS;
+        self.ss = v;
+        self
+    }
+    pub const fn with_ds(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_DS;
+        self.ds = v;
+        self
+    }
+    pub const fn with_ip(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_IP;
+        self.ip = v;
+        self
+    }
+    pub const fn with_cs_ip(self, cs: u16, ip: u16) -> Self {
+        self.with_cs(cs).with_ip(ip)
+    }
+    pub const fn with_flags(mut self, v: u16) -> Self {
+        self.mask |= CPU_PATCH_FLAGS;
+        self.flags = v;
+        self
+    }
+}
+
 pub(super) const CYCLES_V30: [u64; 212] = [
     50, 39, /* exception, IRET */
     0, 0, 3, 2, /* INT3 (+50=50), INT imm (+50=50), INTO nt (3), INTO t (+50=52) */

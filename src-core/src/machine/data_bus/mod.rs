@@ -420,16 +420,20 @@ impl DataBus {
         let _ = self.cbus.sasi_mut().unmount(0);
         let _ = self.cbus.sasi_mut().unmount(1);
         if let Some(ref hd0) = config.pc98.hd0_path {
-            self.cbus
-                .sasi_mut()
-                .mount_file(0, hd0)
-                .expect("Failed to mount PC-98 hd0 (SASI #0) image");
+            let res = if config.pc98.hdd_cow_overlay {
+                self.cbus.sasi_mut().mount_file_cow(0, hd0)
+            } else {
+                self.cbus.sasi_mut().mount_file(0, hd0)
+            };
+            res.expect("Failed to mount PC-98 hd0 (SASI #0) image");
         }
         if let Some(ref hd1) = config.pc98.hd1_path {
-            self.cbus
-                .sasi_mut()
-                .mount_file(1, hd1)
-                .expect("Failed to mount PC-98 hd1 (SASI #1) image");
+            let res = if config.pc98.hdd_cow_overlay {
+                self.cbus.sasi_mut().mount_file_cow(1, hd1)
+            } else {
+                self.cbus.sasi_mut().mount_file(1, hd1)
+            };
+            res.expect("Failed to mount PC-98 hd1 (SASI #1) image");
         }
         if self.cbus.sasi().has_extended_or_ide_drive() {
             if config.pc98.sasi_rom_data.is_some() {

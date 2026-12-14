@@ -77,6 +77,18 @@ pub struct FrameBuffer {
     pub height: u32,
 }
 
+impl FrameBuffer {
+    /// Returns an empty zero-sized framebuffer (used when `FrameCaptureOptions::skip_render` is true).
+    pub fn empty() -> Self {
+        Self {
+            pixels: Vec::new(),
+            stride: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
 /// Optional extra payloads attached to `FrameOutput` for analysis / replay / diagnostics.
 /// Default is all `false` so interactive GUI frames pay zero copy overhead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -85,6 +97,8 @@ pub struct FrameCaptureOptions {
     pub include_palette: bool,
     pub include_snapshot: bool,
     pub include_text_utf8: bool,
+    /// When `true`, skips GDC software pixel rendering (`render_screen()`) and returns `FrameBuffer::empty()`.
+    pub skip_render: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

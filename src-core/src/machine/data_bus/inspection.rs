@@ -62,6 +62,18 @@ impl DataBus {
         }
     }
 
+    /// Side-effect-free real-mode `seg:off` write (wraps offset within 64KB segment, respects A20).
+    pub fn poke_seg_off(&mut self, seg: u16, off: u16, src: &[u8]) {
+        let base = Self::segment_base(seg);
+        for (i, &byte) in src.iter().enumerate() {
+            let cur_off = off.wrapping_add(i as u16);
+            let phys = self
+                .mem_map
+                .resolve_addr24(base.wrapping_add(cur_off as u32));
+            self.poke_phys(phys, &[byte]);
+        }
+    }
+
     pub fn peek_u8(&self, addr32: u32) -> u8 {
         let phys = self.mem_map.resolve_addr24(addr32);
         self.peek_phys_u8(phys)

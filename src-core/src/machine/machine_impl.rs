@@ -4,7 +4,7 @@
 // Original work: Copyright (C) 2020 Mike Chambers (GPL-2.0-or-later).
 
 use super::{
-    cpu::{CpuFault, REG_BP, REG_CS, REG_SS},
+    cpu::{CpuFault, CpuRegPatch, REG_BP, REG_CS, REG_SS},
     debug_probe::{DiagnosticCapture, PROFILE_FRAMES},
     modules::{
         audio::{pc98_mpu98ii::Mpu98iiStatus, sf2_synth::LoadedSoundFont},
@@ -155,10 +155,22 @@ impl Machine {
 
     pub fn poke_phys(&mut self, addr24: u32, src: &[u8]) {
         self.data_bus.poke_phys(addr24, src);
+        // Flush prefetch queue so patched code near CS:IP is never fetched stale.
+        self.cpu.flush_prefetch();
     }
 
     pub fn peek_seg_off(&self, seg: u16, off: u16, dst: &mut [u8]) {
         self.data_bus.peek_seg_off(seg, off, dst);
+    }
+
+    pub fn poke_seg_off(&mut self, seg: u16, off: u16, src: &[u8]) {
+        self.data_bus.poke_seg_off(seg, off, src);
+        // Flush prefetch queue so patched code near CS:IP is never fetched stale.
+        self.cpu.flush_prefetch();
+    }
+
+    pub fn apply_cpu_patch(&mut self, patch: &CpuRegPatch) -> std::result::Result<(), String> {
+        self.cpu.apply_patch(&mut self.data_bus, patch)
     }
 
     pub fn read_tvram(&self) -> [u8; 0x4000] {

@@ -3071,6 +3071,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qutebee-debug"
+version = "2026.12.13"
+dependencies = [
+ "anyhow",
+ "log",
+ "qutebee-core",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "qutebee-gui"
 version = "2026.12.13"
 dependencies = [

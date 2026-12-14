@@ -427,6 +427,7 @@ fn p22_frame_output_and_headless_determinism() {
         include_palette: true,
         include_snapshot: true,
         include_text_utf8: true,
+        skip_render: false,
     };
 
     core_a.push_key(0x1D, true);
@@ -518,4 +519,155 @@ fn p22_poke_phys_respects_extended_bank_windows() {
     assert_eq!(b, [0x11]);
     m.peek_phys(0x0A_0010, &mut b);
     assert_eq!(b, [0x22]);
+}
+
+#[test]
+fn d1_poke_seg_off_flushes_prefetch_and_updates_ram() {
+    use crate::emu_api::{CpuRegPatch, StopReason};
+
+    // F800:0000: NOP; JMP FAR 0000:0500
+    let itf_code = [0x90, 0xEA, 0x00, 0x05, 0x00, 0x00];
+    let mut core = make_p22_emu_core(&itf_code, true);
+
+    // Write initial code at 0000:0500: MOV AX, 0x1111; NOP; MOV AX, 0x2222
+    core.poke_seg_off(0x0000, 0x0500, &[0xB8, 0x11, 0x11, 0x90, 0xB8, 0x22, 0x22]);
+    let mut readback = [0u8; 7];
+    core.peek_seg_off(0x0000, 0x0500, &mut readback);
+    assert_eq!(readback, [0xB8, 0x11, 0x11, 0x90, 0xB8, 0x22, 0x22]);
+
+    // Jump straight to 0000:0500 via CpuRegPatch and execute MOV AX, 0x1111
+    core.apply_cpu_patch(&CpuRegPatch::empty().with_cs_ip(0x0000, 0x0500))
+        .expect("patch CS:IP");
+    assert_eq!(
+        core.step_instruction().stop_reason,
+        StopReason::StepComplete
+    );
+    assert_eq!(core.snapshot().cpu.ax, 0x1111);
+
+    // Patch the upcoming instruction (within 6-byte prefetch distance!) to MOV AX, 0x7777
+    core.poke_seg_off(0x0000, 0x0504, &[0xB8, 0x77, 0x77]);
+    assert_eq!(
+        core.step_instruction().stop_reason,
+        StopReason::StepComplete
+    ); // NOP
+    assert_eq!(
+        core.step_instruction().stop_reason,
+        StopReason::StepComplete
+    ); // patched MOV AX
+    assert_eq!(core.snapshot().cpu.ax, 0x7777);
+}
+
+#[test]
+fn d1_cpu_reg_patch_updates_real_mode_regs_flags_and_seg_cache() {
+    use crate::emu_api::CpuRegPatch;
+
+    let mut core = make_p22_emu_core(&[0x90, 0xEB, 0xFD], true);
+    let patch = CpuRegPatch::empty()
+        .with_ax(0x1234)
+        .with_bx(0x5678)
+        .with_cx(0x9ABC)
+        .with_dx(0xDEF0)
+        .with_sp(0x4000)
+        .with_bp(0x4100)
+        .with_si(0x0100)
+        .with_di(0x0200)
+        .with_ds(0x2000)
+        .with_es(0x3000)
+        .with_ss(0x1000)
+        .with_cs_ip(0x0800, 0x0010)
+        .with_flags(0x0241); // CF=1, ZF=1, IF=1
+
+    core.apply_cpu_patch(&patch).expect("apply_cpu_patch");
+    let cpu = core.snapshot().cpu;
+    assert_eq!(cpu.ax, 0x1234);
+    assert_eq!(cpu.bx, 0x5678);
+    assert_eq!(cpu.cx, 0x9ABC);
+    assert_eq!(cpu.dx, 0xDEF0);
+    assert_eq!(cpu.sp, 0x4000);
+    assert_eq!(cpu.bp, 0x4100);
+    assert_eq!(cpu.si, 0x0100);
+    assert_eq!(cpu.di, 0x0200);
+    assert_eq!(cpu.ds, 0x2000);
+    assert_eq!(cpu.es, 0x3000);
+    assert_eq!(cpu.ss, 0x1000);
+    assert_eq!(cpu.cs, 0x0800);
+    assert_eq!(cpu.ip, 0x0010);
+    assert_eq!(cpu.phys_pc, 0x08010);
+    assert_eq!(cpu.seg_cache[0].base, 0x30000); // ES
+    assert_eq!(cpu.seg_cache[1].base, 0x08000); // CS
+    assert_eq!(cpu.seg_cache[2].base, 0x10000); // SS
+    assert_eq!(cpu.seg_cache[3].base, 0x20000); // DS
+    assert_eq!(cpu.flags & 0x0241, 0x0241);
+    assert_eq!(cpu.prefetch_len, 0);
+}
+
+#[test]
+fn d1_skip_render_returns_empty_framebuffer() {
+    use crate::emu_api::FrameCaptureOptions;
+
+    let mut core = make_p22_emu_core(&[0x90, 0xEB, 0xFD], true);
+    let skipped = core.step_frame_queued(FrameCaptureOptions {
+        skip_render: true,
+        include_snapshot: true,
+        ..FrameCaptureOptions::default()
+    });
+    assert!(skipped.framebuffer.pixels.is_empty());
+    assert_eq!(skipped.framebuffer.width, 0);
+    assert_eq!(skipped.framebuffer.height, 0);
+    assert!(skipped.snapshot.is_some());
+
+    let rendered = core.step_frame_queued(FrameCaptureOptions::default());
+    assert!(!rendered.framebuffer.pixels.is_empty());
+    assert_eq!(rendered.framebuffer.width, 640);
+    assert_eq!(rendered.framebuffer.height, 400);
+}
+
+#[test]
+fn d1_hdd_cow_overlay_never_modifies_host_file() {
+    use crate::emu_api::HddImage;
+    use crate::machine::modules::disk::hdd::SASI_SPECS;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "qutebee_d1_cow_{}_{}.hdi",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // Create minimal 5MB HDI file
+    let body = SASI_SPECS[0].body_bytes() as usize;
+    let mut raw = vec![0u8; 4096 + body];
+    raw[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    raw[12..16].copy_from_slice(&(body as u32).to_le_bytes());
+    raw[16..20].copy_from_slice(&256u32.to_le_bytes());
+    raw[20..24].copy_from_slice(&33u32.to_le_bytes());
+    raw[24..28].copy_from_slice(&4u32.to_le_bytes());
+    raw[28..32].copy_from_slice(&153u32.to_le_bytes());
+    raw[4096] = 0xAA;
+    std::fs::write(&tmp_path, &raw).expect("write temp HDI");
+
+    {
+        let mut img = HddImage::open_cow(&tmp_path).expect("open_cow");
+        assert!(img.is_cow());
+        let mut sec = [0u8; 256];
+        img.read_sector(0, &mut sec).expect("read original");
+        assert_eq!(sec[0], 0xAA);
+
+        sec[0] = 0x55;
+        img.write_sector(0, &sec).expect("write CoW");
+        assert_eq!(img.dirty_sector_count(), 1);
+
+        let mut verify = [0u8; 256];
+        img.read_sector(0, &mut verify).expect("read patched");
+        assert_eq!(verify[0], 0x55);
+
+        img.flush().expect("flush is no-op in CoW mode");
+    }
+
+    // Host file must remain completely untouched
+    let after = std::fs::read(&tmp_path).expect("read back host file");
+    assert_eq!(after[4096], 0xAA);
+    let _ = std::fs::remove_file(&tmp_path);
 }

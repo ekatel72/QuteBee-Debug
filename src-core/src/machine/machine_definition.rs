@@ -132,6 +132,10 @@ pub struct Pc98Config {
     pub hd0_path: Option<PathBuf>,
     #[serde(skip)]
     pub hd1_path: Option<PathBuf>,
+    /// When `true`, `hd0_path` / `hd1_path` are mounted via `HddImage::open_cow`
+    /// so guest writes stay in memory and never modify the host HDD image files.
+    #[serde(skip)]
+    pub hdd_cow_overlay: bool,
     #[serde(skip)]
     pub midi_sf2_path: Option<PathBuf>,
 }
@@ -176,6 +180,7 @@ impl Default for Pc98Config {
             fd1_data: None,
             hd0_path: None,
             hd1_path: None,
+            hdd_cow_overlay: false,
             midi_sf2_path: None,
         }
     }

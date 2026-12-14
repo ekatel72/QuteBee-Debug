@@ -5,8 +5,10 @@
 
 use super::{
     cpu_state::{
-        Cpu, TimingType, REG_AX, REG_BP, REG_BX, REG_CS, REG_CX, REG_DI, REG_DS, REG_DX, REG_ES,
-        REG_SI, REG_SP, REG_SS,
+        Cpu, CpuRegPatch, TimingType, CPU_PATCH_AX, CPU_PATCH_BP, CPU_PATCH_BX, CPU_PATCH_CS,
+        CPU_PATCH_CX, CPU_PATCH_DI, CPU_PATCH_DS, CPU_PATCH_DX, CPU_PATCH_ES, CPU_PATCH_FLAGS,
+        CPU_PATCH_IP, CPU_PATCH_SI, CPU_PATCH_SP, CPU_PATCH_SS, REG_AX, REG_BP, REG_BX, REG_CS,
+        REG_CX, REG_DI, REG_DS, REG_DX, REG_ES, REG_SI, REG_SP, REG_SS,
     },
     i286_types::{
         CpuFault, CpuModel, DescriptorTableReg, RawDescriptor, SegmentCache, EXC_DF,
@@ -1589,5 +1591,170 @@ impl Cpu {
     #[inline]
     pub fn is_protected_mode(&self) -> bool {
         self.cpu_model == CpuModel::I286 && (self.msw & MSW_PE) != 0
+    }
+
+    /// Validates a segment selector in 80286 Protected Mode without raising guest faults.
+    fn resolve_pm_segment_for_debugger(
+        &self,
+        databus: &mut DataBus,
+        seg_id: usize,
+        selector: u16,
+    ) -> Result<SegmentCache, String> {
+        let is_null = (selector & 0xFFFC) == 0;
+        if seg_id == REG_CS {
+            if is_null {
+                return Err("Cannot set null selector to CS in 80286 Protected Mode".to_string());
+            }
+            let desc = self.read_descriptor(databus, selector).map_err(|f| {
+                format!(
+                    "Invalid CS selector 0x{selector:04X} in Protected Mode (fault vector 0x{:02X})",
+                    f.vector
+                )
+            })?;
+            let cache = desc.to_cache();
+            if cache.is_system() || !cache.is_code() || !cache.is_present() {
+                return Err(format!(
+                    "CS selector 0x{selector:04X} is not a present code segment (access=0x{:02X})",
+                    cache.access
+                ));
+            }
+            return Ok(cache);
+        }
+
+        if seg_id == REG_SS {
+            if is_null {
+                return Err("Cannot set null selector to SS in 80286 Protected Mode".to_string());
+            }
+            let desc = self.read_descriptor(databus, selector).map_err(|f| {
+                format!(
+                    "Invalid SS selector 0x{selector:04X} in Protected Mode (fault vector 0x{:02X})",
+                    f.vector
+                )
+            })?;
+            let cache = desc.to_cache();
+            if cache.is_system() || !cache.is_writable() || !cache.is_present() {
+                return Err(format!(
+                    "SS selector 0x{selector:04X} is not a present writable data segment (access=0x{:02X})",
+                    cache.access
+                ));
+            }
+            return Ok(cache);
+        }
+
+        // DS / ES allow null selector in Protected Mode.
+        if is_null {
+            return Ok(SegmentCache::invalid());
+        }
+        let desc = self.read_descriptor(databus, selector).map_err(|f| {
+            format!(
+                "Invalid data selector 0x{selector:04X} in Protected Mode (fault vector 0x{:02X})",
+                f.vector
+            )
+        })?;
+        let cache = desc.to_cache();
+        if cache.is_system() || !cache.is_readable() || !cache.is_present() {
+            return Err(format!(
+                "Data selector 0x{selector:04X} is not a present readable segment (access=0x{:02X})",
+                cache.access
+            ));
+        }
+        Ok(cache)
+    }
+
+    /// Atomically applies a debugger `CpuRegPatch`, keeping hidden 80286 segment caches,
+    /// CPL, REP continuation state, and the 6-byte prefetch queue consistent.
+    pub fn apply_patch(
+        &mut self,
+        databus: &mut DataBus,
+        patch: &CpuRegPatch,
+    ) -> Result<(), String> {
+        let mask = patch.mask;
+        if mask == 0 {
+            return Ok(());
+        }
+
+        let pm = self.is_protected_mode();
+        let seg_specs: [(u32, usize, u16); 4] = [
+            (CPU_PATCH_ES, REG_ES, patch.es),
+            (CPU_PATCH_CS, REG_CS, patch.cs),
+            (CPU_PATCH_SS, REG_SS, patch.ss),
+            (CPU_PATCH_DS, REG_DS, patch.ds),
+        ];
+
+        // Phase 1: Validate all requested segment selectors before mutating any state.
+        let mut resolved_caches: [Option<(u16, SegmentCache)>; 4] = [None; 4];
+        for (bit, seg_id, sel) in seg_specs {
+            if (mask & bit) != 0 {
+                let cache = if pm {
+                    self.resolve_pm_segment_for_debugger(databus, seg_id, sel)?
+                } else {
+                    SegmentCache::real_mode(sel)
+                };
+                resolved_caches[seg_id] = Some((sel, cache));
+            }
+        }
+
+        // Phase 2: Commit all validated changes.
+        if (mask & CPU_PATCH_AX) != 0 {
+            self.regs[REG_AX] = patch.ax;
+        }
+        if (mask & CPU_PATCH_BX) != 0 {
+            self.regs[REG_BX] = patch.bx;
+        }
+        if (mask & CPU_PATCH_CX) != 0 {
+            self.regs[REG_CX] = patch.cx;
+        }
+        if (mask & CPU_PATCH_DX) != 0 {
+            self.regs[REG_DX] = patch.dx;
+        }
+        if (mask & CPU_PATCH_SP) != 0 {
+            self.regs[REG_SP] = patch.sp;
+        }
+        if (mask & CPU_PATCH_BP) != 0 {
+            self.regs[REG_BP] = patch.bp;
+        }
+        if (mask & CPU_PATCH_SI) != 0 {
+            self.regs[REG_SI] = patch.si;
+        }
+        if (mask & CPU_PATCH_DI) != 0 {
+            self.regs[REG_DI] = patch.di;
+        }
+
+        let mut code_ptr_changed = false;
+        for (seg_id, entry) in resolved_caches.into_iter().enumerate() {
+            if let Some((sel, cache)) = entry {
+                self.seg_regs[seg_id] = sel;
+                self.seg_cache[seg_id] = cache;
+                if seg_id == REG_CS {
+                    if pm {
+                        self.cpl = (sel & 3) as u8;
+                    }
+                    code_ptr_changed = true;
+                }
+            }
+        }
+
+        if (mask & CPU_PATCH_IP) != 0 {
+            self.ip = patch.ip;
+            code_ptr_changed = true;
+        }
+
+        if code_ptr_changed {
+            self.first_ip = self.ip;
+            self.rep_resume = None;
+            self.flush_prefetch();
+        }
+
+        if (mask & CPU_PATCH_FLAGS) != 0 {
+            if pm {
+                // Debugger privilege: allow updating IF/IOPL/NT regardless of current CPL.
+                self.parse_flags_word_pm(patch.flags, 0, 3);
+            } else {
+                self.parse_flags_word(patch.flags);
+            }
+            self.trap_toggle = false;
+        }
+
+        Ok(())
     }
 }

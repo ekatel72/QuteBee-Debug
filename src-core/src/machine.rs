@@ -17,7 +17,11 @@ mod timing;
 pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, CbusSlotInfo};
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;
 pub use chipset::upd4990::{RtcClockSource, RtcDateTime};
-pub use cpu::CpuModel;
+pub use cpu::{
+    CpuModel, CpuRegPatch, CPU_PATCH_AX, CPU_PATCH_BP, CPU_PATCH_BX, CPU_PATCH_CS, CPU_PATCH_CX,
+    CPU_PATCH_DI, CPU_PATCH_DS, CPU_PATCH_DX, CPU_PATCH_ES, CPU_PATCH_FLAGS, CPU_PATCH_IP,
+    CPU_PATCH_SI, CPU_PATCH_SP, CPU_PATCH_SS,
+};
 pub use debug_probe::{
     DebugProbe, DiagnosticCapture, DiagnosticHotspot, DiagnosticIoEntry, DiagnosticProfileSummary,
     DiagnosticSoftInt, PROFILE_FRAMES,

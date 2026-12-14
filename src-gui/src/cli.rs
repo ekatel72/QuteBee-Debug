@@ -8,7 +8,8 @@ const AUTOSTART_FLAG_LONG: &str = "--autostart";
 const HELP_FLAG_SHORT: &str = "-h";
 const HELP_FLAG_LONG: &str = "--help";
 
-const USAGE: &str = "Usage: qutebee-debug [-c | --config <PATH>] [-a | --autostart] [-h | --help]\n  \
+const USAGE: &str =
+    "Usage: qutebee-debug [-c | --config <PATH>] [-a | --autostart] [-h | --help]\n  \
 -c, --config <PATH>  Path to config.toml (no fallback search)\n  \
 -a, --autostart      Skip settings window and start emulation immediately\n  \
 -h, --help           Show this help";

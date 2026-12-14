@@ -5,6 +5,7 @@
 // Geometry table and container headers referenced from NP2 (`fdd/sxsihdd.c`, `fdd/sxsihdd.h`).
 
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -264,6 +265,12 @@ pub enum HddError {
 
 enum HddStorage {
     File(File),
+    /// Strictly read-only backing file with an in-memory per-LBA Copy-on-Write overlay.
+    /// Guest writes succeed in memory while never touching the host image file.
+    CowFile {
+        file: File,
+        overlay: HashMap<u32, Vec<u8>>,
+    },
     Memory(Vec<u8>),
 }
 
@@ -613,6 +620,39 @@ impl HddImage {
         })
     }
 
+    /// Opens a host HDD image file strictly read-only with an in-memory CoW write overlay.
+    /// Writes remain in memory and `flush()` never modifies the backing file on disk.
+    pub fn open_cow(path: &Path) -> Result<Self> {
+        let geometry = Self::probe(path)?;
+        let file = File::open(path).with_context(|| {
+            format!(
+                "Failed to open HDD image (CoW read-only): {}",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            storage: HddStorage::CowFile {
+                file,
+                overlay: HashMap::new(),
+            },
+            path: Some(path.to_path_buf()),
+            geometry,
+            write_protected: false,
+            dirty: false,
+        })
+    }
+
+    pub fn is_cow(&self) -> bool {
+        matches!(self.storage, HddStorage::CowFile { .. })
+    }
+
+    pub fn dirty_sector_count(&self) -> usize {
+        match &self.storage {
+            HddStorage::CowFile { overlay, .. } => overlay.len(),
+            _ => 0,
+        }
+    }
+
     pub fn from_bytes_sasi(data: Vec<u8>, path: Option<PathBuf>) -> Result<Self> {
         Self::from_bytes(data, path)
     }
@@ -653,6 +693,16 @@ impl HddImage {
                 file.read_exact(&mut out[..sec_len])
                     .map_err(|_| HddError::IoError)?;
             }
+            HddStorage::CowFile { file, overlay } => {
+                if let Some(patched) = overlay.get(&lba) {
+                    out[..sec_len].copy_from_slice(&patched[..sec_len]);
+                } else {
+                    file.seek(SeekFrom::Start(off))
+                        .map_err(|_| HddError::IoError)?;
+                    file.read_exact(&mut out[..sec_len])
+                        .map_err(|_| HddError::IoError)?;
+                }
+            }
             HddStorage::Memory(buf) => {
                 let start = off as usize;
                 let end = start + sec_len;
@@ -680,6 +730,9 @@ impl HddImage {
                     .map_err(|_| HddError::IoError)?;
                 file.write_all(&src[..sec_len])
                     .map_err(|_| HddError::IoError)?;
+            }
+            HddStorage::CowFile { overlay, .. } => {
+                overlay.insert(lba, src[..sec_len].to_vec());
             }
             HddStorage::Memory(buf) => {
                 let start = off as usize;
@@ -719,13 +772,17 @@ impl HddImage {
         if !self.dirty {
             return Ok(());
         }
-        if let HddStorage::File(ref mut file) = self.storage {
-            file.flush()
-                .with_context(|| format!("Failed to flush HDD image: {:?}", self.path))?;
-            file.sync_data()
-                .with_context(|| format!("Failed to sync HDD image: {:?}", self.path))?;
+        match &mut self.storage {
+            HddStorage::File(file) => {
+                file.flush()
+                    .with_context(|| format!("Failed to flush HDD image: {:?}", self.path))?;
+                file.sync_data()
+                    .with_context(|| format!("Failed to sync HDD image: {:?}", self.path))?;
+                self.dirty = false;
+            }
+            // Non-destructive CoW / in-memory images never write back to the backing file.
+            HddStorage::CowFile { .. } | HddStorage::Memory(_) => {}
         }
-        self.dirty = false;
         Ok(())
     }
 }
