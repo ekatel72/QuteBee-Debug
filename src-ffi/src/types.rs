@@ -8,7 +8,7 @@ use std::mem::size_of;
 
 /// Monotonic C ABI version for `qutebee-ffi`.
 /// Increment whenever an existing exported symbol signature or struct layout changes incompatibly.
-pub const QB_FFI_ABI_VERSION: u32 = 1;
+pub const QB_FFI_ABI_VERSION: u32 = 2;
 
 // --- ResetKind constants ---
 pub const QB_RESET_SOFT: u32 = 0;
@@ -65,6 +65,18 @@ const _: () = {
     assert!(CBUS_KIND_IDE == qutebee_core::emu_api::CBUS_KIND_IDE);
     assert!(CBUS_KIND_MPU98II == qutebee_core::emu_api::CBUS_KIND_MPU98II);
     assert!(CBUS_KIND_CUSTOM == qutebee_core::emu_api::CBUS_KIND_CUSTOM);
+};
+
+// --- Framebuffer & audio constants (verified against qutebee-core at compile time) ---
+pub const QB_FB_WIDTH: u32 = 640;
+pub const QB_FB_HEIGHT: u32 = 400;
+pub const QB_AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const QB_AUDIO_CHANNELS: u32 = 2;
+
+const _: () = {
+    assert!(QB_FB_WIDTH == qutebee_core::types::PC98_FB_WIDTH);
+    assert!(QB_FB_HEIGHT == qutebee_core::types::PC98_FB_HEIGHT);
+    assert!(QB_AUDIO_SAMPLE_RATE == qutebee_core::types::SAMPLE_RATE as u32);
 };
 
 /// Status code returned by `qutebee-ffi` C ABI functions.

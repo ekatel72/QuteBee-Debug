@@ -68,6 +68,9 @@ class QuteBeeUnsupportedError(QuteBeeError, NotImplementedError):
     """Raised on QB_ERR_UNSUPPORTED."""
 
 
+class QuteBeeTimeoutError(QuteBeeError, TimeoutError):
+    """Raised when a polling helper such as `wait_for_text()` exceeds its frame timeout."""
+
 _STATUS_TO_EXC: dict[int, type[QuteBeeError]] = {
     int(QbStatus.ERR_INVALID_ARG): QuteBeeInvalidArgError,
     int(QbStatus.ERR_NULL_PTR): QuteBeeNullPointerError,

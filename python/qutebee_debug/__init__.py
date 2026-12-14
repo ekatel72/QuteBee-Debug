@@ -14,9 +14,12 @@ from .errors import (
     QuteBeeLibraryNotFoundError,
     QuteBeeNullPointerError,
     QuteBeePanicError,
+    QuteBeeTimeoutError,
     QuteBeeUnsupportedError,
     QuteBeeUtf8Error,
 )
+from .input import ASCII_TO_PC98, Key, MouseButton, ascii_to_pc98_sequence
+from .media import AudioRecorder, FrameArchiveView, write_png_rgba, write_wav_f32_stereo
 from .session import BaseSession, HeadlessSession, QuteBee
 from .types import (
     CaptureFlags,
@@ -53,4 +56,13 @@ __all__ = [
     "ResetKind",
     "RtcDateTime",
     "StopReason",
+    "QuteBeeTimeoutError",
+    "ascii_to_pc98_sequence",
+    "write_png_rgba",
+    "write_wav_f32_stereo",
+    "ASCII_TO_PC98",
+    "Key",
+    "MouseButton",
+    "AudioRecorder",
+    "FrameArchiveView",
 ]

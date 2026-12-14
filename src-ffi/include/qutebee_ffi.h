@@ -13,7 +13,7 @@
  * Monotonic C ABI version for `qutebee-ffi`.
  * Increment whenever an existing exported symbol signature or struct layout changes incompatibly.
  */
-#define QB_FFI_ABI_VERSION 1
+#define QB_FFI_ABI_VERSION 2
 
 #define QB_RESET_SOFT 0
 
@@ -70,6 +70,14 @@
 #define CBUS_KIND_MPU98II 4
 
 #define CBUS_KIND_CUSTOM 5
+
+#define QB_FB_WIDTH 640
+
+#define QB_FB_HEIGHT 400
+
+#define QB_AUDIO_SAMPLE_RATE 48000
+
+#define QB_AUDIO_CHANNELS 2
 
 #define CbusSlotId_CUSTOM_BASE 4
 
@@ -582,6 +590,100 @@ uintptr_t qb_frame_meta_struct_size(void);
 uintptr_t qb_snapshot_struct_size(void);
 
 /**
+ * Configures the in-memory `FrameArchive` ring buffer capacity (`0` disables archiving).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_archive_configure(struct QbSession *handle, uint32_t capacity);
+
+/**
+ * Clears all currently archived frames without disabling the archive.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_archive_clear(struct QbSession *handle);
+
+/**
+ * Queries the current number of archived frames (`out_len`) and configured capacity (`out_capacity`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - Non-NULL output pointers (`out_len`, `out_capacity`) must be aligned and writable.
+ */
+QbStatus qb_archive_len(const struct QbSession *handle,
+                        uint32_t *out_len,
+                        uint32_t *out_capacity);
+
+/**
+ * Reads metadata for the `index`-th oldest archived frame (`0` = oldest, `len - 1` = latest).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_meta` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_archive_get_meta(const struct QbSession *handle,
+                             uint32_t index,
+                             struct QbFrameMeta *out_meta);
+
+/**
+ * Borrows the ARGB8888 pixel buffer of the `index`-th oldest archived frame without copying.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_ptr` must be non-NULL, aligned, and writable; optional outputs must be valid when non-NULL.
+ * - Borrowed pointer is invalidated by any mutating call on `handle`.
+ */
+QbStatus qb_archive_borrow_framebuffer(const struct QbSession *handle,
+                                       uint32_t index,
+                                       const uint32_t **out_ptr,
+                                       uint32_t *out_width,
+                                       uint32_t *out_height,
+                                       uint32_t *out_stride_bytes);
+
+/**
+ * Borrows the stereo interleaved `f32` audio samples of the `index`-th oldest archived frame.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_ptr` must be non-NULL, aligned, and writable; optional outputs must be valid when non-NULL.
+ * - Borrowed pointer is invalidated by any mutating call on `handle`.
+ */
+QbStatus qb_archive_borrow_audio_f32(const struct QbSession *handle,
+                                     uint32_t index,
+                                     const float **out_ptr,
+                                     uint32_t *out_sample_count,
+                                     uint32_t *out_sample_rate);
+
+/**
+ * Copies the captured UTF-8 text screen of the `index`-th oldest archived frame (or `""` if
+ * `QB_CAPTURE_TEXT_UTF8` was not set for that frame).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - If `dst_buf` is non-NULL, it must be writable for at least `dst_cap` bytes.
+ * - If `out_len` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_archive_read_text_utf8(const struct QbSession *handle,
+                                   uint32_t index,
+                                   uint8_t *dst_buf,
+                                   uint32_t dst_cap,
+                                   uint32_t *out_len);
+
+/**
+ * Exports all archived frames to `dir_path_utf8` (`manifest.json`, `audio.wav`, `frames/frame_<NNNNNNNN>.png`, `frames/frame_<NNNNNNNN>.txt`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `dir_path_utf8` must be a valid NUL-terminated UTF-8 C string.
+ */
+QbStatus qb_archive_export_dir(const struct QbSession *handle,
+                               const char *dir_path_utf8);
+
+/**
  * Returns a pointer to the thread-local UTF-8 NUL-terminated error message from the last
  * failed FFI call on the calling thread (or `""` if the last call succeeded).
  *
@@ -643,6 +745,170 @@ QbStatus qb_step_frames(struct QbSession *handle,
                         uint32_t count,
                         uint32_t capture_flags,
                         struct QbFrameMeta *out_frame_meta);
+
+/**
+ * Queues a deterministic PC-98 7-bit keyboard event (`scan_code_7bit` in `0x00..=0x7F`).
+ *
+ * - `pressed`: non-zero for key down (make), `0` for key up (break).
+ * - `fire_cycle`: `0` to dispatch immediately at the start of the next execution step,
+ *   or an absolute CPU cycle threshold for cycle-accurate injection.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call (passing NULL returns `QB_ERR_NULL_PTR`).
+ */
+QbStatus qb_push_key(struct QbSession *handle,
+                     uint8_t scan_code_7bit,
+                     uint8_t pressed,
+                     uint64_t fire_cycle);
+
+/**
+ * Queues a relative PC-98 bus-mouse movement event (`dx`, `dy`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call (passing NULL returns `QB_ERR_NULL_PTR`).
+ */
+QbStatus qb_push_mouse_move(struct QbSession *handle, int32_t dx, int32_t dy);
+
+/**
+ * Queues a PC-98 bus-mouse button event (`left != 0` for left button, `0` for right button).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call (passing NULL returns `QB_ERR_NULL_PTR`).
+ */
+QbStatus qb_push_mouse_button(struct QbSession *handle, uint8_t left, uint8_t pressed);
+
+/**
+ * Discards all queued keyboard/mouse input events that have not been dispatched yet.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call (passing NULL returns `QB_ERR_NULL_PTR`).
+ */
+QbStatus qb_clear_pending_inputs(struct QbSession *handle);
+
+/**
+ * Loads a floppy disk image from `path_utf8` and inserts it into `drive` (`0` or `1`).
+ * When the session was opened with `disk_readonly = true`, host files are never modified.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - `path_utf8` must be a valid NUL-terminated UTF-8 C string.
+ */
+QbStatus qb_insert_floppy_file(struct QbSession *handle,
+                               uint32_t drive,
+                               const char *path_utf8,
+                               uint8_t write_protected);
+
+/**
+ * Inserts an in-memory floppy disk image byte slice into `drive` (`0` or `1`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - `data` must point to at least `len` readable bytes.
+ */
+QbStatus qb_insert_floppy_bytes(struct QbSession *handle,
+                                uint32_t drive,
+                                const uint8_t *data,
+                                uintptr_t len,
+                                uint8_t write_protected);
+
+/**
+ * Ejects the floppy disk from `drive` (`0` or `1`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_eject_floppy(struct QbSession *handle, uint32_t drive);
+
+/**
+ * Updates the hardware write-protect tab state for floppy `drive` (`0` or `1`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_set_floppy_write_protected(struct QbSession *handle,
+                                       uint32_t drive,
+                                       uint8_t write_protected);
+
+/**
+ * Borrows the last executed frame's ARGB8888 (`0xFF_RR_GG_BB` `u32`) pixel buffer without copying.
+ *
+ * - The borrowed pointer remains valid until the next mutating call (`qb_step_*`, `qb_session_reset`,
+ *   `qb_session_reload_clean`, `qb_session_destroy`).
+ * - Returns `QB_ERR_INVALID_STATE` if no frame has been executed since creation/reset.
+ * - If the last frame ran with `QB_CAPTURE_SKIP_RENDER`, succeeds with `*out_ptr = NULL` and
+ *   `width = height = stride_bytes = 0`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_ptr` must be non-NULL, aligned, and writable. Optional output pointers (`out_width`,
+ *   `out_height`, `out_stride_bytes`) must be aligned and writable when non-NULL.
+ */
+QbStatus qb_borrow_framebuffer(const struct QbSession *handle,
+                               const uint32_t **out_ptr,
+                               uint32_t *out_width,
+                               uint32_t *out_height,
+                               uint32_t *out_stride_bytes);
+
+/**
+ * Converts and copies the last executed frame's pixel buffer into tightly packed RGBA8888 bytes
+ * (`[R, G, B, A]`, `width * height * 4` bytes).
+ *
+ * - If `dst_buf` is NULL and `dst_cap == 0`, acts as a byte-length query (requires non-NULL `out_len`).
+ * - Returns `QB_ERR_INVALID_STATE` if no frame has been executed or the last frame skipped rendering.
+ * - Returns `QB_ERR_BUFFER_TOO_SMALL` if `dst_cap < width * height * 4` (writing needed bytes to `out_len`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - If `dst_buf` is non-NULL, it must be writable for at least `dst_cap` bytes.
+ * - If `out_len` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_copy_framebuffer_rgba(const struct QbSession *handle,
+                                  uint8_t *dst_buf,
+                                  uintptr_t dst_cap,
+                                  uintptr_t *out_len);
+
+/**
+ * Borrows the last executed frame's stereo interleaved `f32` audio samples (`[L0, R0, L1, R1, ...]`)
+ * at `48000` Hz without copying.
+ *
+ * - `out_sample_count`: total number of `f32` values (`stereo_frames * 2`).
+ * - The borrowed pointer remains valid until the next mutating call on `handle`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_ptr` must be non-NULL, aligned, and writable. Optional output pointers
+ *   (`out_sample_count`, `out_sample_rate`) must be aligned and writable when non-NULL.
+ */
+QbStatus qb_borrow_audio_f32(const struct QbSession *handle,
+                             const float **out_ptr,
+                             uint32_t *out_sample_count,
+                             uint32_t *out_sample_rate);
+
+/**
+ * Reads the current PC-9801 text screen as UTF-8 (`\n`-separated rows, NUL-terminated).
+ *
+ * - `include_when_display_off`: when non-zero, decodes TVRAM even if Master GDC display is off.
+ * - `dst_buf` / `dst_cap` / `out_len`: follows the standard two-phase length query /
+ *   `QB_ERR_BUFFER_TOO_SMALL` protocol (`*out_len` receives byte length excluding NUL).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - If `dst_buf` is non-NULL, it must be writable for at least `dst_cap` bytes.
+ * - If `out_len` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_read_text_screen_utf8(const struct QbSession *handle,
+                                  uint8_t include_when_display_off,
+                                  uint8_t *dst_buf,
+                                  uint32_t dst_cap,
+                                  uint32_t *out_len);
 
 /**
  * Populates `out_opts` with the default `QbSessionOptions` (including `struct_size`).

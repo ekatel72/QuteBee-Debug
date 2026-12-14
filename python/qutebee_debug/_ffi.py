@@ -14,7 +14,7 @@ from .errors import (
 )
 from .types import DiskActivityKind, FrameMeta, RtcDateTime, StopReason
 
-EXPECTED_FFI_ABI_VERSION = 1
+EXPECTED_FFI_ABI_VERSION = 2
 EXPECTED_SNAPSHOT_ABI_VERSION = 1
 
 
@@ -212,6 +212,139 @@ class FfiBinding:
         ]
         lib.qb_step_frames.restype = ctypes.c_int32
 
+        # D3: Input
+        lib.qb_push_key.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint64,
+        ]
+        lib.qb_push_key.restype = ctypes.c_int32
+
+        lib.qb_push_mouse_move.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+        lib.qb_push_mouse_move.restype = ctypes.c_int32
+
+        lib.qb_push_mouse_button.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8]
+        lib.qb_push_mouse_button.restype = ctypes.c_int32
+
+        lib.qb_clear_pending_inputs.argtypes = [ctypes.c_void_p]
+        lib.qb_clear_pending_inputs.restype = ctypes.c_int32
+
+        # D3: Floppy Disk
+        lib.qb_insert_floppy_file.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.c_uint8,
+        ]
+        lib.qb_insert_floppy_file.restype = ctypes.c_int32
+
+        lib.qb_insert_floppy_bytes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.c_uint8,
+        ]
+        lib.qb_insert_floppy_bytes.restype = ctypes.c_int32
+
+        lib.qb_eject_floppy.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.qb_eject_floppy.restype = ctypes.c_int32
+
+        lib.qb_set_floppy_write_protected.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint8,
+        ]
+        lib.qb_set_floppy_write_protected.restype = ctypes.c_int32
+
+        # D3: Zero-copy outputs & text
+        lib.qb_borrow_framebuffer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_borrow_framebuffer.restype = ctypes.c_int32
+
+        lib.qb_copy_framebuffer_rgba.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.qb_copy_framebuffer_rgba.restype = ctypes.c_int32
+
+        lib.qb_borrow_audio_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_borrow_audio_f32.restype = ctypes.c_int32
+
+        lib.qb_read_text_screen_utf8.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_read_text_screen_utf8.restype = ctypes.c_int32
+
+        # D3: FrameArchive
+        lib.qb_archive_configure.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.qb_archive_configure.restype = ctypes.c_int32
+
+        lib.qb_archive_clear.argtypes = [ctypes.c_void_p]
+        lib.qb_archive_clear.restype = ctypes.c_int32
+
+        lib.qb_archive_len.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_archive_len.restype = ctypes.c_int32
+
+        lib.qb_archive_get_meta.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(CQbFrameMeta),
+        ]
+        lib.qb_archive_get_meta.restype = ctypes.c_int32
+
+        lib.qb_archive_borrow_framebuffer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_archive_borrow_framebuffer.restype = ctypes.c_int32
+
+        lib.qb_archive_borrow_audio_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_archive_borrow_audio_f32.restype = ctypes.c_int32
+
+        lib.qb_archive_read_text_utf8.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_archive_read_text_utf8.restype = ctypes.c_int32
+
+        lib.qb_archive_export_dir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.qb_archive_export_dir.restype = ctypes.c_int32
+
     def _verify_abi(self) -> None:
         ffi_ver = int(self._lib.qb_abi_version())
         if ffi_ver != EXPECTED_FFI_ABI_VERSION:
@@ -299,6 +432,134 @@ class FfiBinding:
         else:
             opts.use_deterministic_rtc = 0
         return opts
+
+    @staticmethod
+    def _ptr_to_framebuffer_view(
+        ptr: ctypes.POINTER(ctypes.c_uint32),
+        width: int,
+        height: int,
+        stride_bytes: int,
+    ) -> tuple[memoryview, int, int, int]:
+        addr = ctypes.cast(ptr, ctypes.c_void_p).value
+        if not addr or width == 0 or height == 0 or stride_bytes == 0:
+            return memoryview(b""), 0, 0, 0
+        total_bytes = height * stride_bytes
+        raw_arr = (ctypes.c_uint8 * total_bytes).from_address(addr)
+        return memoryview(raw_arr).cast("B"), width, height, stride_bytes
+
+    @staticmethod
+    def _ptr_to_audio_view(
+        ptr: ctypes.POINTER(ctypes.c_float),
+        sample_count: int,
+        sample_rate: int,
+    ) -> tuple[memoryview, int]:
+        addr = ctypes.cast(ptr, ctypes.c_void_p).value
+        if not addr or sample_count == 0:
+            return memoryview(bytearray()).cast("f"), sample_rate
+        raw_arr = (ctypes.c_float * sample_count).from_address(addr)
+        return memoryview(raw_arr).cast("B").cast("f"), sample_rate
+
+    def borrow_framebuffer(self, handle: ctypes.c_void_p) -> tuple[memoryview, int, int, int]:
+        ptr = ctypes.POINTER(ctypes.c_uint32)()
+        w = ctypes.c_uint32()
+        h = ctypes.c_uint32()
+        stride = ctypes.c_uint32()
+        status = self._lib.qb_borrow_framebuffer(
+            handle,
+            ctypes.byref(ptr),
+            ctypes.byref(w),
+            ctypes.byref(h),
+            ctypes.byref(stride),
+        )
+        self.check_status(status)
+        return self._ptr_to_framebuffer_view(ptr, int(w.value), int(h.value), int(stride.value))
+
+    def borrow_archive_framebuffer(
+        self, handle: ctypes.c_void_p, index: int
+    ) -> tuple[memoryview, int, int, int]:
+        ptr = ctypes.POINTER(ctypes.c_uint32)()
+        w = ctypes.c_uint32()
+        h = ctypes.c_uint32()
+        stride = ctypes.c_uint32()
+        status = self._lib.qb_archive_borrow_framebuffer(
+            handle,
+            index,
+            ctypes.byref(ptr),
+            ctypes.byref(w),
+            ctypes.byref(h),
+            ctypes.byref(stride),
+        )
+        self.check_status(status)
+        return self._ptr_to_framebuffer_view(ptr, int(w.value), int(h.value), int(stride.value))
+
+    def copy_framebuffer_rgba(self, handle: ctypes.c_void_p) -> tuple[bytearray, int, int]:
+        # Fast path: allocate standard 640x400x4 buffer for single FFI call.
+        _, w, h, _ = self.borrow_framebuffer(handle)
+        if w == 0 or h == 0:
+            from .errors import QuteBeeInvalidStateError
+
+            raise QuteBeeInvalidStateError(
+                "No rendered framebuffer available (last frame ran with skip_render=True)"
+            )
+        needed = w * h * 4
+        buf = bytearray(needed)
+        c_buf = (ctypes.c_uint8 * needed).from_buffer(buf)
+        out_len = ctypes.c_size_t()
+        status = self._lib.qb_copy_framebuffer_rgba(
+            handle, c_buf, needed, ctypes.byref(out_len)
+        )
+        self.check_status(status)
+        return buf, w, h
+
+    def borrow_audio(self, handle: ctypes.c_void_p) -> tuple[memoryview, int]:
+        ptr = ctypes.POINTER(ctypes.c_float)()
+        count = ctypes.c_uint32()
+        rate = ctypes.c_uint32()
+        status = self._lib.qb_borrow_audio_f32(
+            handle, ctypes.byref(ptr), ctypes.byref(count), ctypes.byref(rate)
+        )
+        self.check_status(status)
+        return self._ptr_to_audio_view(ptr, int(count.value), int(rate.value))
+
+    def borrow_archive_audio(self, handle: ctypes.c_void_p, index: int) -> tuple[memoryview, int]:
+        ptr = ctypes.POINTER(ctypes.c_float)()
+        count = ctypes.c_uint32()
+        rate = ctypes.c_uint32()
+        status = self._lib.qb_archive_borrow_audio_f32(
+            handle, index, ctypes.byref(ptr), ctypes.byref(count), ctypes.byref(rate)
+        )
+        self.check_status(status)
+        return self._ptr_to_audio_view(ptr, int(count.value), int(rate.value))
+
+    def _read_utf8_with_fast_buf(self, call_fn) -> str:
+        # 8 KiB covers standard 80x25 PC-98 UTF-8 text screens in a single FFI call.
+        cap = 8192
+        buf = (ctypes.c_uint8 * cap)()
+        out_len = ctypes.c_uint32()
+        status = call_fn(buf, cap, ctypes.byref(out_len))
+        if status == int(QbStatus.ERR_BUFFER_TOO_SMALL):
+            cap = int(out_len.value) + 1
+            buf = (ctypes.c_uint8 * cap)()
+            status = call_fn(buf, cap, ctypes.byref(out_len))
+        self.check_status(status)
+        return bytes(buf[: int(out_len.value)]).decode("utf-8", errors="replace")
+
+    def read_text_screen_utf8(
+        self, handle: ctypes.c_void_p, *, include_when_display_off: bool = False
+    ) -> str:
+        flag = 1 if include_when_display_off else 0
+        return self._read_utf8_with_fast_buf(
+            lambda buf, cap, out_len: self._lib.qb_read_text_screen_utf8(
+                handle, flag, buf, cap, out_len
+            )
+        )
+
+    def read_archive_text_utf8(self, handle: ctypes.c_void_p, index: int) -> str:
+        return self._read_utf8_with_fast_buf(
+            lambda buf, cap, out_len: self._lib.qb_archive_read_text_utf8(
+                handle, index, buf, cap, out_len
+            )
+        )
 
 
 _DEFAULT_BINDINGS: dict[Path, FfiBinding] = {}

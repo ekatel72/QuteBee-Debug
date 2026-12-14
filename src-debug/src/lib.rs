@@ -7,7 +7,7 @@ pub mod session;
 pub use config_loader::{
     load_machine_config, load_machine_config_from_str, HeadlessLoadOptions, LoadedMachineConfig,
 };
-pub use frame_archive::FrameArchive;
+pub use frame_archive::{FrameArchive, FrameArchiveExportSummary};
 pub use qutebee_core::emu_api::{
     AudioVolumeConfig, CpuModel, CpuRegPatch, DiskActivityKind, EmuCore, ExecutionObserver,
     FrameBuffer, FrameCaptureOptions, FrameOutput, HddGeometry, HddImage, NoopObserver,

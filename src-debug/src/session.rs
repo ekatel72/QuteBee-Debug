@@ -8,6 +8,7 @@ use qutebee_core::emu_api::{
     RtcClockSource, RunOptions, RunResult, StopReason, SystemSnapshot, PC98_GRAM_PLANE_SIZE,
 };
 use qutebee_core::machine::MachineConfig;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Construction options for `DebugSession`.
@@ -98,6 +99,23 @@ impl DebugSession {
 
     pub fn archive_mut(&mut self) -> Option<&mut FrameArchive> {
         self.archive.as_mut()
+    }
+
+    /// Enables, resizes, or disables (`capacity == 0`) the in-memory `FrameArchive`.
+    pub fn configure_archive(&mut self, capacity: usize) {
+        if capacity == 0 {
+            self.archive = None;
+        } else if let Some(ref mut arch) = self.archive {
+            arch.set_capacity(capacity);
+        } else {
+            self.archive = Some(FrameArchive::new(capacity));
+        }
+    }
+
+    pub fn clear_archive(&mut self) {
+        if let Some(ref mut arch) = self.archive {
+            arch.clear();
+        }
     }
 
     /// Soft or hard resets the machine (preserves mounted in-memory disks; never writes host files
@@ -238,6 +256,72 @@ impl DebugSession {
 
     pub fn set_rtc_clock_source(&mut self, source: RtcClockSource) {
         self.core.set_rtc_clock_source(source);
+    }
+
+    pub fn clear_pending_inputs(&mut self) {
+        self.core.clear_pending_inputs();
+    }
+
+    /// Inserts an in-memory floppy image into `drive` (`0` or `1`).
+    /// When `disk_readonly == true`, `backing_path` is forcibly stripped (`None`) so host files
+    /// can never be modified.
+    pub fn insert_floppy_bytes(
+        &mut self,
+        drive: usize,
+        data: &[u8],
+        backing_path: Option<PathBuf>,
+        write_protected: bool,
+    ) -> Result<()> {
+        if drive >= 2 {
+            bail!("Invalid floppy drive index: {drive} (expected 0 or 1)");
+        }
+        let safe_path = if self.disk_readonly {
+            None
+        } else {
+            backing_path
+        };
+        self.core
+            .insert_disk_with_protect(drive, data, safe_path, write_protected)
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Reads a floppy image from `path` and inserts it into `drive` (`0` or `1`).
+    /// Respects `disk_readonly` (host file is never written back when `disk_readonly == true`).
+    pub fn insert_floppy_file(
+        &mut self,
+        drive: usize,
+        path: &Path,
+        write_protected: bool,
+    ) -> Result<()> {
+        if drive >= 2 {
+            bail!("Invalid floppy drive index: {drive} (expected 0 or 1)");
+        }
+        if !path.exists() {
+            bail!("Floppy image not found: {}", path.display());
+        }
+        let host_readonly = fs::metadata(path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false);
+        let data = fs::read(path)
+            .map_err(|e| anyhow!("Failed to read floppy image {}: {e}", path.display()))?;
+        let effective_wp = write_protected || (!self.disk_readonly && host_readonly);
+        self.insert_floppy_bytes(drive, &data, Some(path.to_path_buf()), effective_wp)
+    }
+
+    pub fn eject_floppy(&mut self, drive: usize) -> Result<()> {
+        if drive >= 2 {
+            bail!("Invalid floppy drive index: {drive} (expected 0 or 1)");
+        }
+        self.core.eject_disk(drive).map_err(|e| anyhow!(e))
+    }
+
+    pub fn set_floppy_write_protected(&mut self, drive: usize, protected: bool) -> Result<()> {
+        if drive >= 2 {
+            bail!("Invalid floppy drive index: {drive} (expected 0 or 1)");
+        }
+        self.core
+            .set_disk_write_protected(drive, protected)
+            .map_err(|e| anyhow!(e))
     }
 
     // --- State Inspection & Mutation ---
