@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use crate::breakpoints::{
+    BreakpointTable, DebugEngineState, ExecIntObserver, ExecOnlyObserver, FullDebugObserver,
+    ObserverTier, INTERNAL_STEP_OVER_BP_ID,
+};
 use crate::config_loader::{load_machine_config, HeadlessLoadOptions};
+use crate::disasm::{decode_one, disassemble_from_core, DisasmInstruction};
 use crate::frame_archive::FrameArchive;
+use crate::memory_search::{search_memory_phys, search_memory_seg_off};
+use crate::trace::TraceRecorder;
 use anyhow::{anyhow, bail, Result};
 use qutebee_core::emu_api::{
     CpuRegPatch, EmuCore, ExecutionObserver, FrameCaptureOptions, FrameOutput, ResetKind,
-    RtcClockSource, RunOptions, RunResult, StopReason, SystemSnapshot, PC98_GRAM_PLANE_SIZE,
+    RtcClockSource, RunOptions, RunResult, StopReason, SystemSnapshot, CPU_PATCH_CS, CPU_PATCH_IP,
+    PC98_GRAM_PLANE_SIZE,
 };
 use qutebee_core::machine::MachineConfig;
 use std::fs;
@@ -27,6 +35,7 @@ pub struct DebugSession {
     disk_readonly: bool,
     last_frame: Option<FrameOutput>,
     archive: Option<FrameArchive>,
+    debug_state: DebugEngineState,
 }
 
 impl DebugSession {
@@ -70,6 +79,7 @@ impl DebugSession {
             disk_readonly,
             last_frame: None,
             archive,
+            debug_state: DebugEngineState::new(),
         })
     }
 
@@ -101,6 +111,27 @@ impl DebugSession {
         self.archive.as_mut()
     }
 
+    pub fn breakpoints(&self) -> &BreakpointTable {
+        &self.debug_state.breakpoints
+    }
+
+    pub fn breakpoints_mut(&mut self) -> &mut BreakpointTable {
+        &mut self.debug_state.breakpoints
+    }
+
+    pub fn trace(&self) -> &TraceRecorder {
+        &self.debug_state.trace
+    }
+
+    pub fn trace_mut(&mut self) -> &mut TraceRecorder {
+        &mut self.debug_state.trace
+    }
+
+    /// Returns the currently selected static-dispatch observer tier (`None` == zero-cost `NoopObserver`).
+    pub fn observer_tier(&self) -> ObserverTier {
+        self.debug_state.observer_tier()
+    }
+
     /// Enables, resizes, or disables (`capacity == 0`) the in-memory `FrameArchive`.
     pub fn configure_archive(&mut self, capacity: usize) {
         if capacity == 0 {
@@ -118,11 +149,12 @@ impl DebugSession {
         }
     }
 
-    /// Soft or hard resets the machine (preserves mounted in-memory disks; never writes host files
-    /// when `disk_readonly == true`).
+    /// Soft or hard resets the machine (preserves mounted in-memory disks and registered breakpoints;
+    /// never writes host files when `disk_readonly == true`).
     pub fn reset(&mut self, kind: ResetKind) -> Result<()> {
         self.core.reset(kind).map_err(|e| anyhow!(e))?;
         self.last_frame = None;
+        self.debug_state.last_exec_break_pc = None;
         if let Some(ref mut arch) = self.archive {
             arch.clear();
         }
@@ -130,12 +162,14 @@ impl DebugSession {
     }
 
     /// Re-initializes the entire machine from the initial `MachineConfig` (also discards any
-    /// in-memory FDD/HDD CoW writes for clean deterministic replay).
+    /// in-memory FDD/HDD CoW writes and clears trace buffers; registered breakpoints persist).
     pub fn reload_clean(&mut self) -> Result<()> {
         self.core
             .init_machine(self.initial_config.clone())
             .map_err(|e| anyhow!(e))?;
         self.last_frame = None;
+        self.debug_state.last_exec_break_pc = None;
+        self.debug_state.trace.clear();
         if let Some(ref mut arch) = self.archive {
             arch.clear();
         }
@@ -152,15 +186,44 @@ impl DebugSession {
         self.core.flush_to_disk().map_err(|e| anyhow!(e))
     }
 
-    // --- Execution ---
+    // --- Execution (4-tier static-dispatch observer optimization) ---
 
-    /// Executes 1 video frame with `NoopObserver`, caching the resulting `FrameOutput`.
+    fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
+        self.debug_state.latest_cycles = self.core.total_cycles();
+        match self.debug_state.observer_tier() {
+            ObserverTier::None => self.core.step_frame_queued(capture),
+            ObserverTier::ExecOnly => {
+                let mut obs = ExecOnlyObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core.step_frame_queued_with_observer(capture, &mut obs)
+            }
+            ObserverTier::ExecInt => {
+                let mut obs = ExecIntObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core.step_frame_queued_with_observer(capture, &mut obs)
+            }
+            ObserverTier::Full => {
+                let mut obs = FullDebugObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core.step_frame_queued_with_observer(capture, &mut obs)
+            }
+        }
+    }
+
+    /// Executes 1 video frame using the optimal observer tier (`NoopObserver` when idle),
+    /// caching the resulting `FrameOutput`.
     pub fn step_frame(&mut self, capture: FrameCaptureOptions) -> &FrameOutput {
-        let out = self.core.step_frame_queued(capture);
+        let out = self.run_one_frame_internal(capture);
         self.record_frame(out)
     }
 
-    /// Executes 1 video frame with a custom `ExecutionObserver`, caching the resulting `FrameOutput`.
+    /// Executes 1 video frame with a custom external `ExecutionObserver`, caching the `FrameOutput`.
     pub fn step_frame_with_observer<O: ExecutionObserver>(
         &mut self,
         capture: FrameCaptureOptions,
@@ -172,6 +235,7 @@ impl DebugSession {
 
     /// Executes up to `count` frames. Intermediate frames automatically skip pixel rendering
     /// unless an archive is active (`archive.is_some()`), while the final frame uses `final_capture`.
+    /// Stops early if any breakpoint/watchpoint fires or the CPU halts/resets.
     pub fn step_frames(
         &mut self,
         count: u32,
@@ -193,7 +257,7 @@ impl DebugSession {
         for idx in 0..count {
             let is_last = idx + 1 == count;
             let cap = if is_last { final_capture } else { fast_capture };
-            let out = self.core.step_frame_queued(cap);
+            let out = self.run_one_frame_internal(cap);
             let stopped_early = out.run_result.stop_reason != StopReason::FrameComplete;
             self.record_frame(out);
             if stopped_early {
@@ -203,8 +267,83 @@ impl DebugSession {
         self.last_frame.as_ref()
     }
 
+    /// Runs up to `max_frames` frames until a breakpoint/watchpoint triggers (or `max_frames` ends).
+    /// Returns the accumulated `RunResult` (with the stopping `StopReason`).
+    pub fn run_until_break(
+        &mut self,
+        max_frames: u32,
+        final_capture: FrameCaptureOptions,
+    ) -> RunResult {
+        if max_frames == 0 {
+            return RunResult {
+                stop_reason: StopReason::FrameComplete,
+                executed_instructions: 0,
+                executed_cycles: 0,
+            };
+        }
+        let has_archive = self.archive.is_some();
+        let fast_capture = if has_archive {
+            final_capture
+        } else {
+            FrameCaptureOptions {
+                skip_render: true,
+                ..FrameCaptureOptions::default()
+            }
+        };
+
+        let mut total_instrs = 0u64;
+        let mut total_cycles = 0u64;
+        let mut last_reason = StopReason::FrameComplete;
+
+        for idx in 0..max_frames {
+            let is_last = idx + 1 == max_frames;
+            let cap = if is_last { final_capture } else { fast_capture };
+            let out = self.run_one_frame_internal(cap);
+            total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
+            total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
+            last_reason = out.run_result.stop_reason;
+            let stopped_early = last_reason != StopReason::FrameComplete;
+            self.record_frame(out);
+            if stopped_early {
+                break;
+            }
+        }
+
+        RunResult {
+            stop_reason: last_reason,
+            executed_instructions: total_instrs,
+            executed_cycles: total_cycles,
+        }
+    }
+
+    /// Executes a single instruction, stepping cleanly past any pre-instruction exec BP at the
+    /// starting PC while still recording trace and evaluating watchpoints / I/O / INT hooks.
     pub fn step_instruction(&mut self) -> RunResult {
-        self.core.step_instruction()
+        self.debug_state.latest_cycles = self.core.total_cycles();
+        match self.debug_state.observer_tier() {
+            ObserverTier::None => self.core.step_instruction(),
+            ObserverTier::ExecOnly => {
+                let mut obs = ExecOnlyObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: true,
+                };
+                self.core.step_instruction_with_observer(&mut obs)
+            }
+            ObserverTier::ExecInt => {
+                let mut obs = ExecIntObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: true,
+                };
+                self.core.step_instruction_with_observer(&mut obs)
+            }
+            ObserverTier::Full => {
+                let mut obs = FullDebugObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: true,
+                };
+                self.core.step_instruction_with_observer(&mut obs)
+            }
+        }
     }
 
     pub fn step_instruction_with_observer<O: ExecutionObserver>(
@@ -214,8 +353,52 @@ impl DebugSession {
         self.core.step_instruction_with_observer(observer)
     }
 
+    fn run_cycles_internal(
+        &mut self,
+        max_cycles: u64,
+        options: RunOptions,
+        skip_first_exec_bp: bool,
+    ) -> RunResult {
+        self.debug_state.latest_cycles = self.core.total_cycles();
+        match self.debug_state.observer_tier() {
+            ObserverTier::None => self.core.run_cycles_with_observer(
+                max_cycles,
+                options,
+                &mut qutebee_core::emu_api::NoopObserver,
+            ),
+            ObserverTier::ExecOnly => {
+                let mut obs = ExecOnlyObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp,
+                };
+                self.core
+                    .run_cycles_with_observer(max_cycles, options, &mut obs)
+            }
+            ObserverTier::ExecInt => {
+                let mut obs = ExecIntObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp,
+                };
+                self.core
+                    .run_cycles_with_observer(max_cycles, options, &mut obs)
+            }
+            ObserverTier::Full => {
+                let mut obs = FullDebugObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp,
+                };
+                self.core
+                    .run_cycles_with_observer(max_cycles, options, &mut obs)
+            }
+        }
+    }
+
     pub fn run_cycles(&mut self, max_cycles: u64) -> RunResult {
-        self.core.run_cycles(max_cycles)
+        self.run_cycles_internal(max_cycles, RunOptions::default(), false)
+    }
+
+    pub fn run_cycles_with_options(&mut self, max_cycles: u64, options: RunOptions) -> RunResult {
+        self.run_cycles_internal(max_cycles, options, false)
     }
 
     pub fn run_cycles_with_observer<O: ExecutionObserver>(
@@ -226,6 +409,46 @@ impl DebugSession {
     ) -> RunResult {
         self.core
             .run_cycles_with_observer(max_cycles, options, observer)
+    }
+
+    /// Steps over `CALL`, `INT`, `REP*` string instructions, and `LOOP*` instructions by placing
+    /// a temporary internal breakpoint at `CS:next_ip` and running up to `max_cycles`.
+    /// For all other instructions, behaves identically to `step_instruction()`.
+    pub fn step_over(&mut self, max_cycles: u64) -> RunResult {
+        let snap = self.core.snapshot();
+        let cs = snap.cpu.cs;
+        let cur_ip = if snap.cpu.rep_type != 0 {
+            snap.cpu.first_ip
+        } else {
+            snap.cpu.ip
+        };
+        let mut buf = [0u8; 16];
+        self.core.peek_seg_off(cs, cur_ip, &mut buf);
+        let instr = decode_one(&buf, cs, cur_ip, self.core.cpu_model());
+
+        if !instr.is_step_over_target || instr.is_empty() {
+            return self.step_instruction();
+        }
+
+        let next_ip = cur_ip.wrapping_add(instr.len() as u16);
+        let budget = if max_cycles == 0 {
+            10_000_000
+        } else {
+            max_cycles
+        };
+        self.debug_state.breakpoints.insert_internal(
+            INTERNAL_STEP_OVER_BP_ID,
+            crate::breakpoints::BreakpointKind::ExecCsIp { cs, ip: next_ip },
+        );
+        let mut res = self.run_cycles_internal(budget, RunOptions::default(), true);
+        self.debug_state
+            .breakpoints
+            .remove(INTERNAL_STEP_OVER_BP_ID);
+
+        if res.stop_reason == StopReason::ObserverBreak(INTERNAL_STEP_OVER_BP_ID) {
+            res.stop_reason = StopReason::StepComplete;
+        }
+        res
     }
 
     fn record_frame(&mut self, out: FrameOutput) -> &FrameOutput {
@@ -324,14 +547,18 @@ impl DebugSession {
             .map_err(|e| anyhow!(e))
     }
 
-    // --- State Inspection & Mutation ---
+    // --- State Inspection, Mutation, Search & Disassembly ---
 
     pub fn snapshot(&self) -> SystemSnapshot {
         self.core.snapshot()
     }
 
     pub fn apply_cpu_patch(&mut self, patch: &CpuRegPatch) -> Result<()> {
-        self.core.apply_cpu_patch(patch).map_err(|e| anyhow!(e))
+        self.core.apply_cpu_patch(patch).map_err(|e| anyhow!(e))?;
+        if (patch.mask & (CPU_PATCH_CS | CPU_PATCH_IP)) != 0 {
+            self.debug_state.last_exec_break_pc = None;
+        }
+        Ok(())
     }
 
     pub fn peek_phys(&self, addr24: u32, dst: &mut [u8]) {
@@ -364,5 +591,32 @@ impl DebugSession {
 
     pub fn read_text_screen_lines(&self, include_when_display_off: bool) -> Vec<String> {
         self.core.read_text_screen_lines(include_when_display_off)
+    }
+
+    pub fn search_memory_phys(
+        &self,
+        start_phys: u32,
+        end_phys: u32,
+        pattern: &[u8],
+        mask: Option<&[u8]>,
+        max_hits: usize,
+    ) -> Result<Vec<u32>> {
+        search_memory_phys(&self.core, start_phys, end_phys, pattern, mask, max_hits)
+    }
+
+    pub fn search_memory_seg_off(
+        &self,
+        seg: u16,
+        off: u16,
+        length: u32,
+        pattern: &[u8],
+        mask: Option<&[u8]>,
+        max_hits: usize,
+    ) -> Result<Vec<u32>> {
+        search_memory_seg_off(&self.core, seg, off, length, pattern, mask, max_hits)
+    }
+
+    pub fn disassemble(&self, seg: u16, off: u16, count: usize) -> Vec<DisasmInstruction> {
+        disassemble_from_core(&self.core, seg, off, count)
     }
 }

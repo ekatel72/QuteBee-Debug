@@ -62,6 +62,15 @@ PC-9801 hardware register behaviors, I/O maps, and timings were researched and v
 | `env_logger` | `MIT OR Apache-2.0` | Runtime log filter backend |
 | `winresource` | `MIT` | Windows build-time `.ico` icon and version resource embedding (`src-gui/build.rs`, Windows build dependency only) |
 
+### `qutebee-debug` (`src-debug`)
+
+| Crate | License | Purpose |
+|---|---|---|
+| `iced-x86` | `MIT` | Pure-Rust 16-bit x86 / 80286 instruction decoder & Intel syntax disassembler (`disasm.rs`) |
+| `anyhow` | `MIT OR Apache-2.0` | Error handling |
+| `serde` / `toml` | `MIT OR Apache-2.0` | Headless `config.toml` parsing |
+| `log` | `MIT OR Apache-2.0` | Logging facade |
+
 ---
 
 ## 5. Optional Bundled CJK UI Fonts

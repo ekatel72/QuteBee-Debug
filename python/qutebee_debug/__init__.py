@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from ._ffi import EXPECTED_FFI_ABI_VERSION, EXPECTED_SNAPSHOT_ABI_VERSION, load_ffi_binding
+from ._snapshot_ctypes import CSystemSnapshot
+from .analyzer import BreakpointManager, MemoryView, RegistersView, TraceView
 from .errors import (
     QbStatus,
     QuteBeeAbiMismatchError,
@@ -22,12 +24,28 @@ from .input import ASCII_TO_PC98, Key, MouseButton, ascii_to_pc98_sequence
 from .media import AudioRecorder, FrameArchiveView, write_png_rgba, write_wav_f32_stereo
 from .session import BaseSession, HeadlessSession, QuteBee
 from .types import (
+    AccessKind,
+    BreakpointInfo,
+    BreakpointKind,
     CaptureFlags,
+    CpuFlag,
+    DisasmLine,
     DiskActivityKind,
     FrameMeta,
+    IoTargetFilter,
     ResetKind,
     RtcDateTime,
+    RunFlags,
+    RunResult,
     StopReason,
+    TraceDmaDir,
+    TraceDmaEntry,
+    TraceExecEntry,
+    TraceFlags,
+    TraceIntEntry,
+    TraceIntKind,
+    TraceIoEntry,
+    TraceStats,
 )
 
 __all__ = [
@@ -47,6 +65,7 @@ __all__ = [
     "QuteBeePanicError",
     "QuteBeeUtf8Error",
     "QuteBeeUnsupportedError",
+    "QuteBeeTimeoutError",
     "BaseSession",
     "HeadlessSession",
     "QuteBee",
@@ -56,7 +75,27 @@ __all__ = [
     "ResetKind",
     "RtcDateTime",
     "StopReason",
-    "QuteBeeTimeoutError",
+    "RunFlags",
+    "RunResult",
+    "CpuFlag",
+    "AccessKind",
+    "IoTargetFilter",
+    "BreakpointKind",
+    "BreakpointInfo",
+    "TraceFlags",
+    "TraceIntKind",
+    "TraceDmaDir",
+    "TraceExecEntry",
+    "TraceIoEntry",
+    "TraceIntEntry",
+    "TraceDmaEntry",
+    "TraceStats",
+    "DisasmLine",
+    "CSystemSnapshot",
+    "RegistersView",
+    "MemoryView",
+    "BreakpointManager",
+    "TraceView",
     "ascii_to_pc98_sequence",
     "write_png_rgba",
     "write_wav_f32_stereo",

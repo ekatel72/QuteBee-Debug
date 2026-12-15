@@ -6,15 +6,27 @@ import os
 import sys
 from pathlib import Path
 
+from ._snapshot_ctypes import (
+    CCpuRegPatch,
+    CQbBreakpointInfo,
+    CQbBreakpointSpec,
+    CQbRunResult,
+    CQbTraceDmaEntry,
+    CQbTraceExecEntry,
+    CQbTraceIntEntry,
+    CQbTraceIoEntry,
+    CQbTraceStats,
+    CSystemSnapshot,
+)
 from .errors import (
     QbStatus,
     QuteBeeAbiMismatchError,
     QuteBeeLibraryNotFoundError,
     status_to_exception,
 )
-from .types import DiskActivityKind, FrameMeta, RtcDateTime, StopReason
+from .types import DisasmLine, DiskActivityKind, FrameMeta, RtcDateTime, StopReason
 
-EXPECTED_FFI_ABI_VERSION = 2
+EXPECTED_FFI_ABI_VERSION = 3
 EXPECTED_SNAPSHOT_ABI_VERSION = 1
 
 
@@ -345,6 +357,189 @@ class FfiBinding:
         lib.qb_archive_export_dir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         lib.qb_archive_export_dir.restype = ctypes.c_int32
 
+        # D4: Layout queries
+        lib.qb_cpu_reg_patch_struct_size.argtypes = []
+        lib.qb_cpu_reg_patch_struct_size.restype = ctypes.c_size_t
+
+        lib.qb_run_result_struct_size.argtypes = []
+        lib.qb_run_result_struct_size.restype = ctypes.c_size_t
+
+        lib.qb_bp_spec_struct_size.argtypes = []
+        lib.qb_bp_spec_struct_size.restype = ctypes.c_size_t
+
+        lib.qb_bp_info_struct_size.argtypes = []
+        lib.qb_bp_info_struct_size.restype = ctypes.c_size_t
+
+        # D4: Fine-grained execution
+        lib.qb_step_instruction.argtypes = [ctypes.c_void_p, ctypes.POINTER(CQbRunResult)]
+        lib.qb_step_instruction.restype = ctypes.c_int32
+
+        lib.qb_step_over.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(CQbRunResult),
+        ]
+        lib.qb_step_over.restype = ctypes.c_int32
+
+        lib.qb_run_cycles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.POINTER(CQbRunResult),
+        ]
+        lib.qb_run_cycles.restype = ctypes.c_int32
+
+        lib.qb_run_until_break.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(CQbRunResult),
+        ]
+        lib.qb_run_until_break.restype = ctypes.c_int32
+
+        # D4: State inspection, mutation, search & disassembly
+        lib.qb_snapshot.argtypes = [ctypes.c_void_p, ctypes.POINTER(CSystemSnapshot)]
+        lib.qb_snapshot.restype = ctypes.c_int32
+
+        lib.qb_set_cpu_regs.argtypes = [ctypes.c_void_p, ctypes.POINTER(CCpuRegPatch)]
+        lib.qb_set_cpu_regs.restype = ctypes.c_int32
+
+        lib.qb_peek_phys.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        lib.qb_peek_phys.restype = ctypes.c_int32
+
+        lib.qb_poke_phys.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        lib.qb_poke_phys.restype = ctypes.c_int32
+
+        lib.qb_peek_seg_off.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        lib.qb_peek_seg_off.restype = ctypes.c_int32
+
+        lib.qb_poke_seg_off.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        lib.qb_poke_seg_off.restype = ctypes.c_int32
+
+        lib.qb_read_tvram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+        lib.qb_read_tvram.restype = ctypes.c_int32
+
+        lib.qb_read_gram_plane.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.qb_read_gram_plane.restype = ctypes.c_int32
+
+        lib.qb_search_memory.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.qb_search_memory.restype = ctypes.c_int32
+
+        lib.qb_disassemble.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_disassemble.restype = ctypes.c_int32
+
+        # D4: Breakpoints & watchpoints
+        lib.qb_bp_add.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbBreakpointSpec),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_bp_add.restype = ctypes.c_int32
+
+        lib.qb_bp_remove.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.qb_bp_remove.restype = ctypes.c_int32
+
+        lib.qb_bp_set_enabled.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint8]
+        lib.qb_bp_set_enabled.restype = ctypes.c_int32
+
+        lib.qb_bp_clear_all.argtypes = [ctypes.c_void_p]
+        lib.qb_bp_clear_all.restype = ctypes.c_int32
+
+        lib.qb_bp_list.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbBreakpointInfo),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_bp_list.restype = ctypes.c_int32
+
+        # D4: Ring-buffer trace
+        lib.qb_trace_configure.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+        lib.qb_trace_configure.restype = ctypes.c_int32
+
+        lib.qb_trace_clear.argtypes = [ctypes.c_void_p]
+        lib.qb_trace_clear.restype = ctypes.c_int32
+
+        lib.qb_trace_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(CQbTraceStats)]
+        lib.qb_trace_stats.restype = ctypes.c_int32
+
+        lib.qb_drain_trace_exec.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbTraceExecEntry),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_drain_trace_exec.restype = ctypes.c_int32
+
+        lib.qb_drain_trace_io.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbTraceIoEntry),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_drain_trace_io.restype = ctypes.c_int32
+
+        lib.qb_drain_trace_int.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbTraceIntEntry),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_drain_trace_int.restype = ctypes.c_int32
+
+        lib.qb_drain_trace_dma.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(CQbTraceDmaEntry),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.qb_drain_trace_dma.restype = ctypes.c_int32
+
     def _verify_abi(self) -> None:
         ffi_ver = int(self._lib.qb_abi_version())
         if ffi_ver != EXPECTED_FFI_ABI_VERSION:
@@ -373,6 +568,19 @@ class FfiBinding:
             raise QuteBeeAbiMismatchError(
                 f"QbFrameMeta size mismatch: library={meta_sz}, python={py_meta_sz}"
             )
+
+        size_checks = [
+            ("SystemSnapshot", int(self._lib.qb_snapshot_struct_size()), ctypes.sizeof(CSystemSnapshot)),
+            ("CpuRegPatch", int(self._lib.qb_cpu_reg_patch_struct_size()), ctypes.sizeof(CCpuRegPatch)),
+            ("QbRunResult", int(self._lib.qb_run_result_struct_size()), ctypes.sizeof(CQbRunResult)),
+            ("QbBreakpointSpec", int(self._lib.qb_bp_spec_struct_size()), ctypes.sizeof(CQbBreakpointSpec)),
+            ("QbBreakpointInfo", int(self._lib.qb_bp_info_struct_size()), ctypes.sizeof(CQbBreakpointInfo)),
+        ]
+        for name, lib_sz, py_sz in size_checks:
+            if lib_sz != py_sz:
+                raise QuteBeeAbiMismatchError(
+                    f"{name} size mismatch: library={lib_sz}, python={py_sz}"
+                )
 
     @property
     def raw(self) -> ctypes.CDLL:
@@ -560,6 +768,33 @@ class FfiBinding:
                 handle, index, buf, cap, out_len
             )
         )
+
+    def disassemble(
+        self, handle: ctypes.c_void_p, seg: int, off: int, count: int
+    ) -> list[DisasmLine]:
+        raw_text = self._read_utf8_with_fast_buf(
+            lambda buf, cap, out_len: self._lib.qb_disassemble(
+                handle, int(seg) & 0xFFFF, int(off) & 0xFFFF, int(count), buf, cap, out_len
+            )
+        )
+        if not raw_text:
+            return []
+        result: list[DisasmLine] = []
+        for line in raw_text.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            addr_s, hex_s, asm_s = parts
+            seg_s, off_s = addr_s.split(":", 1)
+            result.append(
+                DisasmLine(
+                    seg=int(seg_s, 16),
+                    off=int(off_s, 16),
+                    raw_bytes=bytes.fromhex(hex_s),
+                    text=asm_s,
+                )
+            )
+        return result
 
 
 _DEFAULT_BINDINGS: dict[Path, FfiBinding] = {}

@@ -13,7 +13,7 @@
  * Monotonic C ABI version for `qutebee-ffi`.
  * Increment whenever an existing exported symbol signature or struct layout changes incompatibly.
  */
-#define QB_FFI_ABI_VERSION 2
+#define QB_FFI_ABI_VERSION 3
 
 #define QB_RESET_SOFT 0
 
@@ -78,6 +78,104 @@
 #define QB_AUDIO_SAMPLE_RATE 48000
 
 #define QB_AUDIO_CHANNELS 2
+
+#define CPU_PATCH_AX (1 << 0)
+
+#define CPU_PATCH_BX (1 << 1)
+
+#define CPU_PATCH_CX (1 << 2)
+
+#define CPU_PATCH_DX (1 << 3)
+
+#define CPU_PATCH_SP (1 << 4)
+
+#define CPU_PATCH_BP (1 << 5)
+
+#define CPU_PATCH_SI (1 << 6)
+
+#define CPU_PATCH_DI (1 << 7)
+
+#define CPU_PATCH_ES (1 << 8)
+
+#define CPU_PATCH_CS (1 << 9)
+
+#define CPU_PATCH_SS (1 << 10)
+
+#define CPU_PATCH_DS (1 << 11)
+
+#define CPU_PATCH_IP (1 << 12)
+
+#define CPU_PATCH_FLAGS (1 << 13)
+
+#define QB_TVRAM_SIZE 16384
+
+#define QB_GRAM_PLANE_SIZE 32768
+
+#define QB_RUN_NONE 0
+
+#define QB_RUN_STOP_ON_HALT (1 << 0)
+
+#define QB_RUN_STOP_ON_CPU_RESET (1 << 1)
+
+#define QB_BP_KIND_EXEC_CS_IP 1
+
+#define QB_BP_KIND_EXEC_PHYS 2
+
+#define QB_BP_KIND_MEMORY 3
+
+#define QB_BP_KIND_IO 4
+
+#define QB_BP_KIND_SOFT_INT 5
+
+#define QB_BP_KIND_IRQ 6
+
+#define QB_ACCESS_READ (1 << 0)
+
+#define QB_ACCESS_WRITE (1 << 1)
+
+#define QB_ACCESS_READ_WRITE (QB_ACCESS_READ | QB_ACCESS_WRITE)
+
+#define QB_IO_TARGET_ANY 0
+
+#define QB_IO_TARGET_ONBOARD 1
+
+#define QB_IO_TARGET_CBUS_ANY 2
+
+#define QB_IO_TARGET_CBUS_SLOT 3
+
+#define QB_IO_TARGET_UNMAPPED 4
+
+#define QB_INT_FILTER_AH (1 << 0)
+
+#define QB_INT_FILTER_AX (1 << 1)
+
+#define QB_IRQ_TRIGGER_RAISED (1 << 0)
+
+#define QB_IRQ_TRIGGER_DELIVERED (1 << 1)
+
+#define QB_TRACE_NONE 0
+
+#define QB_TRACE_EXEC (1 << 0)
+
+#define QB_TRACE_IO (1 << 1)
+
+#define QB_TRACE_INT (1 << 2)
+
+#define QB_TRACE_DMA (1 << 3)
+
+#define QB_TRACE_ALL (((QB_TRACE_EXEC | QB_TRACE_IO) | QB_TRACE_INT) | QB_TRACE_DMA)
+
+#define QB_TRACE_INT_SOFTWARE 0
+
+#define QB_TRACE_INT_IRQ_RAISED 1
+
+#define QB_TRACE_INT_IRQ_DELIVERED 2
+
+#define QB_TRACE_DMA_VERIFY 0
+
+#define QB_TRACE_DMA_WRITE_TO_MEM 1
+
+#define QB_TRACE_DMA_READ_FROM_MEM 2
 
 #define CbusSlotId_CUSTOM_BASE 4
 
@@ -151,6 +249,172 @@ typedef struct QbFrameMeta {
     uint8_t hdd_activity[2];
     uint8_t _pad[4];
 } QbFrameMeta;
+
+/**
+ * Breakpoint or watchpoint specification passed to `qb_bp_add` (`#[repr(C)]`, 40 bytes).
+ */
+typedef struct QbBreakpointSpec {
+    /**
+     * One of `QB_BP_KIND_*`.
+     */
+    uint32_t kind;
+    /**
+     * Bitmask of `QB_ACCESS_READ` / `QB_ACCESS_WRITE` (used for Memory and Io).
+     */
+    uint8_t access_mask;
+    /**
+     * Non-zero for one-shot breakpoint (automatically removed on break).
+     */
+    uint8_t temporary;
+    /**
+     * Non-zero to register as enabled.
+     */
+    uint8_t enabled;
+    /**
+     * Kind-specific flags:
+     * - Memory: non-zero to include instruction fetch accesses (`0` = data accesses only).
+     * - Io: one of `QB_IO_TARGET_*`.
+     * - SoftInt: bitmask of `QB_INT_FILTER_AH` / `QB_INT_FILTER_AX`.
+     * - Irq: bitmask of `QB_IRQ_TRIGGER_RAISED` / `QB_IRQ_TRIGGER_DELIVERED` (`0` defaults to delivered).
+     */
+    uint8_t flags;
+    /**
+     * Number of matching hits to ignore before breaking (`0` = break on first hit).
+     */
+    uint32_t ignore_count;
+    /**
+     * Physical address (`ExecPhys`) or inclusive start physical address (`Memory`).
+     */
+    uint32_t addr_start;
+    /**
+     * Inclusive end physical address (`Memory`).
+     */
+    uint32_t addr_end;
+    /**
+     * Code segment (`ExecCsIp`) or inclusive start I/O port (`Io`).
+     */
+    uint16_t seg_or_port_start;
+    /**
+     * Instruction pointer (`ExecCsIp`) or inclusive end I/O port (`Io`).
+     */
+    uint16_t off_or_port_end;
+    /**
+     * Expected `AX` value (`SoftInt` when `QB_INT_FILTER_AX` is set).
+     */
+    uint16_t int_ax;
+    /**
+     * Interrupt number (`SoftInt`, `0..=255`) or IRQ line (`Irq`, `0..=15` or `0xFF` for any).
+     */
+    uint8_t int_or_irq;
+    /**
+     * Expected `AH` value (`SoftInt` when `QB_INT_FILTER_AH` is set), or C-Bus slot (`0..=7`) for `QB_IO_TARGET_CBUS_SLOT`.
+     */
+    uint8_t int_ah_or_slot;
+    /**
+     * Reserved for future expansion; must be zero.
+     */
+    uint32_t _reserved[3];
+} QbBreakpointSpec;
+
+/**
+ * Breakpoint metadata returned by `qb_bp_list` (`#[repr(C)]`, 56 bytes).
+ */
+typedef struct QbBreakpointInfo {
+    uint32_t id;
+    uint32_t _pad;
+    uint64_t hit_count;
+    struct QbBreakpointSpec spec;
+} QbBreakpointInfo;
+
+/**
+ * Trace ring-buffer status summary (`#[repr(C)]`, 56 bytes).
+ */
+typedef struct QbTraceStats {
+    uint32_t flags;
+    uint32_t capacity;
+    uint32_t exec_len;
+    uint32_t io_len;
+    uint32_t int_len;
+    uint32_t dma_len;
+    uint64_t dropped_exec;
+    uint64_t dropped_io;
+    uint64_t dropped_int;
+    uint64_t dropped_dma;
+} QbTraceStats;
+
+/**
+ * Instruction execution trace record (`#[repr(C)]`, 24 bytes).
+ */
+typedef struct QbTraceExecEntry {
+    uint64_t total_cycles;
+    uint32_t phys_pc;
+    uint16_t cs;
+    uint16_t ip;
+    uint32_t instr_cycles;
+    uint8_t opcode;
+    uint8_t _pad[3];
+} QbTraceExecEntry;
+
+/**
+ * I/O port access trace record (`#[repr(C)]`, 16 bytes).
+ */
+typedef struct QbTraceIoEntry {
+    uint64_t total_cycles;
+    uint16_t port;
+    uint16_t value;
+    uint8_t width;
+    uint8_t is_write;
+    uint8_t target_kind;
+    uint8_t cbus_slot;
+} QbTraceIoEntry;
+
+/**
+ * Software INT / hardware IRQ trace record (`#[repr(C)]`, 16 bytes).
+ */
+typedef struct QbTraceIntEntry {
+    uint64_t total_cycles;
+    uint16_t cs;
+    uint16_t ip;
+    uint16_t ax;
+    uint8_t int_num;
+    /**
+     * One of `QB_TRACE_INT_*`.
+     */
+    uint8_t kind;
+} QbTraceIntEntry;
+
+/**
+ * 8237A DMA transfer trace record (`#[repr(C)]`, 16 bytes).
+ */
+typedef struct QbTraceDmaEntry {
+    uint64_t total_cycles;
+    uint32_t phys_addr24;
+    uint8_t ch;
+    uint8_t byte_val;
+    /**
+     * One of `QB_TRACE_DMA_*`.
+     */
+    uint8_t dir;
+    uint8_t is_tc;
+} QbTraceDmaEntry;
+
+/**
+ * Summary returned by fine-grained execution calls (`qb_step_instruction`, `qb_step_over`,
+ * `qb_run_cycles`, `qb_run_until_break`) (`#[repr(C)]`, 32 bytes).
+ */
+typedef struct QbRunResult {
+    uint64_t executed_instructions;
+    uint64_t executed_cycles;
+    uint64_t total_cycles;
+    /**
+     * One of `QB_STOP_*`.
+     */
+    uint32_t stop_reason;
+    /**
+     * Breakpoint ID when `stop_reason == QB_STOP_OBSERVER_BREAK`, otherwise `0`.
+     */
+    uint32_t break_id;
+} QbRunResult;
 
 /**
  * Deterministic RTC base date/time (`#[repr(C)]`, 24 bytes).
@@ -552,6 +816,28 @@ typedef struct SystemSnapshot {
     struct CbusSnapshot cbus;
 } SystemSnapshot;
 
+/**
+ * Bitmask-driven partial update payload for architectural 16-bit CPU registers.
+ * Only fields whose corresponding `CPU_PATCH_*` bit is set in `mask` are written.
+ */
+typedef struct CpuRegPatch {
+    uint32_t mask;
+    uint16_t ax;
+    uint16_t bx;
+    uint16_t cx;
+    uint16_t dx;
+    uint16_t sp;
+    uint16_t bp;
+    uint16_t si;
+    uint16_t di;
+    uint16_t es;
+    uint16_t cs;
+    uint16_t ss;
+    uint16_t ds;
+    uint16_t ip;
+    uint16_t flags;
+} CpuRegPatch;
+
 
 
 
@@ -588,6 +874,26 @@ uintptr_t qb_frame_meta_struct_size(void);
  * Returns `sizeof(SystemSnapshot)` in bytes.
  */
 uintptr_t qb_snapshot_struct_size(void);
+
+/**
+ * Returns `sizeof(CpuRegPatch)` in bytes.
+ */
+uintptr_t qb_cpu_reg_patch_struct_size(void);
+
+/**
+ * Returns `sizeof(QbRunResult)` in bytes.
+ */
+uintptr_t qb_run_result_struct_size(void);
+
+/**
+ * Returns `sizeof(QbBreakpointSpec)` in bytes.
+ */
+uintptr_t qb_bp_spec_struct_size(void);
+
+/**
+ * Returns `sizeof(QbBreakpointInfo)` in bytes.
+ */
+uintptr_t qb_bp_info_struct_size(void);
 
 /**
  * Configures the in-memory `FrameArchive` ring buffer capacity (`0` disables archiving).
@@ -684,6 +990,145 @@ QbStatus qb_archive_export_dir(const struct QbSession *handle,
                                const char *dir_path_utf8);
 
 /**
+ * Registers a new breakpoint or watchpoint and writes its assigned non-zero ID to `out_id`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - `spec` must be non-NULL, aligned, and readable.
+ * - `out_id` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_bp_add(struct QbSession *handle, const struct QbBreakpointSpec *spec, uint32_t *out_id);
+
+/**
+ * Removes a registered breakpoint or watchpoint by `bp_id`.
+ * Returns `QB_ERR_INVALID_ARG` if `bp_id` does not exist.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_bp_remove(struct QbSession *handle, uint32_t bp_id);
+
+/**
+ * Enables (`enabled != 0`) or disables (`enabled == 0`) breakpoint `bp_id`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_bp_set_enabled(struct QbSession *handle, uint32_t bp_id, uint8_t enabled);
+
+/**
+ * Removes all registered breakpoints and watchpoints.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_bp_clear_all(struct QbSession *handle);
+
+/**
+ * Lists all registered user breakpoints.
+ *
+ * - If `out_items` is NULL and `max_items == 0`, acts as a count query writing total count to `*out_count`.
+ * - Otherwise copies up to `max_items` entries into `out_items` and writes the copied count to `*out_count`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - When `max_items > 0`, `out_items` must point to at least `max_items` writable `QbBreakpointInfo` slots.
+ * - `out_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_bp_list(const struct QbSession *handle,
+                    struct QbBreakpointInfo *out_items,
+                    uint32_t max_items,
+                    uint32_t *out_count);
+
+/**
+ * Configures execution trace categories (`trace_flags` bitmask of `QB_TRACE_*`) and per-category
+ * ring-buffer capacity (`0` disables tracing).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_trace_configure(struct QbSession *handle, uint32_t trace_flags, uint32_t capacity);
+
+/**
+ * Clears all buffered trace entries and resets dropped counters without changing configuration.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ */
+QbStatus qb_trace_clear(struct QbSession *handle);
+
+/**
+ * Writes current trace buffer configuration, occupancy, and drop counters into `out_stats`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_stats` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_trace_stats(const struct QbSession *handle, struct QbTraceStats *out_stats);
+
+/**
+ * Drains up to `max_entries` instruction execution trace entries into `out_entries`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
+ * - `out_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_drain_trace_exec(struct QbSession *handle,
+                             struct QbTraceExecEntry *out_entries,
+                             uint32_t max_entries,
+                             uint32_t *out_count);
+
+/**
+ * Drains up to `max_entries` I/O port trace entries into `out_entries`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
+ * - `out_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_drain_trace_io(struct QbSession *handle,
+                           struct QbTraceIoEntry *out_entries,
+                           uint32_t max_entries,
+                           uint32_t *out_count);
+
+/**
+ * Drains up to `max_entries` software INT / hardware IRQ trace entries into `out_entries`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
+ * - `out_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_drain_trace_int(struct QbSession *handle,
+                            struct QbTraceIntEntry *out_entries,
+                            uint32_t max_entries,
+                            uint32_t *out_count);
+
+/**
+ * Drains up to `max_entries` 8237A DMA transfer trace entries into `out_entries`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
+ * - `out_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_drain_trace_dma(struct QbSession *handle,
+                            struct QbTraceDmaEntry *out_entries,
+                            uint32_t max_entries,
+                            uint32_t *out_count);
+
+/**
  * Returns a pointer to the thread-local UTF-8 NUL-terminated error message from the last
  * failed FFI call on the calling thread (or `""` if the last call succeeded).
  *
@@ -745,6 +1190,60 @@ QbStatus qb_step_frames(struct QbSession *handle,
                         uint32_t count,
                         uint32_t capture_flags,
                         struct QbFrameMeta *out_frame_meta);
+
+/**
+ * Executes exactly 1 CPU instruction (stepping past any pre-instruction exec BP at the
+ * current PC while still recording trace and evaluating watchpoints / I/O / INT hooks).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - If `out_result` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_step_instruction(struct QbSession *handle, struct QbRunResult *out_result);
+
+/**
+ * Steps over `CALL`, `INT`, `REP*` string ops, and `LOOP*` instructions using a temporary
+ * return breakpoint at `CS:next_ip` (bounded by `max_cycles`, `0` = default 10,000,000 cycles).
+ * For all other instructions, executes a single instruction.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - If `out_result` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_step_over(struct QbSession *handle,
+                      uint64_t max_cycles,
+                      struct QbRunResult *out_result);
+
+/**
+ * Executes up to `max_cycles` CPU cycles using the active breakpoint/trace observer tier.
+ *
+ * - `run_flags`: bitmask of `QB_RUN_*` (`QB_RUN_STOP_ON_HALT`, `QB_RUN_STOP_ON_CPU_RESET`).
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - If `out_result` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_run_cycles(struct QbSession *handle,
+                       uint64_t max_cycles,
+                       uint32_t run_flags,
+                       struct QbRunResult *out_result);
+
+/**
+ * Runs up to `max_frames` video frames until any registered breakpoint/watchpoint fires or
+ * `max_frames` completes, writing accumulated execution stats to `out_result`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - If `out_result` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_run_until_break(struct QbSession *handle,
+                            uint32_t max_frames,
+                            uint32_t capture_flags,
+                            struct QbRunResult *out_result);
 
 /**
  * Queues a deterministic PC-98 7-bit keyboard event (`scan_code_7bit` in `0x00..=0x7F`).
@@ -963,6 +1462,136 @@ QbStatus qb_session_reload_clean(struct QbSession *handle);
  * - `handle` must not be accessed concurrently or after this call returns.
  */
 void qb_session_destroy(struct QbSession *handle);
+
+/**
+ * Copies the complete side-effect-free `SystemSnapshot` into `out_snapshot`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `out_snapshot` must be non-NULL, properly aligned, and writable.
+ */
+QbStatus qb_snapshot(const struct QbSession *handle, struct SystemSnapshot *out_snapshot);
+
+/**
+ * Applies a partial `CpuRegPatch` (masked by `CPU_PATCH_*`) to the emulated CPU, maintaining
+ * 80286 hidden segment descriptor caches and flushing the prefetch queue when `CS` or `IP` changes.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - `patch` must be non-NULL, aligned, and readable.
+ */
+QbStatus qb_set_cpu_regs(struct QbSession *handle, const struct CpuRegPatch *patch);
+
+/**
+ * Reads `len` bytes from 24-bit physical address `addr24` into `dst` without bus side effects.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - When `len > 0`, `dst` must point to at least `len` writable bytes.
+ */
+QbStatus qb_peek_phys(const struct QbSession *handle, uint32_t addr24, uint8_t *dst, uintptr_t len);
+
+/**
+ * Writes `len` bytes from `src` to 24-bit physical address `addr24` and flushes CPU prefetch queue.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `len > 0`, `src` must point to at least `len` readable bytes.
+ */
+QbStatus qb_poke_phys(struct QbSession *handle, uint32_t addr24, const uint8_t *src, uintptr_t len);
+
+/**
+ * Reads `len` bytes starting at real-mode `seg:off` into `dst` without bus side effects.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - When `len > 0`, `dst` must point to at least `len` writable bytes.
+ */
+QbStatus qb_peek_seg_off(const struct QbSession *handle,
+                         uint16_t seg,
+                         uint16_t off,
+                         uint8_t *dst,
+                         uintptr_t len);
+
+/**
+ * Writes `len` bytes from `src` starting at real-mode `seg:off` and flushes CPU prefetch queue.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+ *   with exclusive access for the duration of this call.
+ * - When `len > 0`, `src` must point to at least `len` readable bytes.
+ */
+QbStatus qb_poke_seg_off(struct QbSession *handle,
+                         uint16_t seg,
+                         uint16_t off,
+                         const uint8_t *src,
+                         uintptr_t len);
+
+/**
+ * Copies the full 16 KiB (`QB_TVRAM_SIZE = 0x4000`) PC-9801 text VRAM into `dst_16kb`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `dst_16kb` must point to at least `QB_TVRAM_SIZE` (16384) writable bytes.
+ */
+QbStatus qb_read_tvram(const struct QbSession *handle, uint8_t *dst_16kb);
+
+/**
+ * Copies a 32 KiB (`QB_GRAM_PLANE_SIZE = 0x8000`) PC-9801 graphics VRAM plane (`bank` 0..=1,
+ * `plane` 0..=3) into `dst_32kb`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `dst_32kb` must point to at least `QB_GRAM_PLANE_SIZE` (32768) writable bytes.
+ */
+QbStatus qb_read_gram_plane(const struct QbSession *handle,
+                            uint32_t bank,
+                            uint32_t plane,
+                            uint8_t *dst_32kb);
+
+/**
+ * Searches 24-bit physical memory `[start_phys, end_phys)` for `pattern` (with optional byte mask).
+ *
+ * - `mask_opt`: optional pointer to `pattern_len` bytes (NULL for exact matching).
+ * - `out_addrs`: receives up to `max_hits` matching physical start addresses.
+ * - `out_hit_count`: receives the number of hits written to `out_addrs`.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - `pattern` must point to `pattern_len` readable bytes (and `mask_opt` likewise when non-NULL).
+ * - When `max_hits > 0`, `out_addrs` must point to at least `max_hits` writable `uint32_t` elements.
+ * - `out_hit_count` must be non-NULL, aligned, and writable.
+ */
+QbStatus qb_search_memory(const struct QbSession *handle,
+                          uint32_t start_phys,
+                          uint32_t end_phys,
+                          const uint8_t *pattern,
+                          const uint8_t *mask_opt,
+                          uintptr_t pattern_len,
+                          uint32_t *out_addrs,
+                          uintptr_t max_hits,
+                          uintptr_t *out_hit_count);
+
+/**
+ * Disassembles `count` 16-bit x86/286/V30 instructions starting at `seg:off` into UTF-8
+ * newline-separated TSV lines (`<SEG>:<OFF>\t<HEX_BYTES>\t<TEXT>`), NUL-terminated.
+ *
+ * Follows the standard two-phase length query / `QB_ERR_BUFFER_TOO_SMALL` protocol.
+ *
+ * # Safety
+ * - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`.
+ * - If `dst_buf` is non-NULL, it must be writable for at least `dst_cap` bytes.
+ * - If `out_len` is non-NULL, it must be aligned and writable.
+ */
+QbStatus qb_disassemble(const struct QbSession *handle,
+                        uint16_t seg,
+                        uint16_t off,
+                        uint32_t count,
+                        uint8_t *dst_buf,
+                        uint32_t dst_cap,
+                        uint32_t *out_len);
 
 #ifdef __cplusplus
 }  // extern "C"

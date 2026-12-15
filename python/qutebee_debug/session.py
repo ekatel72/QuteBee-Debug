@@ -11,7 +11,17 @@ from collections.abc import Sequence
 
 from ._ffi import CQbFrameMeta, FfiBinding, load_ffi_binding
 from .errors import QuteBeeInvalidArgError, QuteBeeInvalidStateError, QuteBeeTimeoutError
-from .types import CaptureFlags, FrameMeta, ResetKind, RtcDateTime
+from ._snapshot_ctypes import CQbRunResult, CSystemSnapshot
+from .analyzer import BreakpointManager, MemoryView, RegistersView, TraceView
+from .types import (
+    CaptureFlags,
+    DisasmLine,
+    FrameMeta,
+    ResetKind,
+    RtcDateTime,
+    RunFlags,
+    RunResult,
+)
 from .input import Key, MouseButton, ascii_to_pc98_sequence
 from .media import FrameArchiveView, write_png_rgba, write_ppm_rgba, write_wav_f32_stereo
 
@@ -277,6 +287,48 @@ class BaseSession(ABC):
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+    # --- D4: Fine-grained execution & state inspection ---
+
+    @abstractmethod
+    def snapshot(self) -> CSystemSnapshot:
+        ...
+
+    @abstractmethod
+    def step_instruction(self) -> RunResult:
+        ...
+
+    @abstractmethod
+    def step_over(self, *, max_cycles: int = 10_000_000) -> RunResult:
+        ...
+
+    @abstractmethod
+    def run_cycles(
+        self,
+        max_cycles: int,
+        *,
+        run_flags: RunFlags | int = RunFlags.NONE,
+    ) -> RunResult:
+        ...
+
+    @abstractmethod
+    def run_until_break(
+        self,
+        max_frames: int = 600,
+        *,
+        render: bool = False,
+        capture_flags: CaptureFlags | int | None = None,
+    ) -> RunResult:
+        ...
+
+    @abstractmethod
+    def disassemble(
+        self,
+        seg: int | None = None,
+        off: int | None = None,
+        *,
+        count: int = 10,
+    ) -> list[DisasmLine]:
+        ...
 
 class HeadlessSession(BaseSession):
     """In-process headless PC-9801 session backed directly by `qutebee-ffi`."""
@@ -321,6 +373,10 @@ class HeadlessSession(BaseSession):
             )
         self._handle = out_handle
         self._archive = FrameArchiveView(self)
+        self._regs = RegistersView(self)
+        self._mem = MemoryView(self)
+        self._breakpoints = BreakpointManager(self)
+        self._trace = TraceView(self)
 
     @property
     def is_closed(self) -> bool:
@@ -475,6 +531,90 @@ class HeadlessSession(BaseSession):
             # Never raise during interpreter shutdown / GC finalization.
             pass
 
+    @property
+    def regs(self) -> RegistersView:
+        return self._regs
+
+    @property
+    def mem(self) -> MemoryView:
+        return self._mem
+
+    @property
+    def breakpoints(self) -> BreakpointManager:
+        return self._breakpoints
+
+    @property
+    def trace(self) -> TraceView:
+        return self._trace
+
+    def snapshot(self) -> CSystemSnapshot:
+        handle = self._require_handle()
+        snap = CSystemSnapshot()
+        status = self._ffi.raw.qb_snapshot(handle, ctypes.byref(snap))
+        self._ffi.check_status(status)
+        return snap
+
+    def step_instruction(self) -> RunResult:
+        handle = self._require_handle()
+        res = CQbRunResult()
+        status = self._ffi.raw.qb_step_instruction(handle, ctypes.byref(res))
+        self._ffi.check_status(status)
+        return res.to_python()
+
+    def step_over(self, *, max_cycles: int = 10_000_000) -> RunResult:
+        handle = self._require_handle()
+        res = CQbRunResult()
+        status = self._ffi.raw.qb_step_over(handle, int(max_cycles), ctypes.byref(res))
+        self._ffi.check_status(status)
+        return res.to_python()
+
+    def run_cycles(
+        self,
+        max_cycles: int,
+        *,
+        run_flags: RunFlags | int = RunFlags.NONE,
+    ) -> RunResult:
+        handle = self._require_handle()
+        res = CQbRunResult()
+        status = self._ffi.raw.qb_run_cycles(
+            handle, int(max_cycles), int(run_flags), ctypes.byref(res)
+        )
+        self._ffi.check_status(status)
+        return res.to_python()
+
+    def run_until_break(
+        self,
+        max_frames: int = 600,
+        *,
+        render: bool = False,
+        capture_flags: CaptureFlags | int | None = None,
+    ) -> RunResult:
+        if max_frames < 0 or max_frames > 0xFFFF_FFFF:
+            raise QuteBeeInvalidArgError(f"max_frames must be in 0..=2^32-1, got {max_frames}")
+        handle = self._require_handle()
+        flags = _resolve_capture_flags(render=render, capture_flags=capture_flags)
+        res = CQbRunResult()
+        status = self._ffi.raw.qb_run_until_break(
+            handle, int(max_frames), flags, ctypes.byref(res)
+        )
+        self._ffi.check_status(status)
+        return res.to_python()
+
+    def disassemble(
+        self,
+        seg: int | None = None,
+        off: int | None = None,
+        *,
+        count: int = 10,
+    ) -> list[DisasmLine]:
+        handle = self._require_handle()
+        if seg is None or off is None:
+            cpu = self.snapshot().cpu
+            if seg is None:
+                seg = int(cpu.cs)
+            if off is None:
+                off = int(cpu.ip)
+        return self._ffi.disassemble(handle, seg, off, count)
 
 class QuteBee:
     """Entry-point factory for creating QuteBee-Debug sessions."""
