@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::async_dialog::PendingFileDialog;
+use crate::cli::CliOptions;
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::diagnostic::{DiagnosticFormat, DiagnosticReport, DIAGNOSTIC_PROFILE_FRAMES};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
-use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate};
+use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate, RunnerStartOptions};
 use crate::i18n::{
     apply_ui_fonts, fmt_about_version, fmt_autostart_failed, fmt_diag_cancelled,
     fmt_diag_export_failed, fmt_diag_exported, fmt_exit_target_file, fmt_failed_read_path,
     fmt_failed_save_config, fmt_fdd_open_title, fmt_launcher_config_path, fmt_midi_sf2_error,
     fmt_missing_config_hint, fmt_save_failed, fmt_sf2_thread_error, texts, UiLanguage,
 };
+use crate::ipc_server::IpcServerHandle;
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
-use qutebee_core::emu_api::{load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind};
+use qutebee_core::emu_api::{
+    load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind, RtcClockSource,
+};
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
@@ -54,6 +58,8 @@ pub(crate) struct QuteBeeApp {
     exit_save_error: Option<String>,
     allow_close: bool,
     pending_autostart: bool,
+    cli: CliOptions,
+    ipc_server: Option<IpcServerHandle>,
     was_modal_active: bool,
     applied_font_lang: Option<UiLanguage>,
     last_synced_fdd_paths: [Option<PathBuf>; 2],
@@ -72,7 +78,7 @@ pub(crate) struct QuteBeeApp {
 }
 
 impl QuteBeeApp {
-    pub(crate) fn new(store: ConfigStore, autostart: bool) -> Self {
+    pub(crate) fn new(store: ConfigStore, cli: CliOptions) -> Self {
         let normalized = store.config.normalized();
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
@@ -101,7 +107,9 @@ impl QuteBeeApp {
             show_exit_confirm: false,
             exit_save_error: None,
             allow_close: false,
-            pending_autostart: autostart,
+            pending_autostart: cli.autostart,
+            cli,
+            ipc_server: None,
             was_modal_active: false,
             applied_font_lang: Some(normalized.ui.language),
             last_synced_fdd_paths: [None, None],
@@ -159,11 +167,42 @@ impl QuteBeeApp {
 
     fn start_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let normalized = self.current_config.normalized();
-        let machine_config =
+        let mut machine_config =
             ConfigStore::materialize_machine_config(&self.config_path, &normalized)
                 .map_err(|e| format!("{e:#}"))?;
-        let runner = EmulatorRunner::start_with_config(machine_config, ctx.clone())
+        if let Some(dt) = self.cli.deterministic_rtc {
+            machine_config.pc98.rtc_clock = RtcClockSource::Deterministic { base: dt };
+        }
+        if self.cli.disable_audio_synth {
+            machine_config.pc98.enable_sound86 = false;
+            machine_config.pc98.enable_mpu98ii = false;
+            machine_config.pc98.midi_sf2_path = None;
+        } else if self.cli.skip_sf2 {
+            machine_config.pc98.midi_sf2_path = None;
+        }
+
+        let start_opts = RunnerStartOptions {
+            config_path: Some(self.config_path.clone()),
+            disk_readonly: self.cli.disk_readonly,
+            archive_capacity: self.cli.archive_capacity,
+            initial_paused: self.cli.paused,
+        };
+        let runner = EmulatorRunner::start_with_options(machine_config, start_opts, ctx.clone())
             .map_err(|e| format!("{e:#}"))?;
+
+        if let Some(ref mut old_ipc) = self.ipc_server.take() {
+            old_ipc.shutdown();
+        }
+        if let Some(ref endpoint) = self.cli.control {
+            let server = IpcServerHandle::start(
+                endpoint.clone(),
+                self.cli.control_token.clone(),
+                runner.remote_bridge(),
+            )
+            .map_err(|e| format!("Failed to start IPC server: {e:#}"))?;
+            log::info!("Started IPC control server at {}", server.endpoint_url);
+            self.ipc_server = Some(server);
+        }
 
         let status = runner.status_snapshot();
         self.last_synced_fdd_paths = [status.fdd[0].path.clone(), status.fdd[1].path.clone()];
@@ -203,6 +242,9 @@ impl QuteBeeApp {
         self.status_notice = None;
         let ticks = self.console.ticks_ms();
         let _ = self.soft_keyboard.release_all(ticks, false);
+        if let Some(mut old_ipc) = self.ipc_server.take() {
+            old_ipc.shutdown();
+        }
         if let Some(mut old_runner) = self.runner.take() {
             old_runner.shutdown();
         }
@@ -480,6 +522,26 @@ impl QuteBeeApp {
             }
             MenuAction::DismissNotice => {
                 self.status_notice = None;
+            }
+            MenuAction::DebugPause => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.pause();
+                }
+            }
+            MenuAction::DebugResume => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.resume();
+                }
+            }
+            MenuAction::DebugStepFrame => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.step_frame_once();
+                }
+            }
+            MenuAction::DebugStepInstruction => {
+                if let Some(runner) = self.runner.as_ref() {
+                    runner.step_instruction_once();
+                }
             }
         }
     }
@@ -947,6 +1009,13 @@ impl eframe::App for QuteBeeApp {
         }
 
         // Intercept window close requests when unsaved config changes exist.
+        let remote_shutdown = self
+            .runner
+            .as_ref()
+            .is_some_and(EmulatorRunner::remote_shutdown_requested);
+        if remote_shutdown {
+            self.allow_close = true;
+        }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.allow_close {
             if self.is_config_dirty() {
@@ -1102,6 +1171,9 @@ impl eframe::App for QuteBeeApp {
         self.disk_creator.clear_pending();
         self.pending_diag_dialog.clear();
         self.pending_diag_capture = None;
+        if let Some(mut ipc) = self.ipc_server.take() {
+            ipc.shutdown();
+        }
         if let Some(mut runner) = self.runner.take() {
             runner.shutdown();
         }

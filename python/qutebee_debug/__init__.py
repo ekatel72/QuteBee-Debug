@@ -22,16 +22,18 @@ from .errors import (
 )
 from .input import ASCII_TO_PC98, Key, MouseButton, ascii_to_pc98_sequence
 from .media import AudioRecorder, FrameArchiveView, write_png_rgba, write_wav_f32_stereo
-from .session import BaseSession, HeadlessSession, QuteBee
+from .session import BaseSession, GuiSession, HeadlessSession, QuteBee
 from .types import (
     AccessKind,
     BreakpointInfo,
     BreakpointKind,
     CaptureFlags,
+    ControlMode,
     CpuFlag,
     DisasmLine,
     DiskActivityKind,
     FrameMeta,
+    GuiControlState,
     IoTargetFilter,
     ResetKind,
     RtcDateTime,
@@ -68,10 +70,13 @@ __all__ = [
     "QuteBeeTimeoutError",
     "BaseSession",
     "HeadlessSession",
+    "GuiSession",
     "QuteBee",
     "CaptureFlags",
+    "ControlMode",
     "DiskActivityKind",
     "FrameMeta",
+    "GuiControlState",
     "ResetKind",
     "RtcDateTime",
     "StopReason",

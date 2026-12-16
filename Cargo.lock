@@ -3119,6 +3119,7 @@ dependencies = [
  "icns",
  "log",
  "qutebee-core",
+ "qutebee-debug",
  "rfd",
  "serde",
  "toml",

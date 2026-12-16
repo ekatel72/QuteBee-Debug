@@ -16,6 +16,8 @@ use qutebee_core::emu_api::{
     PC98_GRAM_PLANE_SIZE,
 };
 use qutebee_core::machine::MachineConfig;
+use qutebee_core::sync_state::EmuInputEvent;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -187,6 +189,204 @@ impl DebugSession {
     }
 
     // --- Execution (4-tier static-dispatch observer optimization) ---
+
+    /// Executes 1 video frame consuming caller-provided real-time input events (`EmuInputEvent`),
+    /// using the active 4-tier static-dispatch observer. Used by GUI `FreeRun` mode.
+    pub fn run_frame_with_events(
+        &mut self,
+        input_events: &mut VecDeque<EmuInputEvent>,
+        capture: FrameCaptureOptions,
+    ) -> &FrameOutput {
+        self.debug_state.latest_cycles = self.core.total_cycles();
+        let out = match self.debug_state.observer_tier() {
+            ObserverTier::None => self.core.run_frame_output(input_events, capture),
+            ObserverTier::ExecOnly => {
+                let mut obs = ExecOnlyObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core
+                    .run_frame_output_with_observer(input_events, capture, &mut obs)
+            }
+            ObserverTier::ExecInt => {
+                let mut obs = ExecIntObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core
+                    .run_frame_output_with_observer(input_events, capture, &mut obs)
+            }
+            ObserverTier::Full => {
+                let mut obs = FullDebugObserver {
+                    state: &mut self.debug_state,
+                    skip_first_exec_bp: false,
+                };
+                self.core
+                    .run_frame_output_with_observer(input_events, capture, &mut obs)
+            }
+        };
+        self.record_frame(out)
+    }
+
+    /// Executes up to `count` frames, periodically invoking `on_preview` for GUI preview throttling.
+    ///
+    /// - `preview_every_n == 0`: throttle by wall-clock interval (`~30ms`).
+    /// - `preview_every_n >= 1`: render & emit preview every `preview_every_n` frames.
+    pub fn step_frames_with_preview<F>(
+        &mut self,
+        count: u32,
+        final_capture: FrameCaptureOptions,
+        preview_every_n: u32,
+        mut on_preview: F,
+    ) -> Option<&FrameOutput>
+    where
+        F: FnMut(&FrameOutput),
+    {
+        if count == 0 {
+            return self.last_frame.as_ref();
+        }
+        let has_archive = self.archive.is_some();
+        let fast_capture = if has_archive {
+            final_capture
+        } else {
+            FrameCaptureOptions {
+                skip_render: true,
+                ..FrameCaptureOptions::default()
+            }
+        };
+        let preview_capture = FrameCaptureOptions {
+            skip_render: false,
+            ..final_capture
+        };
+        let mut last_preview = std::time::Instant::now();
+
+        for idx in 0..count {
+            let is_last = idx + 1 == count;
+            let want_preview = !is_last
+                && if preview_every_n > 0 {
+                    (idx + 1) % preview_every_n == 0
+                } else {
+                    last_preview.elapsed() >= std::time::Duration::from_millis(30)
+                };
+            let cap = if is_last {
+                final_capture
+            } else if want_preview {
+                preview_capture
+            } else {
+                fast_capture
+            };
+            let out = self.run_one_frame_internal(cap);
+            let stopped_early = out.run_result.stop_reason != StopReason::FrameComplete;
+            let frame_ref = self.record_frame(out);
+            if want_preview || is_last || stopped_early {
+                on_preview(frame_ref);
+                last_preview = std::time::Instant::now();
+            }
+            if stopped_early {
+                break;
+            }
+        }
+        self.last_frame.as_ref()
+    }
+
+    /// Runs up to `max_frames` frames until a breakpoint/watchpoint fires or `max_frames` ends,
+    /// periodically invoking `on_preview` for GUI preview throttling.
+    pub fn run_until_break_with_preview<F>(
+        &mut self,
+        max_frames: u32,
+        final_capture: FrameCaptureOptions,
+        preview_every_n: u32,
+        mut on_preview: F,
+    ) -> RunResult
+    where
+        F: FnMut(&FrameOutput),
+    {
+        if max_frames == 0 {
+            return RunResult {
+                stop_reason: StopReason::FrameComplete,
+                executed_instructions: 0,
+                executed_cycles: 0,
+            };
+        }
+        let has_archive = self.archive.is_some();
+        let fast_capture = if has_archive {
+            final_capture
+        } else {
+            FrameCaptureOptions {
+                skip_render: true,
+                ..FrameCaptureOptions::default()
+            }
+        };
+        let preview_capture = FrameCaptureOptions {
+            skip_render: false,
+            ..final_capture
+        };
+        let mut last_preview = std::time::Instant::now();
+
+        let mut total_instrs = 0u64;
+        let mut total_cycles = 0u64;
+        let mut last_reason = StopReason::FrameComplete;
+
+        for idx in 0..max_frames {
+            let is_last = idx + 1 == max_frames;
+            let want_preview = !is_last
+                && if preview_every_n > 0 {
+                    (idx + 1) % preview_every_n == 0
+                } else {
+                    last_preview.elapsed() >= std::time::Duration::from_millis(30)
+                };
+            let cap = if is_last {
+                final_capture
+            } else if want_preview {
+                preview_capture
+            } else {
+                fast_capture
+            };
+            let out = self.run_one_frame_internal(cap);
+            total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
+            total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
+            last_reason = out.run_result.stop_reason;
+            let stopped_early = last_reason != StopReason::FrameComplete;
+            let frame_ref = self.record_frame(out);
+            if want_preview || is_last || stopped_early {
+                on_preview(frame_ref);
+                last_preview = std::time::Instant::now();
+            }
+            if stopped_early {
+                break;
+            }
+        }
+
+        RunResult {
+            stop_reason: last_reason,
+            executed_instructions: total_instrs,
+            executed_cycles: total_cycles,
+        }
+    }
+
+    /// Converts the last rendered ARGB8888 framebuffer into tightly packed RGBA8888 bytes.
+    pub fn capture_rgba_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let fb = &self.last_frame.as_ref()?.framebuffer;
+        if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
+            return None;
+        }
+        let w = fb.width as usize;
+        let h = fb.height as usize;
+        let stride_words = (fb.stride / 4).max(w);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let src_row = &fb.pixels[y * stride_words..][..w];
+            let dst_row = &mut rgba[y * w * 4..][..w * 4];
+            for (x, &argb) in src_row.iter().enumerate() {
+                let o = x * 4;
+                dst_row[o] = ((argb >> 16) & 0xFF) as u8;
+                dst_row[o + 1] = ((argb >> 8) & 0xFF) as u8;
+                dst_row[o + 2] = (argb & 0xFF) as u8;
+                dst_row[o + 3] = 0xFF;
+            }
+        }
+        Some((rgba, fb.width, fb.height))
+    }
 
     fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
         self.debug_state.latest_cycles = self.core.total_cycles();

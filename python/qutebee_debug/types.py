@@ -100,6 +100,12 @@ class TraceDmaDir(IntEnum):
     READ_FROM_MEM = 2
 
 
+class ControlMode(IntEnum):
+    FREE_RUN = 0
+    PAUSED = 1
+    EXTERNAL_STEPPING = 2
+
+
 @dataclass(frozen=True, slots=True)
 class RtcDateTime:
     year: int = 1992
@@ -239,3 +245,14 @@ class DisasmLine:
     def __str__(self) -> str:
         hex_str = self.raw_bytes.hex().upper()
         return f"{self.seg:04X}:{self.off:04X}  {hex_str:<16}  {self.text}"
+
+@dataclass(frozen=True, slots=True)
+class GuiControlState:
+    mode: ControlMode
+    client_connected: bool
+    cs: int
+    ip: int
+    last_stop_reason: StopReason
+    last_break_id: int
+    frame_number: int
+    total_cycles: int

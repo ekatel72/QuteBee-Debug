@@ -4,6 +4,7 @@ pub mod breakpoints;
 pub mod config_loader;
 pub mod disasm;
 pub mod frame_archive;
+pub mod ipc_protocol;
 pub mod memory_search;
 pub mod session;
 pub mod trace;
@@ -17,6 +18,11 @@ pub use config_loader::{
 };
 pub use disasm::{decode_one, disassemble_from_core, is_step_over_bytes, DisasmInstruction};
 pub use frame_archive::{FrameArchive, FrameArchiveExportSummary};
+pub use ipc_protocol::{
+    dispatch_session_command, encode_hello_response, read_frame, stop_reason_to_wire, write_frame,
+    IpcControlState, IpcFrame, IPC_HEADER_SIZE, IPC_MAGIC, IPC_MODE_EXTERNAL_STEPPING,
+    IPC_MODE_FREE_RUN, IPC_MODE_PAUSED, IPC_OK, IPC_VERSION,
+};
 pub use memory_search::{search_memory_phys, search_memory_seg_off, MAX_PHYS_ADDR_END};
 pub use qutebee_core::emu_api::{
     AudioVolumeConfig, CpuModel, CpuRegPatch, DiskActivityKind, EmuCore, ExecutionObserver,

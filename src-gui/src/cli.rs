@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 use anyhow::{bail, Result};
+use qutebee_core::emu_api::RtcDateTime;
 use std::path::PathBuf;
 
 pub const CONFIG_FLAG_SHORT: &str = "-c";
@@ -8,16 +11,50 @@ const AUTOSTART_FLAG_LONG: &str = "--autostart";
 const HELP_FLAG_SHORT: &str = "-h";
 const HELP_FLAG_LONG: &str = "--help";
 
-const USAGE: &str =
-    "Usage: qutebee-debug [-c | --config <PATH>] [-a | --autostart] [-h | --help]\n  \
--c, --config <PATH>  Path to config.toml (no fallback search)\n  \
--a, --autostart      Skip settings window and start emulation immediately\n  \
--h, --help           Show this help";
+const CONTROL_SOCKET_FLAG: &str = "--control-socket";
+const CONTROL_PORT_FLAG: &str = "--control-port";
+const CONTROL_TOKEN_FLAG: &str = "--control-token";
+const PAUSED_FLAG: &str = "--paused";
+const DISK_READONLY_FLAG: &str = "--disk-readonly";
+const DETERMINISTIC_RTC_FLAG: &str = "--deterministic-rtc";
+const SKIP_SF2_FLAG: &str = "--skip-sf2";
+const DISABLE_AUDIO_SYNTH_FLAG: &str = "--disable-audio-synth";
+const ARCHIVE_CAPACITY_FLAG: &str = "--archive-capacity";
 
-#[derive(Debug, Default)]
+const USAGE: &str = "\
+Usage: qutebee-debug [OPTIONS]
+  -c, --config <PATH>                Path to config.toml (no fallback search)
+  -a, --autostart                    Skip settings window and start emulation immediately
+  --control-socket <PATH>            Listen for local IPC on Unix domain socket (macOS/Linux)
+  --control-port <PORT>              Listen for local IPC on 127.0.0.1:<PORT> (0 = ephemeral)
+  --control-token <TOKEN>            Shared auth token for IPC (auto-generated for --control-port if omitted)
+  --paused                           Start emulation paused at frame 0 waiting for GUI/IPC control
+  --disk-readonly                    Force non-destructive FDD/HDD CoW mode (no host disk writes)
+  --deterministic-rtc <DATETIME>     Fix RTC epoch (YYYY-MM-DDTHH:MM:SS)
+  --skip-sf2                         Skip MIDI SoundFont (.sf2) loading
+  --disable-audio-synth              Disable Sound86/MPU-PC98II synthesis
+  --archive-capacity <N>             Initial FrameArchive ring capacity (default: 0)
+  -h, --help                         Show this help";
+
+/// Local IPC listener endpoint configured via CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlEndpoint {
+    UnixSocket(PathBuf),
+    TcpPort(u16),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOptions {
     pub config_path: Option<PathBuf>,
     pub autostart: bool,
+    pub control: Option<ControlEndpoint>,
+    pub control_token: Option<String>,
+    pub paused: bool,
+    pub disk_readonly: bool,
+    pub deterministic_rtc: Option<RtcDateTime>,
+    pub skip_sf2: bool,
+    pub disable_audio_synth: bool,
+    pub archive_capacity: usize,
 }
 
 impl CliOptions {
@@ -35,20 +72,61 @@ impl CliOptions {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             if arg == CONFIG_FLAG_SHORT || arg == CONFIG_FLAG_LONG {
-                let value = match iter.next() {
-                    Some(v) => v,
-                    None => bail!("Missing path after {}\n{}", arg, USAGE),
-                };
+                let value = next_value(&mut iter, arg)?;
                 set_config_path(&mut opts, arg, value)?;
             } else if let Some(value) = arg.strip_prefix("--config=") {
                 set_config_path(&mut opts, CONFIG_FLAG_LONG, value)?;
             } else if arg == AUTOSTART_FLAG_SHORT || arg == AUTOSTART_FLAG_LONG {
                 opts.autostart = true;
+            } else if arg == CONTROL_SOCKET_FLAG {
+                let value = next_value(&mut iter, arg)?;
+                set_control_socket(&mut opts, value)?;
+            } else if let Some(value) = arg.strip_prefix("--control-socket=") {
+                set_control_socket(&mut opts, value)?;
+            } else if arg == CONTROL_PORT_FLAG {
+                let value = next_value(&mut iter, arg)?;
+                set_control_port(&mut opts, value)?;
+            } else if let Some(value) = arg.strip_prefix("--control-port=") {
+                set_control_port(&mut opts, value)?;
+            } else if arg == CONTROL_TOKEN_FLAG {
+                let value = next_value(&mut iter, arg)?;
+                set_control_token(&mut opts, value)?;
+            } else if let Some(value) = arg.strip_prefix("--control-token=") {
+                set_control_token(&mut opts, value)?;
+            } else if arg == PAUSED_FLAG {
+                opts.paused = true;
+            } else if arg == DISK_READONLY_FLAG {
+                opts.disk_readonly = true;
+            } else if arg == DETERMINISTIC_RTC_FLAG {
+                let value = next_value(&mut iter, arg)?;
+                opts.deterministic_rtc = Some(parse_rtc_datetime(value)?);
+            } else if let Some(value) = arg.strip_prefix("--deterministic-rtc=") {
+                opts.deterministic_rtc = Some(parse_rtc_datetime(value)?);
+            } else if arg == SKIP_SF2_FLAG {
+                opts.skip_sf2 = true;
+            } else if arg == DISABLE_AUDIO_SYNTH_FLAG {
+                opts.disable_audio_synth = true;
+            } else if arg == ARCHIVE_CAPACITY_FLAG {
+                let value = next_value(&mut iter, arg)?;
+                opts.archive_capacity = parse_archive_capacity(value)?;
+            } else if let Some(value) = arg.strip_prefix("--archive-capacity=") {
+                opts.archive_capacity = parse_archive_capacity(value)?;
             } else {
                 bail!("Unknown argument: {}\n{}", arg, USAGE);
             }
         }
+        // Enabling IPC remote control implies skipping the launcher UI.
+        if opts.control.is_some() {
+            opts.autostart = true;
+        }
         Ok(opts)
+    }
+}
+
+fn next_value<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str> {
+    match iter.next() {
+        Some(v) => Ok(v.as_str()),
+        None => bail!("Missing value after {}\n{}", flag, USAGE),
     }
 }
 
@@ -61,6 +139,76 @@ fn set_config_path(opts: &mut CliOptions, flag: &str, value: &str) -> Result<()>
     }
     opts.config_path = Some(PathBuf::from(value));
     Ok(())
+}
+
+fn set_control_socket(opts: &mut CliOptions, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("Empty path after {}", CONTROL_SOCKET_FLAG);
+    }
+    if opts.control.is_some() {
+        bail!("Only one of --control-socket or --control-port may be specified");
+    }
+    opts.control = Some(ControlEndpoint::UnixSocket(PathBuf::from(value)));
+    Ok(())
+}
+
+fn set_control_port(opts: &mut CliOptions, value: &str) -> Result<()> {
+    if opts.control.is_some() {
+        bail!("Only one of --control-socket or --control-port may be specified");
+    }
+    let port: u16 = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid port for --control-port: {value}"))?;
+    opts.control = Some(ControlEndpoint::TcpPort(port));
+    Ok(())
+}
+
+fn set_control_token(opts: &mut CliOptions, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("Empty value after {}", CONTROL_TOKEN_FLAG);
+    }
+    opts.control_token = Some(value.to_string());
+    Ok(())
+}
+
+fn parse_archive_capacity(value: &str) -> Result<usize> {
+    value
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("Invalid --archive-capacity value: {value}"))
+}
+
+fn parse_rtc_datetime(value: &str) -> Result<RtcDateTime> {
+    let normalized = value.trim().replace(' ', "T");
+    let Some((date_part, time_part)) = normalized.split_once('T') else {
+        bail!("Invalid --deterministic-rtc format (expected YYYY-MM-DDTHH:MM:SS): {value}");
+    };
+    let d: Vec<&str> = date_part.split('-').collect();
+    let t: Vec<&str> = time_part.split(':').collect();
+    if d.len() != 3 || t.len() != 3 {
+        bail!("Invalid --deterministic-rtc format (expected YYYY-MM-DDTHH:MM:SS): {value}");
+    }
+    let year: i32 = d[0].parse()?;
+    let month: u32 = d[1].parse()?;
+    let day: u32 = d[2].parse()?;
+    let hour: u32 = t[0].parse()?;
+    let minute: u32 = t[1].parse()?;
+    let second: u32 = t[2].parse()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        bail!("Out-of-range --deterministic-rtc value: {value}");
+    }
+    Ok(RtcDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    })
 }
 
 #[cfg(test)]
@@ -76,6 +224,8 @@ mod tests {
         let opts = CliOptions::parse(&args(&[])).unwrap();
         assert!(opts.config_path.is_none());
         assert!(!opts.autostart);
+        assert!(opts.control.is_none());
+        assert!(!opts.paused);
     }
 
     #[test]
@@ -105,8 +255,57 @@ mod tests {
     }
 
     #[test]
+    fn control_port_and_debug_flags() {
+        let opts = CliOptions::parse(&args(&[
+            "--config",
+            "test.toml",
+            "--control-port",
+            "0",
+            "--paused",
+            "--disk-readonly",
+            "--deterministic-rtc",
+            "1995-01-02T03:04:05",
+            "--skip-sf2",
+            "--disable-audio-synth",
+            "--archive-capacity",
+            "16",
+        ]))
+        .unwrap();
+        assert!(opts.autostart);
+        assert_eq!(opts.control, Some(ControlEndpoint::TcpPort(0)));
+        assert!(opts.paused);
+        assert!(opts.disk_readonly);
+        assert!(opts.skip_sf2);
+        assert!(opts.disable_audio_synth);
+        assert_eq!(opts.archive_capacity, 16);
+        assert_eq!(
+            opts.deterministic_rtc,
+            Some(RtcDateTime {
+                year: 1995,
+                month: 1,
+                day: 2,
+                hour: 3,
+                minute: 4,
+                second: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn control_socket_and_port_conflict() {
+        assert!(CliOptions::parse(&args(&[
+            "--control-socket",
+            "/tmp/qb.sock",
+            "--control-port",
+            "9801"
+        ]))
+        .is_err());
+    }
+
+    #[test]
     fn missing_value_is_error() {
         assert!(CliOptions::parse(&args(&["--config"])).is_err());
+        assert!(CliOptions::parse(&args(&["--control-port"])).is_err());
     }
 
     #[test]

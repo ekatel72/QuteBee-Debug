@@ -13,6 +13,7 @@ mod disk_creator;
 mod egui_console;
 mod emulator;
 mod i18n;
+mod ipc_server;
 mod keymap;
 mod settings_ui;
 mod soft_keyboard;
@@ -112,13 +113,12 @@ fn main() {
         ..Default::default()
     };
 
-    let autostart = cli.autostart;
     if let Err(e) = eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| {
             i18n::apply_ui_fonts(&cc.egui_ctx, store.config.ui.language);
-            Ok(Box::new(QuteBeeApp::new(store, autostart)))
+            Ok(Box::new(QuteBeeApp::new(store, cli)))
         }),
     ) {
         eprintln!("Error: {e}");

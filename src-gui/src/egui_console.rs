@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::color_map::{
-    LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL, LED_IDLE_PRESENT_STROKE,
-    LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE, STATUS_ERROR, STATUS_OK,
+    CAPTURE_PROMPT_AMBER, LED_IDLE_ABSENT_FILL, LED_IDLE_ABSENT_STROKE, LED_IDLE_PRESENT_FILL,
+    LED_IDLE_PRESENT_STROKE, LED_READ_FILL, LED_READ_STROKE, LED_WRITE_FILL, LED_WRITE_STROKE,
+    STATUS_ERROR, STATUS_OK,
 };
 use crate::config::MouseInputMode;
-use crate::emulator::EmuStatusSnapshot;
+use crate::emulator::{EmuStatusSnapshot, RunnerControlMode};
 use crate::i18n::{
     fmt_cpu_clock_menu, fmt_fdd_tooltip, fmt_hdd_menu_detail, fmt_hdd_tooltip,
     fmt_mouse_input_mode, texts, UiLanguage,
@@ -62,6 +63,10 @@ pub enum MenuAction {
     OpenAbout,
     DismissError,
     DismissNotice,
+    DebugPause,
+    DebugResume,
+    DebugStepFrame,
+    DebugStepInstruction,
 }
 
 fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
@@ -197,6 +202,7 @@ pub struct EguiConsole {
     raw_anomaly_strikes: u8,
     skip_mouse_delta_frames: u8,
     mouse_frac: Vec2,
+    hover_guest_pos: Option<(u32, u32)>,
 }
 
 impl EguiConsole {
@@ -222,6 +228,7 @@ impl EguiConsole {
             raw_anomaly_strikes: 0,
             skip_mouse_delta_frames: 0,
             mouse_frac: Vec2::ZERO,
+            hover_guest_pos: None,
         }
     }
 
@@ -267,6 +274,21 @@ impl EguiConsole {
                     });
 
                     ui.menu_button(tr.menu_emulate, |ui| {
+                        let is_paused = status.control_mode == RunnerControlMode::Paused;
+                        if is_paused {
+                            if ui.button(tr.menu_debug_resume).clicked() {
+                                actions.push(MenuAction::DebugResume);
+                            }
+                        } else if ui.button(tr.menu_debug_pause).clicked() {
+                            actions.push(MenuAction::DebugPause);
+                        }
+                        if ui.button(tr.menu_debug_step_frame).clicked() {
+                            actions.push(MenuAction::DebugStepFrame);
+                        }
+                        if ui.button(tr.menu_debug_step_instruction).clicked() {
+                            actions.push(MenuAction::DebugStepInstruction);
+                        }
+                        ui.separator();
                         if ui.button(tr.menu_soft_reset).clicked() {
                             actions.push(MenuAction::ResetSoft);
                         }
@@ -386,6 +408,63 @@ impl EguiConsole {
                 });
             });
 
+            if status.ipc_endpoint.is_some() || status.control_mode != RunnerControlMode::FreeRun {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let is_paused = status.control_mode == RunnerControlMode::Paused;
+                    if is_paused {
+                        if ui.small_button(tr.menu_debug_resume).clicked() {
+                            actions.push(MenuAction::DebugResume);
+                        }
+                    } else if ui.small_button(tr.menu_debug_pause).clicked() {
+                        actions.push(MenuAction::DebugPause);
+                    }
+                    if ui.small_button(tr.menu_debug_step_frame).clicked() {
+                        actions.push(MenuAction::DebugStepFrame);
+                    }
+                    if ui.small_button(tr.menu_debug_step_instruction).clicked() {
+                        actions.push(MenuAction::DebugStepInstruction);
+                    }
+                    ui.separator();
+                    let badge = match (
+                        status.ipc_client_connected,
+                        status.control_mode,
+                        status.last_stop_reason,
+                        status.last_break_id,
+                    ) {
+                        (_, RunnerControlMode::Paused, 3, id) if id != 0 => {
+                            format!("BP #{id} Hit @ {:04X}:{:04X}", status.cpu_cs, status.cpu_ip)
+                        }
+                        (true, RunnerControlMode::Paused, _, _) => {
+                            format!(
+                                "CLI Connected | Paused @ {:04X}:{:04X}",
+                                status.cpu_cs, status.cpu_ip
+                            )
+                        }
+                        (true, RunnerControlMode::ExternalStepping, _, _) => {
+                            "CLI Connected | Stepping".to_string()
+                        }
+                        (true, RunnerControlMode::FreeRun, _, _) => {
+                            "CLI Connected | FreeRun".to_string()
+                        }
+                        (false, RunnerControlMode::Paused, _, _) => {
+                            format!("Paused @ {:04X}:{:04X}", status.cpu_cs, status.cpu_ip)
+                        }
+                        (false, _, _, _) => "IPC Ready".to_string(),
+                    };
+                    let color = if status.last_stop_reason == 3
+                        && status.control_mode == RunnerControlMode::Paused
+                    {
+                        STATUS_ERROR
+                    } else if status.control_mode == RunnerControlMode::Paused {
+                        CAPTURE_PROMPT_AMBER
+                    } else {
+                        STATUS_OK
+                    };
+                    ui.colored_label(color, badge);
+                });
+            }
+
             if let Some(ref err) = status.last_error {
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -435,6 +514,21 @@ impl EguiConsole {
             .sense(egui::Sense::click());
         let painted = ui.centered_and_justified(|ui| ui.add(image));
         self.display_rect = Some(painted.inner.rect);
+        self.hover_guest_pos = if !self.grabbed && self.fb_width > 0 && self.fb_height > 0 {
+            painted.inner.hover_pos().and_then(|pos| {
+                let rect = painted.inner.rect;
+                if rect.width() <= 0.0 || rect.height() <= 0.0 || !rect.contains(pos) {
+                    return None;
+                }
+                let gx = (((pos.x - rect.left()) / rect.width()) * self.fb_width as f32)
+                    .clamp(0.0, (self.fb_width - 1) as f32) as u32;
+                let gy = (((pos.y - rect.top()) / rect.height()) * self.fb_height as f32)
+                    .clamp(0.0, (self.fb_height - 1) as f32) as u32;
+                Some((gx, gy))
+            })
+        } else {
+            None
+        };
         if allow_grab && !self.grabbed && painted.inner.clicked_by(PointerButton::Primary) {
             self.set_grabbed(ui.ctx(), true);
         }
@@ -820,6 +914,39 @@ impl EguiConsole {
                             tr.status_mouse_free
                         };
                         ui.small(hint);
+                        if let Some((gx, gy)) = self.hover_guest_pos {
+                            ui.separator();
+                            ui.small(format!("({gx}, {gy})"));
+                        }
+                        if status.ipc_endpoint.is_some()
+                            || status.control_mode != RunnerControlMode::FreeRun
+                        {
+                            ui.separator();
+                            let short = if status.control_mode == RunnerControlMode::Paused
+                                && status.last_stop_reason == 3
+                                && status.last_break_id != 0
+                            {
+                                format!(
+                                    "BP #{} @ {:04X}:{:04X}",
+                                    status.last_break_id, status.cpu_cs, status.cpu_ip
+                                )
+                            } else if status.ipc_client_connected {
+                                match status.control_mode {
+                                    RunnerControlMode::Paused => {
+                                        "CLI Connected (Paused)".to_string()
+                                    }
+                                    RunnerControlMode::ExternalStepping => {
+                                        "CLI Connected (Stepping)".to_string()
+                                    }
+                                    RunnerControlMode::FreeRun => "CLI Connected".to_string(),
+                                }
+                            } else if status.control_mode == RunnerControlMode::Paused {
+                                "Paused".to_string()
+                            } else {
+                                "IPC Ready".to_string()
+                            };
+                            ui.small(short);
+                        }
                     });
                 });
             });

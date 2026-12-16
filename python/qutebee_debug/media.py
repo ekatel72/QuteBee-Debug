@@ -13,7 +13,7 @@ from .errors import QuteBeeInvalidStateError
 from .types import FrameMeta
 
 if TYPE_CHECKING:
-    from .session import HeadlessSession
+    from .session import BaseSession
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -171,29 +171,18 @@ class AudioRecorder:
 class FrameArchiveView:
     """High-level wrapper around the session's Rust-side `FrameArchive` ring buffer."""
 
-    def __init__(self, session: HeadlessSession) -> None:
+    def __init__(self, session: BaseSession) -> None:
         self._session = session
 
     def configure(self, capacity: int) -> None:
-        handle = self._session._require_handle()
-        status = self._session.ffi.raw.qb_archive_configure(handle, int(capacity))
-        self._session.ffi.check_status(status)
+        self._session._archive_configure(int(capacity))
 
     def clear(self) -> None:
-        handle = self._session._require_handle()
-        status = self._session.ffi.raw.qb_archive_clear(handle)
-        self._session.ffi.check_status(status)
+        self._session._archive_clear()
 
     def stats(self) -> tuple[int, int]:
         """Returns `(current_len, capacity)`."""
-        handle = self._session._require_handle()
-        out_len = ctypes.c_uint32()
-        out_cap = ctypes.c_uint32()
-        status = self._session.ffi.raw.qb_archive_len(
-            handle, ctypes.byref(out_len), ctypes.byref(out_cap)
-        )
-        self._session.ffi.check_status(status)
-        return int(out_len.value), int(out_cap.value)
+        return self._session._archive_stats()
 
     def __len__(self) -> int:
         return self.stats()[0]
@@ -203,37 +192,24 @@ class FrameArchiveView:
         return self.stats()[1]
 
     def meta(self, index: int) -> FrameMeta:
-        from ._ffi import CQbFrameMeta
-
         idx = self._normalize_index(index)
-        handle = self._session._require_handle()
-        c_meta = CQbFrameMeta()
-        status = self._session.ffi.raw.qb_archive_get_meta(handle, idx, ctypes.byref(c_meta))
-        self._session.ffi.check_status(status)
-        return c_meta.to_python()
+        return self._session._archive_meta(idx)
 
     def screen_bgra_view(self, index: int) -> tuple[memoryview, int, int, int]:
         idx = self._normalize_index(index)
-        handle = self._session._require_handle()
-        return self._session.ffi.borrow_archive_framebuffer(handle, idx)
+        return self._session._archive_bgra_view(idx)
 
     def audio_view(self, index: int) -> tuple[memoryview, int]:
         idx = self._normalize_index(index)
-        handle = self._session._require_handle()
-        return self._session.ffi.borrow_archive_audio(handle, idx)
+        return self._session._archive_audio_view(idx)
 
     def text(self, index: int) -> str:
         idx = self._normalize_index(index)
-        handle = self._session._require_handle()
-        return self._session.ffi.read_archive_text_utf8(handle, idx)
+        return self._session._archive_text(idx)
 
     def export_dir(self, dir_path: str | Path) -> Path:
-        handle = self._session._require_handle()
         out_dir = Path(dir_path)
-        status = self._session.ffi.raw.qb_archive_export_dir(
-            handle, str(out_dir).encode("utf-8")
-        )
-        self._session.ffi.check_status(status)
+        self._session._archive_export_dir(out_dir)
         return out_dir
 
     def _normalize_index(self, index: int) -> int:
