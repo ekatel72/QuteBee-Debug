@@ -77,8 +77,6 @@ from .mouse_helper import (
     read_int33_position,
     trace_mouse_port_readers,
 )
-from .gdb_rsp import GdbRspServer, serve_gdb_rsp
-from .mcp_server import QuteBeeMcpServer, SessionManager
 
 __all__ = [
     "EXPECTED_FFI_ABI_VERSION",
@@ -170,3 +168,23 @@ __all__ = [
     "SessionManager",
     "QuteBeeMcpServer",
 ]
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "GdbRspServer": (".gdb_rsp", "GdbRspServer"),
+    "serve_gdb_rsp": (".gdb_rsp", "serve_gdb_rsp"),
+    "SessionManager": (".mcp_server", "SessionManager"),
+    "QuteBeeMcpServer": (".mcp_server", "QuteBeeMcpServer"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is not None:
+        from importlib import import_module
+
+        mod_name, attr_name = target
+        mod = import_module(mod_name, __name__)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

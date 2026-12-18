@@ -73,6 +73,8 @@ class TestD6ExamplesSmoke(unittest.TestCase):
             "02_int21_tracer.py",
             "03_memory_watch_reverse.py",
             "04_gui_handoff.py",
+            "05_mimpi_batch_record.py",
+            "06_mouse_figure8_plot.py",
         ):
             proc = subprocess.run(
                 [sys.executable, str(EXAMPLES_DIR / script), "--help"],
@@ -82,6 +84,29 @@ class TestD6ExamplesSmoke(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"{script} --help failed:\n{proc.stderr}")
+
+        # Verify module CLIs exit cleanly with zero RuntimeWarning on stderr
+        gdb_proc = subprocess.run(
+            [sys.executable, "-m", "qutebee_debug.gdb_rsp", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(gdb_proc.returncode, 0, msg=f"gdb_rsp --help failed:\n{gdb_proc.stderr}")
+        self.assertNotIn("RuntimeWarning", gdb_proc.stderr)
+
+        mcp_proc = subprocess.run(
+            [sys.executable, "-m", "qutebee_debug.mcp_server"],
+            input="",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(mcp_proc.returncode, 0, msg=f"mcp_server EOF exit failed:\n{mcp_proc.stderr}")
+        self.assertEqual(mcp_proc.stdout, "")
+        self.assertNotIn("RuntimeWarning", mcp_proc.stderr)
 
     def test_recipe_02_int21_tracer_and_03_memory_watch_headless(self) -> None:
         mod02 = _load_example_module("02_int21_tracer.py")
