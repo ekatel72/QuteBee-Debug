@@ -3,7 +3,10 @@
 use crate::async_dialog::PendingFileDialog;
 use crate::cli::CliOptions;
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
-use crate::config::{ConfigStore, EditableConfig};
+use crate::config::{
+    ConfigStore, EditableConfig, WindowGeometry, MAX_WINDOW_COORD, MIN_WINDOW_COORD,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 use crate::diagnostic::{DiagnosticFormat, DiagnosticReport, DIAGNOSTIC_PROFILE_FRAMES};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
@@ -75,11 +78,14 @@ pub(crate) struct QuteBeeApp {
     pending_diag_capture: Option<PendingDiagCapture>,
     status_notice: Option<String>,
     about_open: bool,
+    last_window_geometry: WindowGeometry,
+    saved_window_geometry: WindowGeometry,
 }
 
 impl QuteBeeApp {
     pub(crate) fn new(store: ConfigStore, cli: CliOptions) -> Self {
         let normalized = store.config.normalized();
+        let saved_window_geometry = normalized.ui.window_geometry();
         let mut console = EguiConsole::new();
         console.set_mouse_sensitivity(normalized.ui.mouse_sensitivity);
         console.set_mouse_input_mode(None, normalized.ui.mouse_input_mode);
@@ -128,6 +134,8 @@ impl QuteBeeApp {
             pending_diag_capture: None,
             status_notice: None,
             about_open: false,
+            last_window_geometry: saved_window_geometry,
+            saved_window_geometry,
         }
     }
 
@@ -156,13 +164,68 @@ impl QuteBeeApp {
     }
 
     fn save_config_now(&mut self) -> Result<(), String> {
+        self.current_config
+            .ui
+            .set_window_geometry(self.last_window_geometry);
         let normalized = self.current_config.normalized();
         ConfigStore::save_atomic(&self.config_path, &normalized).map_err(|e| format!("{e:#}"))?;
+        self.saved_window_geometry = normalized.ui.window_geometry();
         self.current_config = normalized.clone();
         self.initial_config = normalized;
         self.config_existed = true;
         self.show_missing_config_hint = false;
         Ok(())
+    }
+
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        let vp = ctx.input(|i| i.viewport().clone());
+        if vp.minimized == Some(true) || vp.maximized == Some(true) || vp.fullscreen == Some(true) {
+            return;
+        }
+
+        let inner_size = vp
+            .inner_rect
+            .map(|r| r.size())
+            .unwrap_or_else(|| ctx.content_rect().size());
+        if inner_size.x.is_finite()
+            && inner_size.y.is_finite()
+            && inner_size.x >= MIN_WINDOW_WIDTH as f32
+            && inner_size.y >= MIN_WINDOW_HEIGHT as f32
+        {
+            self.last_window_geometry.width = Some(inner_size.x.round() as u32);
+            self.last_window_geometry.height = Some(inner_size.y.round() as u32);
+        }
+
+        if let Some(outer) = vp.outer_rect {
+            if outer.min.x.is_finite() && outer.min.y.is_finite() {
+                let x = outer.min.x.round() as i32;
+                let y = outer.min.y.round() as i32;
+                if (MIN_WINDOW_COORD..=MAX_WINDOW_COORD).contains(&x)
+                    && (MIN_WINDOW_COORD..=MAX_WINDOW_COORD).contains(&y)
+                {
+                    self.last_window_geometry.x = Some(x);
+                    self.last_window_geometry.y = Some(y);
+                }
+            }
+        }
+    }
+
+    fn persist_window_geometry_on_exit(&mut self) {
+        if !self.config_existed {
+            return;
+        }
+        let geom = self.last_window_geometry.normalized();
+        if geom.is_empty() || geom == self.saved_window_geometry {
+            return;
+        }
+        if let Err(err) = ConfigStore::save_window_geometry_atomic(&self.config_path, geom) {
+            log::warn!(
+                "Failed to save window geometry to {}: {err:#}",
+                self.config_path.display()
+            );
+        } else {
+            self.saved_window_geometry = geom;
+        }
     }
 
     fn start_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
@@ -997,8 +1060,15 @@ impl QuteBeeApp {
 }
 
 impl eframe::App for QuteBeeApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if EguiConsole::is_window_unfocused_in_logic(ctx) {
+            self.console.release_grab(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.track_window_geometry(&ctx);
         self.sync_ui_fonts(&ctx);
 
         if self.pending_autostart {
@@ -1063,6 +1133,7 @@ impl eframe::App for QuteBeeApp {
                     }
                 }
 
+                let window_unfocused = EguiConsole::is_window_unfocused_in_ui(&ctx);
                 let ui_modal_active = self.settings_open
                     || self.show_exit_confirm
                     || self.pending_fdd_dialog.is_open()
@@ -1070,7 +1141,7 @@ impl eframe::App for QuteBeeApp {
                     || self.pending_diag_dialog.is_open()
                     || self.about_open;
                 let ticks_ms = self.console.ticks_ms();
-                if ui_modal_active {
+                if ui_modal_active || window_unfocused {
                     self.console.release_grab(&ctx);
                 }
                 if ui_modal_active && !self.was_modal_active {
@@ -1146,7 +1217,8 @@ impl eframe::App for QuteBeeApp {
                 self.console.draw_status_bar(ui, &status, lang);
 
                 egui::CentralPanel::default().show(ui, |ui| {
-                    self.console.draw_screen(ui, !ui_modal_active, lang);
+                    self.console
+                        .draw_screen(ui, !ui_modal_active && !window_unfocused, lang);
                 });
 
                 self.draw_running_settings_window(&ctx);
@@ -1167,6 +1239,7 @@ impl eframe::App for QuteBeeApp {
     }
 
     fn on_exit(&mut self) {
+        self.persist_window_geometry_on_exit();
         self.pending_fdd_dialog.clear();
         self.disk_creator.clear_pending();
         self.pending_diag_dialog.clear();

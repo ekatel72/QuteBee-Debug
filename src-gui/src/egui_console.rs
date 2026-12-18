@@ -565,6 +565,10 @@ impl EguiConsole {
     }
 
     pub fn collect_events(&mut self, ctx: &egui::Context) -> Vec<EmuInputEvent> {
+        if Self::is_window_unfocused_in_ui(ctx) {
+            self.release_grab(ctx);
+        }
+
         let timestamp_ms = self.ticks_ms();
         let mut events = collect_physical_key_events(ctx, self.keymap(), timestamp_ms, true);
 
@@ -679,7 +683,30 @@ impl EguiConsole {
     pub fn release_grab(&mut self, ctx: &egui::Context) {
         if self.grabbed {
             self.set_grabbed(ctx, false);
+            ctx.request_repaint();
         }
+    }
+
+    /// Returns `true` if the root viewport currently lacks focus (safe to call from
+    /// `eframe::App::logic`, where only `raw.focused` and `viewport()` are updated).
+    pub fn is_window_unfocused_in_logic(ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let focused = i.viewport().focused.unwrap_or(i.raw.focused);
+            !focused || i.viewport().minimized == Some(true)
+        })
+    }
+
+    /// Returns `true` if the root viewport is currently unfocused or received a
+    /// `WindowFocused(false)` event in this UI frame.
+    pub fn is_window_unfocused_in_ui(ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let focused = i.viewport().focused.unwrap_or(i.focused);
+            !focused
+                || i.viewport().minimized == Some(true)
+                || i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(false)))
+        })
     }
 
     /// Passively inspects raw mouse motion while hovering over the window before capture starts.
@@ -1277,5 +1304,40 @@ mod tests {
             !console.observe_ungrabbed_raw_motion(Vec2::new(32000.0, 32000.0), Vec2::new(1.0, 0.0))
         );
         assert!(!console.auto_raw_suppressed);
+    }
+
+    #[test]
+    fn losing_window_focus_releases_mouse_grab_and_restores_cursor() {
+        let ctx = egui::Context::default();
+        let mut console = EguiConsole::new();
+
+        // Simulate grabbing while window is focused.
+        let focused_input = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(focused_input, |ui| {
+            console.set_grabbed(ui.ctx(), true);
+        });
+        first.textures_delta.clear();
+        assert!(console.grabbed());
+
+        // Next frame: window loses focus (`focused = false` + `WindowFocused(false)`).
+        let unfocused_input = egui::RawInput {
+            focused: false,
+            events: vec![egui::Event::WindowFocused(false)],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(unfocused_input, |ui| {
+            assert!(EguiConsole::is_window_unfocused_in_ui(ui.ctx()));
+            let events = console.collect_events(ui.ctx());
+            assert!(events.is_empty());
+        });
+
+        assert!(!console.grabbed());
+        let cmds = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&egui::ViewportCommand::CursorGrab(egui::CursorGrab::None)));
+        assert!(cmds.contains(&egui::ViewportCommand::CursorVisible(true)));
+        output.textures_delta.clear();
     }
 }

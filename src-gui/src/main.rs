@@ -20,7 +20,7 @@ mod soft_keyboard;
 
 use crate::app::QuteBeeApp;
 use crate::cli::CliOptions;
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use eframe::egui;
 use std::io::Cursor;
 
@@ -35,7 +35,7 @@ const APP_ICON_PREFERRED_TYPES: &[icns::IconType] = &[
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 const INITIAL_WINDOW_SIZE: [f32; 2] = [720.0, 520.0];
-const MIN_WINDOW_SIZE: [f32; 2] = [320.0, 200.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32];
 
 fn load_app_icon() -> Option<egui::IconData> {
     let family = match icns::IconFamily::read(Cursor::new(APP_ICON_ICNS)) {
@@ -98,10 +98,19 @@ fn main() {
         }
     };
 
+    let saved_geom = store.config.ui.window_geometry().normalized();
+    let initial_size = match (saved_geom.width, saved_geom.height) {
+        (Some(w), Some(h)) => [w as f32, h as f32],
+        _ => INITIAL_WINDOW_SIZE,
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
-        .with_inner_size(INITIAL_WINDOW_SIZE)
+        .with_inner_size(initial_size)
         .with_min_inner_size(MIN_WINDOW_SIZE);
+    if let (Some(x), Some(y)) = (saved_geom.x, saved_geom.y) {
+        viewport = viewport.with_position(egui::pos2(x as f32, y as f32));
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -109,6 +118,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport,
         wgpu_options: build_wgpu_options(),
+        persist_window: false,
         clipboard_shortcuts: false,
         ..Default::default()
     };

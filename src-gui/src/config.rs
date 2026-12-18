@@ -26,6 +26,54 @@ const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explic
 const CONFIG_HEADER_COMMENT: &str =
     "# QuteBee-Debug PC-9801VX configuration. Paths are relative to this config file.\n\n";
 
+pub const MIN_WINDOW_WIDTH: u32 = 320;
+pub const MIN_WINDOW_HEIGHT: u32 = 200;
+pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
+pub const MIN_WINDOW_COORD: i32 = -16_000;
+pub const MAX_WINDOW_COORD: i32 = 16_000;
+
+/// Main window outer position and inner size in logical points.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl WindowGeometry {
+    pub fn is_empty(self) -> bool {
+        self.x.is_none() && self.y.is_none() && self.width.is_none() && self.height.is_none()
+    }
+
+    /// Normalizes position and size, dropping incomplete pairs or out-of-range coordinates
+    /// (such as Windows' minimized `-32000` sentinel) and clamping dimensions to sane bounds.
+    pub fn normalized(self) -> Self {
+        let (x, y) = match (self.x, self.y) {
+            (Some(x), Some(y))
+                if (MIN_WINDOW_COORD..=MAX_WINDOW_COORD).contains(&x)
+                    && (MIN_WINDOW_COORD..=MAX_WINDOW_COORD).contains(&y) =>
+            {
+                (Some(x), Some(y))
+            }
+            _ => (None, None),
+        };
+        let (width, height) = match (self.width, self.height) {
+            (Some(w), Some(h)) => (
+                Some(w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_DIMENSION)),
+                Some(h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIMENSION)),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 /// Mouse movement sampling strategy for the PC-98 bus mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MouseInputMode {
@@ -75,6 +123,14 @@ pub struct UiConfig {
     /// Inline keymap overrides (`pc98_key_id = ["HostKey", ...]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keymap: BTreeMap<String, Vec<String>>,
+    /// Persisted main window outer X position in logical points.
+    pub window_x: Option<i32>,
+    /// Persisted main window outer Y position in logical points.
+    pub window_y: Option<i32>,
+    /// Persisted main window inner width in logical points.
+    pub window_width: Option<u32>,
+    /// Persisted main window inner height in logical points.
+    pub window_height: Option<u32>,
 }
 
 impl Default for UiConfig {
@@ -86,7 +142,31 @@ impl Default for UiConfig {
             soft_keyboard_physical_input: false,
             keymap_file: None,
             keymap: BTreeMap::new(),
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
         }
+    }
+}
+
+impl UiConfig {
+    pub fn window_geometry(&self) -> WindowGeometry {
+        WindowGeometry {
+            x: self.window_x,
+            y: self.window_y,
+            width: self.window_width,
+            height: self.window_height,
+        }
+        .normalized()
+    }
+
+    pub fn set_window_geometry(&mut self, geometry: WindowGeometry) {
+        let g = geometry.normalized();
+        self.window_x = g.x;
+        self.window_y = g.y;
+        self.window_width = g.width;
+        self.window_height = g.height;
     }
 }
 
@@ -234,6 +314,8 @@ impl EditableConfig {
             }
         }
         out.ui.keymap = clean_keymap;
+        let geom = out.ui.window_geometry();
+        out.ui.set_window_geometry(geom);
         out
     }
 
@@ -476,8 +558,37 @@ impl ConfigStore {
         };
 
         apply_editable_to_doc(&mut doc, &normalized);
-        let content = doc.to_string();
+        Self::write_content_atomic(config_path, &doc.to_string())?;
+        log::info!("Saved configuration to {}", config_path.display());
+        Ok(())
+    }
 
+    /// Atomically updates only `[ui]` window geometry keys (`window_x`, `window_y`,
+    /// `window_width`, `window_height`) in an existing `config.toml` without touching
+    /// any other unsaved configuration entries, comments, or formatting.
+    pub fn save_window_geometry_atomic(config_path: &Path, geometry: WindowGeometry) -> Result<()> {
+        let normalized = geometry.normalized();
+        let existing = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
+        let mut doc = existing.parse::<DocumentMut>().with_context(|| {
+            format!(
+                "Failed to parse config for update: {}",
+                config_path.display()
+            )
+        })?;
+
+        let ui_tbl = ensure_subtable(doc.as_table_mut(), "ui");
+        apply_window_geometry_to_ui_table(ui_tbl, normalized);
+
+        Self::write_content_atomic(config_path, &doc.to_string())?;
+        log::info!(
+            "Saved window geometry ({normalized:?}) to {}",
+            config_path.display()
+        );
+        Ok(())
+    }
+
+    fn write_content_atomic(config_path: &Path, content: &str) -> Result<()> {
         let parent = Self::config_base_dir(config_path);
         fs::create_dir_all(&parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
@@ -489,7 +600,6 @@ impl ConfigStore {
             let _ = fs::remove_file(&tmp);
             format!("Failed to replace config file: {}", config_path.display())
         })?;
-        log::info!("Saved configuration to {}", config_path.display());
         Ok(())
     }
 
@@ -868,6 +978,28 @@ fn set_opt_string(table: &mut Table, key: &str, value: &Option<String>) {
     }
 }
 
+fn set_opt_i32(table: &mut Table, key: &str, value: Option<i32>) {
+    match value {
+        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn set_opt_u32(table: &mut Table, key: &str, value: Option<u32>) {
+    match value {
+        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn apply_window_geometry_to_ui_table(ui_tbl: &mut Table, geometry: WindowGeometry) {
+    let g = geometry.normalized();
+    set_opt_i32(ui_tbl, "window_x", g.x);
+    set_opt_i32(ui_tbl, "window_y", g.y);
+    set_opt_u32(ui_tbl, "window_width", g.width);
+    set_opt_u32(ui_tbl, "window_height", g.height);
+}
+
 fn array_matches_bytes(val: &Value, expected: &[u8]) -> bool {
     let Some(arr) = val.as_array() else {
         return false;
@@ -1012,6 +1144,7 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
         Value::from(cfg.ui.soft_keyboard_physical_input),
     );
     set_opt_string(ui_tbl, "keymap_file", &cfg.ui.keymap_file);
+    apply_window_geometry_to_ui_table(ui_tbl, cfg.ui.window_geometry());
 
     if cfg.ui.keymap.is_empty() {
         remove_key_preserving_comments(ui_tbl, "keymap");
@@ -1444,5 +1577,67 @@ mouse_sensitivity = 0.75
         assert_eq!(rdp_cfg.ui.mouse_input_mode, MouseInputMode::PointerDelta);
         let raw_cfg: EditableConfig = toml::from_str("[ui]\nmouse_input_mode = \"raw\"\n").unwrap();
         assert_eq!(raw_cfg.ui.mouse_input_mode, MouseInputMode::Raw);
+    }
+
+    #[test]
+    fn window_geometry_roundtrip_normalization_and_selective_update() {
+        let tmp =
+            generate_temp_path_in(&std::env::temp_dir(), "cfg_win_geom").with_extension("toml");
+        let original = r#"# Header comment
+
+[machine]
+clock_mhz = 10.0
+
+[machine.pc98]
+dipsw = [0x3E, 0xE3, 0x7B]
+
+[ui]
+# Keep UI comment
+language = "jpn"
+mouse_sensitivity = 0.75
+"#;
+        fs::write(&tmp, original).unwrap();
+
+        let geom = WindowGeometry {
+            x: Some(-240),
+            y: Some(120),
+            width: Some(1024),
+            height: Some(768),
+        };
+        ConfigStore::save_window_geometry_atomic(&tmp, geom).unwrap();
+        let saved = fs::read_to_string(&tmp).unwrap();
+        let loaded = ConfigStore::read_editable(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        // Comments, hex format, and unrelated settings remain intact.
+        assert!(saved.contains("# Header comment"));
+        assert!(saved.contains("# Keep UI comment"));
+        assert!(saved.contains("dipsw = [0x3E, 0xE3, 0x7B]"));
+        assert_eq!(loaded.machine.clock_mhz, 10.0);
+        assert_eq!(loaded.ui.language, UiLanguage::Jpn);
+        assert_eq!(loaded.ui.window_geometry(), geom);
+
+        // Window geometry changes alone do not mark config as dirty.
+        let mut modified = loaded.clone();
+        modified.ui.set_window_geometry(WindowGeometry {
+            x: Some(50),
+            y: Some(60),
+            width: Some(800),
+            height: Some(600),
+        });
+        assert!(!modified.differs_from(&loaded));
+
+        // Out-of-range minimized sentinel coordinates are discarded and dimensions clamped.
+        let bad = WindowGeometry {
+            x: Some(-32000),
+            y: Some(-32000),
+            width: Some(100),
+            height: Some(50),
+        }
+        .normalized();
+        assert_eq!(bad.x, None);
+        assert_eq!(bad.y, None);
+        assert_eq!(bad.width, Some(MIN_WINDOW_WIDTH));
+        assert_eq!(bad.height, Some(MIN_WINDOW_HEIGHT));
     }
 }

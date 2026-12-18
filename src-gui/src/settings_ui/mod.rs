@@ -71,7 +71,7 @@ pub struct SettingsUiState {
 impl Default for SettingsUiState {
     fn default() -> Self {
         Self {
-            active_tab: SettingsTab::System,
+            active_tab: SettingsTab::RomDisks,
             capturing_pc98_id: None,
             keymap_filter: String::new(),
             keymap_category: None,
@@ -191,12 +191,12 @@ impl SettingsUiState {
         self.poll_pending_dialog(ui.ctx(), config_path, cfg, lang);
 
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.active_tab, SettingsTab::System, tr.tab_system);
             ui.selectable_value(
                 &mut self.active_tab,
                 SettingsTab::RomDisks,
                 tr.tab_rom_disks,
             );
+            ui.selectable_value(&mut self.active_tab, SettingsTab::System, tr.tab_system);
             ui.selectable_value(&mut self.active_tab, SettingsTab::Sound, tr.tab_sound);
             ui.selectable_value(&mut self.active_tab, SettingsTab::Keyboard, tr.tab_keyboard);
             ui.selectable_value(&mut self.active_tab, SettingsTab::Switches, tr.tab_switches);
@@ -212,11 +212,11 @@ impl SettingsUiState {
             scroll = scroll.max_height(max_h);
         }
         scroll.show(ui, |ui| match self.active_tab {
-            SettingsTab::System => Self::draw_system_tab(ui, cfg, is_running),
             SettingsTab::RomDisks => self.draw_rom_disks_tab(ui, config_path, cfg, is_running),
-            SettingsTab::Switches => Self::draw_switches_tab(ui, cfg, is_running),
+            SettingsTab::System => Self::draw_system_tab(ui, cfg, is_running),
             SettingsTab::Sound => self.draw_sound_tab(ui, config_path, cfg, is_running),
             SettingsTab::Keyboard => self.draw_keyboard_tab(ui, config_path, cfg, is_running),
+            SettingsTab::Switches => Self::draw_switches_tab(ui, cfg, is_running),
         });
     }
 
