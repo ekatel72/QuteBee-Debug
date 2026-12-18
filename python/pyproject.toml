@@ -20,3 +20,7 @@ include = ["qutebee_debug*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+qutebee-gdb-rsp = "qutebee_debug.gdb_rsp:main"
+qutebee-mcp = "qutebee_debug.mcp_server:main"

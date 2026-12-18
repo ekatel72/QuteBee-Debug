@@ -77,6 +77,8 @@ from .mouse_helper import (
     read_int33_position,
     trace_mouse_port_readers,
 )
+from .gdb_rsp import GdbRspServer, serve_gdb_rsp
+from .mcp_server import QuteBeeMcpServer, SessionManager
 
 __all__ = [
     "EXPECTED_FFI_ABI_VERSION",
@@ -163,4 +165,8 @@ __all__ = [
     "make_int33_coord_reader",
     "move_mouse_to",
     "click_at",
+    "GdbRspServer",
+    "serve_gdb_rsp",
+    "SessionManager",
+    "QuteBeeMcpServer",
 ]
