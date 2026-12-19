@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from .errors import QuteBeeInvalidArgError, QuteBeeInvalidStateError, QuteBeeTimeoutError
 from .input import MouseButton
 from .types import AccessKind, DisasmLine, IoTargetFilter, StopReason, TraceFlags
+from ._utils import phys_to_seg_off
 
 if TYPE_CHECKING:
     from .session import BaseSession
@@ -55,12 +56,12 @@ class MouseCoordCandidate:
     @property
     def x_seg_off(self) -> tuple[int, int]:
         """Returns real-mode canonical `(seg, off)` for `x_addr`."""
-        return ((self.x_addr >> 4) & 0xFFFF, self.x_addr & 0x000F)
+        return phys_to_seg_off(self.x_addr)
 
     @property
     def y_seg_off(self) -> tuple[int, int]:
         """Returns real-mode canonical `(seg, off)` for `y_addr`."""
-        return ((self.y_addr >> 4) & 0xFFFF, self.y_addr & 0x000F)
+        return phys_to_seg_off(self.y_addr)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,17 +215,6 @@ def _unpack_scalar(raw: bytes, width: int, signed: bool) -> int:
     else:
         raise QuteBeeInvalidArgError(f"Unsupported coordinate width: {width} (expected 1 or 2)")
     return int(struct.unpack(fmt, raw)[0])
-
-
-def _read_ram_values_at_offsets(
-    buf: bytes, offsets: Sequence[int], width: int, signed: bool
-) -> list[int]:
-    if width == 1:
-        if signed:
-            return [b - 256 if b >= 128 else b for b in (buf[o] for o in offsets)]
-        return [buf[o] for o in offsets]
-    fmt = "<h" if signed else "<H"
-    return [struct.unpack_from(fmt, buf, o)[0] for o in offsets]
 
 
 def _scan_axis_candidates(
@@ -592,17 +582,26 @@ def trace_mouse_port_readers(
             if res.stop_reason != StopReason.OBSERVER_BREAK or res.break_id != bp_id:
                 break
 
-            exec_entries = emu.trace.drain_exec(4096)
-            if exec_entries:
-                last = exec_entries[-1]
+            last = None
+            while True:
+                batch = emu.trace.drain_exec(4096)
+                if not batch:
+                    break
+                last = batch[-1]
+
+            snap = emu.snapshot()
+            if last is not None:
                 hit_cs, hit_ip, hit_phys = last.cs, last.ip, last.phys_pc
             else:
-                snap_cpu = emu.snapshot().cpu
-                hit_cs, hit_ip, hit_phys = int(snap_cpu.cs), int(snap_cpu.ip), int(snap_cpu.phys_pc)
+                snap_cpu = snap.cpu
+                hit_cs, hit_ip, hit_phys = (
+                    int(snap_cpu.cs),
+                    int(snap_cpu.ip),
+                    int(snap_cpu.phys_pc),
+                )
 
             if (hit_cs, hit_ip) not in seen_pcs:
                 seen_pcs.add((hit_cs, hit_ip))
-                frame_no = int(emu.snapshot().frame_number)
                 disasm = emu.disassemble(hit_cs, hit_ip, count=max(1, int(disasm_count)))
                 hits.append(
                     MouseReaderHit(
@@ -610,15 +609,17 @@ def trace_mouse_port_readers(
                         ip=hit_ip,
                         phys_pc=hit_phys,
                         port=int(port),
-                        frame_number=frame_no,
+                        frame_number=int(snap.frame_number),
                         disasm=disasm,
                     )
                 )
             # Advance 1 instruction so subsequent iterations can capture additional reader sites
             emu.step_instruction()
     finally:
-        emu.breakpoints.remove(bp_id)
-        emu.trace.configure(prev_stats.flags, prev_stats.capacity)
+        try:
+            emu.breakpoints.remove(bp_id)
+        finally:
+            emu.trace.configure(prev_stats.flags, prev_stats.capacity)
 
     return hits
 
@@ -912,9 +913,10 @@ def read_int33_position(
                 f"Guest did not invoke INT 33h AX=0003h within {max_frames} frames "
                 f"(stop_reason={res.stop_reason.name})"
             )
-        regs = emu.regs
-        ret_ip = emu.mem.read_u16(regs.ss, regs.sp)
-        ret_cs = emu.mem.read_u16(regs.ss, (regs.sp + 2) & 0xFFFF)
+        cpu_in = emu.snapshot().cpu
+        ss, sp = int(cpu_in.ss), int(cpu_in.sp)
+        ret_ip = emu.mem.read_u16(ss, sp)
+        ret_cs = emu.mem.read_u16(ss, (sp + 2) & 0xFFFF)
         bp_ret = emu.breakpoints.add_exec(ret_cs, ret_ip, temporary=True)
         ret_res = emu.run_cycles(max(1, int(max_return_cycles)))
         if ret_res.stop_reason != StopReason.OBSERVER_BREAK or ret_res.break_id != bp_ret:
@@ -923,8 +925,8 @@ def read_int33_position(
                 f"{max_return_cycles} cycles (stop_reason={ret_res.stop_reason.name})"
             )
         bp_ret = None  # Temporary BP already consumed on hit
-        out = emu.regs
-        return (out.cx, out.dx, out.bx)
+        cpu_out = emu.snapshot().cpu
+        return (int(cpu_out.cx), int(cpu_out.dx), int(cpu_out.bx))
     finally:
         emu.breakpoints.remove(bp_int)
         if bp_ret is not None:
@@ -960,6 +962,27 @@ def make_int33_coord_reader(
 def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
+
+def _compute_axis_step(err: float, gain: float, tolerance: float, max_step: int) -> int:
+    if abs(err) <= tolerance:
+        return 0
+    step = int(round(err * gain))
+    if step == 0:
+        step = 1 if err > 0 else -1
+    return max(-max_step, min(max_step, step))
+
+
+def _update_axis_gain(
+    gain: float, sent: int, observed: float, min_gain: float, max_gain: float
+) -> float:
+    if sent == 0:
+        return gain
+    if observed * sent > 0:
+        measured = abs(sent / observed)
+        return _clamp(0.5 * gain + 0.5 * measured, min_gain, max_gain)
+    if observed == 0:
+        return _clamp(gain * 1.5, min_gain, max_gain)
+    return gain
 
 def move_mouse_to(
     emu: BaseSession,
@@ -998,34 +1021,24 @@ def move_mouse_to(
     stall_count = 0
 
     cur_x, cur_y = read_pos(emu)
+    def _result(converged: bool, iterations: int) -> MouseMoveResult:
+        return MouseMoveResult(
+            converged=converged,
+            final_pos=(cur_x, cur_y),
+            target_pos=(float(target_x), float(target_y)),
+            iterations=iterations,
+            total_dx_sent=total_dx,
+            total_dy_sent=total_dy,
+        )
+
     for it in range(1, int(max_iterations) + 1):
         err_x = float(target_x) - cur_x
         err_y = float(target_y) - cur_y
         if abs(err_x) <= tolerance and abs(err_y) <= tolerance:
-            return MouseMoveResult(
-                converged=True,
-                final_pos=(cur_x, cur_y),
-                target_pos=(float(target_x), float(target_y)),
-                iterations=it - 1,
-                total_dx_sent=total_dx,
-                total_dy_sent=total_dy,
-            )
+            return _result(True, it - 1)
 
-        dx = 0
-        if abs(err_x) > tolerance:
-            raw_dx = err_x * gain_x
-            dx = int(round(raw_dx))
-            if dx == 0:
-                dx = 1 if err_x > 0 else -1
-            dx = max(-max_step, min(max_step, dx))
-
-        dy = 0
-        if abs(err_y) > tolerance:
-            raw_dy = err_y * gain_y
-            dy = int(round(raw_dy))
-            if dy == 0:
-                dy = 1 if err_y > 0 else -1
-            dy = max(-max_step, min(max_step, dy))
+        dx = _compute_axis_step(err_x, gain_x, tolerance, max_step)
+        dy = _compute_axis_step(err_y, gain_y, tolerance, max_step)
 
         move_mouse_relative(
             emu,
@@ -1044,17 +1057,9 @@ def move_mouse_to(
 
         # Adaptive per-axis gain update
         if dx != 0:
-            if obs_x * dx > 0:
-                measured_gx = abs(dx / obs_x)
-                gain_x = _clamp(0.5 * gain_x + 0.5 * measured_gx, min_gain, max_gain)
-            elif obs_x == 0:
-                gain_x = _clamp(gain_x * 1.5, min_gain, max_gain)
+            gain_x = _update_axis_gain(gain_x, dx, obs_x, min_gain, max_gain)
         if dy != 0:
-            if obs_y * dy > 0:
-                measured_gy = abs(dy / obs_y)
-                gain_y = _clamp(0.5 * gain_y + 0.5 * measured_gy, min_gain, max_gain)
-            elif obs_y == 0:
-                gain_y = _clamp(gain_y * 1.5, min_gain, max_gain)
+            gain_y = _update_axis_gain(gain_y, dy, obs_y, min_gain, max_gain)
 
         prev_dist = math.hypot(err_x, err_y)
         new_dist = math.hypot(float(target_x) - new_x, float(target_y) - new_y)
@@ -1068,33 +1073,12 @@ def move_mouse_to(
         cur_x, cur_y = new_x, new_y
 
         if abs(float(target_x) - cur_x) <= tolerance and abs(float(target_y) - cur_y) <= tolerance:
-            return MouseMoveResult(
-                converged=True,
-                final_pos=(cur_x, cur_y),
-                target_pos=(float(target_x), float(target_y)),
-                iterations=it,
-                total_dx_sent=total_dx,
-                total_dy_sent=total_dy,
-            )
+            return _result(True, it)
 
         if stall_count >= stall_limit:
-            return MouseMoveResult(
-                converged=False,
-                final_pos=(cur_x, cur_y),
-                target_pos=(float(target_x), float(target_y)),
-                iterations=it,
-                total_dx_sent=total_dx,
-                total_dy_sent=total_dy,
-            )
+            return _result(False, it)
 
-    return MouseMoveResult(
-        converged=False,
-        final_pos=(cur_x, cur_y),
-        target_pos=(float(target_x), float(target_y)),
-        iterations=int(max_iterations),
-        total_dx_sent=total_dx,
-        total_dy_sent=total_dy,
-    )
+    return _result(False, int(max_iterations))
 
 
 def click_at(

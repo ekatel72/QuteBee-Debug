@@ -4,14 +4,8 @@ use crate::i18n::{fmt_change_section, UiLanguage};
 use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
-use qutebee_core::emu_api::HddImage;
-use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
-use qutebee_core::machine::{AudioVolumeConfig, MachineConfig, Pc98FddImage};
-use qutebee_core::types::{
-    generate_temp_path_in, normalize_ext_mem_kb, normalize_mpu98ii_irq, normalize_mpu98ii_port,
-    PC98_BIOS_ROM_SIZE, PC98_FONT_ROM_SIZE, PC98_ITF_ROM_SIZE, PC98_SASI_ROM_SIZE,
-    PC98_SOUND_ROM_SIZE,
-};
+use qutebee_core::machine::{AudioVolumeConfig, MachineConfig};
+use qutebee_core::types::generate_temp_path_in;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -202,6 +196,20 @@ impl ConfigChangeSection {
     pub const fn label(self, lang: UiLanguage) -> &'static str {
         fmt_change_section(lang, self)
     }
+
+    pub fn requires_restart(self) -> bool {
+        matches!(
+            self,
+            Self::ExtendedMemory
+                | Self::CpuModel
+                | Self::PitClock
+                | Self::RomPaths
+                | Self::Hdd1Image
+                | Self::Hdd2Image
+                | Self::Sound86
+                | Self::Mpu98ii
+        )
+    }
 }
 
 fn default_mouse_sensitivity() -> f32 {
@@ -214,10 +222,6 @@ fn default_mouse_sensitivity() -> f32 {
 pub struct EditableConfig {
     pub machine: MachineConfig,
     pub ui: UiConfig,
-}
-
-fn round1_f64(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
 }
 
 fn round2_f64(v: f64) -> f64 {
@@ -242,63 +246,21 @@ fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_path_from_dir(base_dir: &Path, entry: &str) -> PathBuf {
-    let p = Path::new(entry);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
-}
-
 impl EditableConfig {
     /// Returns a normalized copy with clamped bounds, rounded floats, trimmed paths,
     /// and transient runtime byte buffers stripped.
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
-        let clk = out.machine.normalized_clock();
-        out.machine.clock_mhz = round1_f64(clk).clamp(
-            qutebee_core::types::PC98_CLOCK_MIN_MHZ,
-            qutebee_core::types::PC98_CLOCK_MAX_MHZ,
-        );
-
-        let p = &mut out.machine.pc98;
-        p.ext_mem_kb = normalize_ext_mem_kb(p.ext_mem_kb);
-        p.bios_rom = normalize_opt_path(&p.bios_rom);
-        p.itf_rom = normalize_opt_path(&p.itf_rom);
-        p.font_rom = normalize_opt_path(&p.font_rom);
-        p.sound_rom = normalize_opt_path(&p.sound_rom);
-        p.sasi_rom = normalize_opt_path(&p.sasi_rom);
-        p.fd0 = normalize_opt_path(&p.fd0);
-        p.fd1 = normalize_opt_path(&p.fd1);
-        p.hd0 = normalize_opt_path(&p.hd0);
-        p.hd1 = normalize_opt_path(&p.hd1);
-        p.sound86_irq = match p.sound86_irq {
-            3 | 10 | 12 | 13 => p.sound86_irq,
-            _ => 12,
-        };
-        p.mpu98ii_port = normalize_mpu98ii_port(p.mpu98ii_port);
-        p.mpu98ii_irq = normalize_mpu98ii_irq(p.mpu98ii_irq);
-        p.midi_sf2 = normalize_opt_path(&p.midi_sf2);
-        let vol = p.volume.clamped();
-        p.volume = AudioVolumeConfig {
+        out.machine = qutebee_debug::config_loader::normalize_machine_config(out.machine);
+        // Round volume floats to 2 decimal places so GUI sliders do not cause false dirty diffs.
+        let vol = out.machine.pc98.volume;
+        out.machine.pc98.volume = AudioVolumeConfig {
             master: round2_f32(vol.master),
             opna: round2_f32(vol.opna),
             pcm86: round2_f32(vol.pcm86),
             beep: round2_f32(vol.beep),
             midi: round2_f32(vol.midi),
         };
-        p.bios_data = None;
-        p.itf_data = None;
-        p.font_data = None;
-        p.sound_data = None;
-        p.sasi_rom_data = None;
-        p.rhythm_wavs = [None, None, None, None, None, None];
-        p.fd0_data = None;
-        p.fd1_data = None;
-        p.hd0_path = None;
-        p.hd1_path = None;
-        p.midi_sf2_path = None;
 
         let sens = if out.ui.mouse_sensitivity.is_finite() {
             out.ui.mouse_sensitivity.clamp(0.1, 3.0)
@@ -431,25 +393,9 @@ impl EditableConfig {
 
     /// Returns `true` if switching from `running` to `self` requires restarting the machine.
     pub fn requires_restart_vs(&self, running: &Self) -> bool {
-        let a = self.normalized();
-        let b = running.normalized();
-        a.machine.pc98.cpu != b.machine.pc98.cpu
-            || a.machine.pc98.ext_mem_kb != b.machine.pc98.ext_mem_kb
-            || a.machine.pc98.mem_hole_15m != b.machine.pc98.mem_hole_15m
-            || a.machine.pc98.bios_rom != b.machine.pc98.bios_rom
-            || a.machine.pc98.itf_rom != b.machine.pc98.itf_rom
-            || a.machine.pc98.font_rom != b.machine.pc98.font_rom
-            || a.machine.pc98.sound_rom != b.machine.pc98.sound_rom
-            || a.machine.pc98.sasi_rom != b.machine.pc98.sasi_rom
-            || a.machine.pc98.hd0 != b.machine.pc98.hd0
-            || a.machine.pc98.hd1 != b.machine.pc98.hd1
-            || a.machine.pc98.enable_sound86 != b.machine.pc98.enable_sound86
-            || a.machine.pc98.sound86_irq != b.machine.pc98.sound86_irq
-            || a.machine.pc98.sound86_adpcm != b.machine.pc98.sound86_adpcm
-            || a.machine.pc98.enable_mpu98ii != b.machine.pc98.enable_mpu98ii
-            || a.machine.pc98.mpu98ii_port != b.machine.pc98.mpu98ii_port
-            || a.machine.pc98.mpu98ii_irq != b.machine.pc98.mpu98ii_irq
-            || a.machine.pc98.pit_clock_8mhz != b.machine.pc98.pit_clock_8mhz
+        self.change_sections(running)
+            .into_iter()
+            .any(ConfigChangeSection::requires_restart)
     }
 
     /// Loads the base keymap from `ui.keymap_file` (falling back to built-in default if unset/missing).
@@ -607,27 +553,26 @@ impl ConfigStore {
     pub fn materialize_machine_config(
         config_path: &Path,
         editable: &EditableConfig,
+        opts: &qutebee_debug::HeadlessLoadOptions,
     ) -> Result<MachineConfig> {
         let base_dir = Self::config_base_dir(config_path);
-        let mut machine = editable.normalized().machine;
-        Self::load_pc98_roms(&base_dir, &mut machine)?;
-        Self::load_pc98_floppies(&base_dir, &mut machine)?;
-        Self::load_pc98_hdds(&base_dir, &mut machine)?;
-        Self::resolve_pc98_midi_sf2(&base_dir, &mut machine);
-        Ok(machine)
+        qutebee_debug::config_loader::materialize_machine_config(
+            &base_dir,
+            editable.normalized().machine,
+            opts,
+        )
     }
 
     pub fn config_base_dir(config_path: &Path) -> PathBuf {
-        config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
+        qutebee_debug::config_loader::config_base_dir(config_path)
     }
 
     /// Resolves a config path entry (`bios_rom`, `fd0`, etc.) relative to `config_path`.
     pub fn resolve_entry_path(config_path: &Path, entry: &str) -> PathBuf {
-        resolve_path_from_dir(&Self::config_base_dir(config_path), entry)
+        qutebee_debug::config_loader::resolve_path_from_dir(
+            &Self::config_base_dir(config_path),
+            entry,
+        )
     }
 
     /// Formats a picked host file path for storage in `config.toml`:
@@ -650,172 +595,6 @@ impl ConfigStore {
         } else {
             picked.to_string_lossy().into_owned()
         }
-    }
-
-    fn load_pc98_roms(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
-        let load_exact = |label: &str, rel: Option<&String>, expected: usize| -> Result<Vec<u8>> {
-            let filename = rel.ok_or_else(|| {
-                anyhow::anyhow!("machine.pc98.{label} must be specified in config.toml")
-            })?;
-            let path = resolve_path_from_dir(base_dir, filename);
-            if !path.exists() {
-                bail!("PC-98 {label} file not found: {}", path.display());
-            }
-            let data = fs::read(&path)
-                .with_context(|| format!("Failed to read PC-98 {label}: {}", path.display()))?;
-            if data.len() != expected {
-                bail!(
-                    "PC-98 {label} size mismatch for {}: expected {} bytes but got {}",
-                    path.display(),
-                    expected,
-                    data.len()
-                );
-            }
-            Ok(data)
-        };
-
-        let bios_data = load_exact(
-            "bios_rom",
-            machine.pc98.bios_rom.as_ref(),
-            PC98_BIOS_ROM_SIZE,
-        )?;
-        let itf_data = load_exact("itf_rom", machine.pc98.itf_rom.as_ref(), PC98_ITF_ROM_SIZE)?;
-        let font_data = if machine.pc98.font_rom.is_some() {
-            Some(load_exact(
-                "font_rom",
-                machine.pc98.font_rom.as_ref(),
-                PC98_FONT_ROM_SIZE,
-            )?)
-        } else {
-            log::warn!("machine.pc98.font_rom is not set; text glyphs will be blank");
-            None
-        };
-        let sound_data = if machine.pc98.sound_rom.is_some() {
-            Some(load_exact(
-                "sound_rom",
-                machine.pc98.sound_rom.as_ref(),
-                PC98_SOUND_ROM_SIZE,
-            )?)
-        } else {
-            None
-        };
-        let sasi_rom_data = if machine.pc98.sasi_rom.is_some() {
-            Some(load_exact(
-                "sasi_rom",
-                machine.pc98.sasi_rom.as_ref(),
-                PC98_SASI_ROM_SIZE,
-            )?)
-        } else {
-            None
-        };
-
-        // Auto-discover OPNA rhythm WAV files (`2608_*.wav`) next to sound_rom (or bios_rom).
-        let rhythm_search_dir = machine
-            .pc98
-            .sound_rom
-            .as_ref()
-            .or(machine.pc98.bios_rom.as_ref())
-            .map(|rel| resolve_path_from_dir(base_dir, rel))
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-
-        let mut rhythm_wavs: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
-        if let Some(dir) = rhythm_search_dir {
-            let mut loaded = 0usize;
-            for (slot, fname) in RhythmGen::WAV_FILENAMES.iter().enumerate() {
-                let wav_path = dir.join(fname);
-                if wav_path.is_file() {
-                    match fs::read(&wav_path) {
-                        Ok(bytes) => {
-                            rhythm_wavs[slot] = Some(bytes);
-                            loaded += 1;
-                        }
-                        Err(err) => {
-                            log::warn!("Failed to read rhythm WAV {}: {err}", wav_path.display());
-                        }
-                    }
-                }
-            }
-            if loaded > 0 {
-                log::info!(
-                    "Loaded {loaded}/6 OPNA rhythm WAV samples from {}",
-                    dir.display()
-                );
-            }
-        }
-
-        machine.pc98.bios_data = Some(bios_data);
-        machine.pc98.itf_data = Some(itf_data);
-        machine.pc98.font_data = font_data;
-        machine.pc98.sound_data = sound_data;
-        machine.pc98.sasi_rom_data = sasi_rom_data;
-        machine.pc98.rhythm_wavs = rhythm_wavs;
-        Ok(())
-    }
-
-    fn load_pc98_floppies(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
-        let load_fdd = |rel: Option<&String>, config_wp: bool| -> Result<Option<Pc98FddImage>> {
-            let Some(filename) = rel else {
-                return Ok(None);
-            };
-            let path = resolve_path_from_dir(base_dir, filename);
-            if !path.exists() {
-                bail!("PC-98 FDD image not found: {}", path.display());
-            }
-            let readonly = fs::metadata(&path)
-                .map(|m| m.permissions().readonly())
-                .unwrap_or(false);
-            let data = fs::read(&path)
-                .with_context(|| format!("Failed to read PC-98 FDD image: {}", path.display()))?;
-            Ok(Some(Pc98FddImage {
-                data,
-                path: Some(path),
-                write_protected: config_wp || readonly,
-            }))
-        };
-
-        machine.pc98.fd0_data =
-            load_fdd(machine.pc98.fd0.as_ref(), machine.pc98.fd0_write_protect)?;
-        machine.pc98.fd1_data =
-            load_fdd(machine.pc98.fd1.as_ref(), machine.pc98.fd1_write_protect)?;
-        Ok(())
-    }
-
-    fn load_pc98_hdds(base_dir: &Path, machine: &mut MachineConfig) -> Result<()> {
-        let resolve_and_validate = |label: &str, rel: Option<&String>| -> Result<Option<PathBuf>> {
-            let Some(filename) = rel else {
-                return Ok(None);
-            };
-            let path = resolve_path_from_dir(base_dir, filename);
-            if !path.is_file() {
-                bail!("PC-98 {label} image not found: {}", path.display());
-            }
-            let geom = HddImage::probe(&path)
-                .with_context(|| format!("Invalid PC-98 {label} HDD image: {}", path.display()))?;
-            log::info!(
-                "Validated {label}: {} ({} {} {}, C={} H={} S={} {}B/sec)",
-                path.display(),
-                geom.interface.label(),
-                geom.format.label(),
-                geom.capacity_label(),
-                geom.cylinders,
-                geom.surfaces,
-                geom.sectors,
-                geom.sector_size
-            );
-            Ok(Some(path))
-        };
-
-        machine.pc98.hd0_path = resolve_and_validate("hd0 (SASI #0)", machine.pc98.hd0.as_ref())?;
-        machine.pc98.hd1_path = resolve_and_validate("hd1 (SASI #1)", machine.pc98.hd1.as_ref())?;
-        Ok(())
-    }
-
-    fn resolve_pc98_midi_sf2(base_dir: &Path, machine: &mut MachineConfig) {
-        machine.pc98.midi_sf2_path = machine
-            .pc98
-            .midi_sf2
-            .as_ref()
-            .map(|entry| resolve_path_from_dir(base_dir, entry));
     }
 
     fn user_config_dir() -> Option<PathBuf> {

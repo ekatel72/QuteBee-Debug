@@ -16,8 +16,7 @@ use qutebee_core::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, 
 use qutebee_debug::ipc_protocol::{
     dispatch_session_command, stop_reason_to_wire, IpcControlState, IpcFrame, IPC_ERR_INVALID_ARG,
     IPC_ERR_INVALID_STATE, IPC_MODE_EXTERNAL_STEPPING, IPC_MODE_FREE_RUN, IPC_MODE_PAUSED,
-    OP_PAUSE, OP_RESUME, OP_RUN_CYCLES, OP_RUN_UNTIL_BREAK, OP_SET_PREVIEW_THROTTLE, OP_SHUTDOWN,
-    OP_STEP_FRAME, OP_STEP_FRAMES, OP_STEP_INSTRUCTION, OP_STEP_OVER,
+    OP_PAUSE, OP_RESUME, OP_SET_PREVIEW_THROTTLE,
 };
 use qutebee_debug::DebugSession;
 use std::collections::VecDeque;
@@ -200,9 +199,13 @@ impl RemoteBridge {
     }
 
     /// Blocks until the emulator enters `Paused` mode (either manually or via BP hit),
-    /// the emulator stops running, or `timeout` elapses.
+    /// the emulator or IPC server shuts down (`cancel`), or `timeout` elapses.
     /// Returns `(reached_pause, latest_control_state)`.
-    pub fn wait_for_pause(&self, timeout: Duration) -> (bool, IpcControlState) {
+    pub fn wait_for_pause(
+        &self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> (bool, IpcControlState) {
         let (lock, cv) = &*self.pause_sync;
         let deadline = Instant::now() + timeout;
         let mut guard = lock_unpoisoned(lock);
@@ -210,7 +213,7 @@ impl RemoteBridge {
             if guard.mode == IPC_MODE_PAUSED {
                 return (true, *guard);
             }
-            if !self.running.load(Ordering::Relaxed) {
+            if !self.running.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
                 return (false, *guard);
             }
             let now = Instant::now();
@@ -279,14 +282,6 @@ pub struct EmulatorRunner {
 }
 
 impl EmulatorRunner {
-    #[allow(dead_code)]
-    pub fn start_with_config(
-        machine_config: MachineConfig,
-        egui_ctx: egui::Context,
-    ) -> Result<EmulatorRunner> {
-        Self::start_with_options(machine_config, RunnerStartOptions::default(), egui_ctx)
-    }
-
     pub fn start_with_options(
         machine_config: MachineConfig,
         start_opts: RunnerStartOptions,
@@ -362,7 +357,6 @@ impl EmulatorRunner {
 
         let emu_thread = {
             let running = running.clone();
-            let remote_shutdown = remote_shutdown.clone();
             let input_events = input_events.clone();
             let latest_frame = latest_frame.clone();
             let status = status.clone();
@@ -376,7 +370,6 @@ impl EmulatorRunner {
                         session,
                         initial_mode,
                         running,
-                        remote_shutdown,
                         cmd_rx,
                         input_events,
                         latest_frame,
@@ -611,24 +604,11 @@ impl EmulatorRunner {
         ctrl
     }
 
-    fn is_stepping_opcode(opcode: u16) -> bool {
-        matches!(
-            opcode,
-            OP_STEP_FRAME
-                | OP_STEP_FRAMES
-                | OP_RUN_UNTIL_BREAK
-                | OP_STEP_INSTRUCTION
-                | OP_STEP_OVER
-                | OP_RUN_CYCLES
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emulator_thread(
         mut session: DebugSession,
         mut control_mode: RunnerControlMode,
         running: Arc<AtomicBool>,
-        remote_shutdown: Arc<AtomicBool>,
         cmd_rx: Receiver<EmuCommand>,
         input_events: Arc<Mutex<VecDeque<EmuInputEvent>>>,
         latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
@@ -909,16 +889,9 @@ impl EmulatorRunner {
                                     IpcFrame::ok(OP_SET_PREVIEW_THROTTLE, Vec::new())
                                 }
                             }
-                            OP_SHUTDOWN => {
-                                remote_shutdown.store(true, Ordering::Release);
-                                running.store(false, Ordering::Release);
-                                let _ = reply_tx.send(IpcFrame::ok(OP_SHUTDOWN, Vec::new()));
-                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                egui_ctx.request_repaint();
-                                break;
-                            }
                             _ => {
-                                let is_step = Self::is_stepping_opcode(frame.opcode);
+                                let is_step =
+                                    qutebee_debug::ipc_protocol::is_stepping_opcode(frame.opcode);
                                 if is_step {
                                     control_mode = RunnerControlMode::ExternalStepping;
                                     Self::publish_control_state(
@@ -945,30 +918,27 @@ impl EmulatorRunner {
                                     &mut on_preview,
                                 );
                                 if is_step {
-                                    if resp.status == 0 {
-                                        if frame.opcode == OP_STEP_FRAME
-                                            || frame.opcode == OP_STEP_FRAMES
-                                        {
-                                            if resp.payload.len() >= 48 {
-                                                let sr = u32::from_le_bytes(
-                                                    resp.payload[40..44].try_into().unwrap(),
-                                                );
-                                                let bid = u32::from_le_bytes(
-                                                    resp.payload[44..48].try_into().unwrap(),
-                                                );
-                                                last_stop = (sr, bid);
-                                            }
-                                        } else if resp.payload.len() >= 32 {
-                                            let sr = u32::from_le_bytes(
-                                                resp.payload[24..28].try_into().unwrap(),
-                                            );
-                                            let bid = u32::from_le_bytes(
-                                                resp.payload[28..32].try_into().unwrap(),
-                                            );
-                                            last_stop = (sr, bid);
-                                        }
+                                    if let Some(stop) =
+                                        qutebee_debug::ipc_protocol::decode_step_stop_reason(
+                                            frame.opcode,
+                                            &resp,
+                                        )
+                                    {
+                                        last_stop = stop;
                                     }
                                     control_mode = RunnerControlMode::Paused;
+                                } else if resp.status == qutebee_debug::ipc_protocol::IPC_OK
+                                    && matches!(
+                                        frame.opcode,
+                                        qutebee_debug::ipc_protocol::OP_RESET
+                                            | qutebee_debug::ipc_protocol::OP_RELOAD_CLEAN
+                                    )
+                                {
+                                    last_stop = (0, 0);
+                                    local_events.clear();
+                                    lock_unpoisoned(&input_events).clear();
+                                    fdd_hold = [(DiskActivityKind::Idle, 0); 2];
+                                    hdd_hold = [(DiskActivityKind::Idle, 0); 2];
                                 }
                                 Self::publish_control_state(
                                     &session,

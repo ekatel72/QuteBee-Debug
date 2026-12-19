@@ -7,6 +7,35 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+
+/// Copies an ARGB8888 `FrameBuffer` into tightly packed RGBA8888 bytes (`dst.len() >= w * h * 4`).
+/// Returns `None` if the framebuffer is empty or its backing pixel slice is shorter than expected.
+pub fn copy_framebuffer_to_rgba(fb: &FrameBuffer, dst: &mut [u8]) -> Option<usize> {
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    let needed = w.checked_mul(h)?.checked_mul(4)?;
+    if needed == 0 || dst.len() < needed {
+        return None;
+    }
+    let stride_words = (fb.stride / 4).max(w);
+    let required_words = (h - 1).checked_mul(stride_words)?.checked_add(w)?;
+    if fb.pixels.len() < required_words {
+        return None;
+    }
+    for y in 0..h {
+        let src_row = &fb.pixels[y * stride_words..y * stride_words + w];
+        let dst_row = &mut dst[y * w * 4..(y + 1) * w * 4];
+        for (x, &argb) in src_row.iter().enumerate() {
+            let o = x * 4;
+            dst_row[o] = ((argb >> 16) & 0xFF) as u8;
+            dst_row[o + 1] = ((argb >> 8) & 0xFF) as u8;
+            dst_row[o + 2] = (argb & 0xFF) as u8;
+            dst_row[o + 3] = 0xFF;
+        }
+    }
+    Some(needed)
+}
 
 /// Summary returned by `FrameArchive::export_to_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +50,7 @@ pub struct FrameArchiveExportSummary {
 #[derive(Debug, Clone)]
 pub struct FrameArchive {
     capacity: usize,
-    frames: VecDeque<FrameOutput>,
+    frames: VecDeque<Arc<FrameOutput>>,
 }
 
 impl FrameArchive {
@@ -56,7 +85,13 @@ impl FrameArchive {
         self.frames.clear();
     }
 
+    /// Appends a frame by value (compatibility wrapper around `push_arc`).
     pub fn push(&mut self, frame: FrameOutput) {
+        self.push_arc(Arc::new(frame));
+    }
+
+    /// Appends a shared `Arc<FrameOutput>` without cloning framebuffer/audio payloads.
+    pub fn push_arc(&mut self, frame: Arc<FrameOutput>) {
         if self.capacity == 0 {
             return;
         }
@@ -67,16 +102,16 @@ impl FrameArchive {
     }
 
     pub fn latest(&self) -> Option<&FrameOutput> {
-        self.frames.back()
+        self.frames.back().map(Arc::as_ref)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &FrameOutput> {
-        self.frames.iter()
+        self.frames.iter().map(Arc::as_ref)
     }
 
     /// Returns the `n`-th oldest archived frame (`0` = oldest, `len() - 1` = latest).
     pub fn get(&self, index: usize) -> Option<&FrameOutput> {
-        self.frames.get(index)
+        self.frames.get(index).map(Arc::as_ref)
     }
 
     /// Exports all archived frames into `dir`:

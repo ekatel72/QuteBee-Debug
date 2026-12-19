@@ -518,19 +518,13 @@ pub unsafe extern "C" fn qb_copy_framebuffer_rgba(
             ));
         }
 
-        let stride_words = (fb.stride / 4).max(width);
         // SAFETY: caller promised `dst_buf` is writable for `dst_cap >= needed` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(dst_buf, needed) };
-        let mut out_off = 0usize;
-        for y in 0..height {
-            let row = &fb.pixels[y * stride_words..y * stride_words + width];
-            for &argb in row {
-                dst[out_off] = ((argb >> 16) & 0xFF) as u8;
-                dst[out_off + 1] = ((argb >> 8) & 0xFF) as u8;
-                dst[out_off + 2] = (argb & 0xFF) as u8;
-                dst[out_off + 3] = 0xFF;
-                out_off += 4;
-            }
+        if qutebee_debug::frame_archive::copy_framebuffer_to_rgba(fb, dst).is_none() {
+            return Err((
+                QbStatus::QB_ERR_INVALID_STATE,
+                "Framebuffer backing slice is shorter than declared dimensions".to_string(),
+            ));
         }
         Ok(())
     })

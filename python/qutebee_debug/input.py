@@ -235,3 +235,15 @@ def ascii_to_pc98_sequence(text: str) -> list[tuple[Key, bool]]:
             raise ValueError(f"Unsupported character for PC-98 ASCII typing: {ch!r}")
         seq.append(entry)
     return seq
+
+
+def parse_mouse_button(button: MouseButton | str) -> MouseButton:
+    """Normalizes `MouseButton` or `'left'`/`'l'`/`'right'`/`'r'` strings strictly."""
+    if isinstance(button, MouseButton):
+        return button
+    low = str(button).strip().lower()
+    if low in ("left", "l"):
+        return MouseButton.LEFT
+    if low in ("right", "r"):
+        return MouseButton.RIGHT
+    raise ValueError(f"Unknown mouse button {button!r}; expected 'left' or 'right'")

@@ -4,6 +4,7 @@ pub mod archive;
 pub mod debug_ctrl;
 pub mod error;
 pub mod execution;
+pub(crate) mod ffi_util;
 pub mod io;
 pub mod lifecycle;
 pub mod state;

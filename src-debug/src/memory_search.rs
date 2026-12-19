@@ -46,7 +46,8 @@ pub fn search_memory_phys(
 
     let pat_len = pattern.len();
     let chunk_stride = SEARCH_CHUNK_BYTES.max(pat_len);
-    let mut buf = vec![0u8; chunk_stride + pat_len - 1];
+    let buf_len = total_len.min(chunk_stride.saturating_add(pat_len - 1));
+    let mut buf = vec![0u8; buf_len];
     let mut hits = Vec::new();
 
     // Pre-mask pattern once when mask is supplied.

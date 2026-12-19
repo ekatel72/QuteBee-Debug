@@ -278,6 +278,8 @@ pub struct GdcSnapshot {
     pub _pad0: u8,
     /// Analog 16-color palette entries `[index][0=G, 1=R, 2=B]` (`0..=15`).
     pub anapal_grb: [[u8; 3]; 16],
+    /// Explicit tail padding for 8-byte struct alignment (keeps `sizeof == 232` with no uninit bytes).
+    pub _pad1: u32,
 }
 
 #[repr(C)]
@@ -397,8 +399,12 @@ pub struct SystemSnapshot {
     pub dmac: DmacSnapshot,
     pub ppi: PpiSnapshot,
     pub sys_io: SysIoSnapshot,
+    /// Explicit alignment padding before 8-byte-aligned `gdc` (offset `692..696`).
+    pub _pad_gdc: u32,
     pub gdc: GdcSnapshot,
     pub cbus: CbusSnapshot,
+    /// Explicit tail padding for 8-byte alignment (offset `1180..1184`).
+    pub _pad_tail: u32,
 }
 
 #[cfg(test)]
@@ -462,5 +468,34 @@ mod tests {
         assert_eq!(offset_of!(CpuSnapshot, ax), 0);
         assert_eq!(offset_of!(CpuSnapshot, ip), 24);
         assert_eq!(offset_of!(CpuSnapshot, flags), 28);
+    }
+
+    #[test]
+    fn snapshot_has_no_implicit_padding_bytes() {
+        assert_eq!(size_of::<GdcSnapshot>(), 232);
+        assert_eq!(offset_of!(GdcSnapshot, _pad1), 228);
+
+        assert_eq!(size_of::<SystemSnapshot>(), 1184);
+        assert_eq!(offset_of!(SystemSnapshot, sys_io), 664);
+        assert_eq!(offset_of!(SystemSnapshot, _pad_gdc), 692);
+        assert_eq!(offset_of!(SystemSnapshot, gdc), 696);
+        assert_eq!(offset_of!(SystemSnapshot, cbus), 928);
+        assert_eq!(offset_of!(SystemSnapshot, _pad_tail), 1180);
+
+        let sum_top_level = size_of::<u64>() * 3
+            + size_of::<f64>()
+            + size_of::<u8>()
+            + size_of::<[u8; 7]>()
+            + size_of::<CpuSnapshot>()
+            + size_of::<PicSnapshot>()
+            + size_of::<PitSnapshot>()
+            + size_of::<DmacSnapshot>()
+            + size_of::<PpiSnapshot>()
+            + size_of::<SysIoSnapshot>()
+            + size_of::<u32>()
+            + size_of::<GdcSnapshot>()
+            + size_of::<CbusSnapshot>()
+            + size_of::<u32>();
+        assert_eq!(size_of::<SystemSnapshot>(), sum_top_level);
     }
 }

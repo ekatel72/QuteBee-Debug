@@ -144,8 +144,10 @@ impl Machine {
             dmac: self.data_bus.dmac_snapshot(),
             ppi: self.data_bus.ppi_snapshot(),
             sys_io: self.data_bus.sys_io_snapshot(),
+            _pad_gdc: 0,
             gdc: self.data_bus.gdc_snapshot(),
             cbus: self.data_bus.cbus_snapshot(),
+            _pad_tail: 0,
         }
     }
 

@@ -1068,6 +1068,7 @@ impl Pc98Gdc {
             crtc_sdr: crtc.sdr,
             _pad0: 0,
             anapal_grb: self.palette.anapal_grb,
+            _pad1: 0,
         }
     }
 

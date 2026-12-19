@@ -21,9 +21,7 @@ use crate::ipc_server::IpcServerHandle;
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
-use qutebee_core::emu_api::{
-    load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind, RtcClockSource,
-};
+use qutebee_core::emu_api::{load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind};
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
@@ -230,19 +228,10 @@ impl QuteBeeApp {
 
     fn start_emulator(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let normalized = self.current_config.normalized();
-        let mut machine_config =
-            ConfigStore::materialize_machine_config(&self.config_path, &normalized)
+        let load_opts = self.cli.to_load_options();
+        let machine_config =
+            ConfigStore::materialize_machine_config(&self.config_path, &normalized, &load_opts)
                 .map_err(|e| format!("{e:#}"))?;
-        if let Some(dt) = self.cli.deterministic_rtc {
-            machine_config.pc98.rtc_clock = RtcClockSource::Deterministic { base: dt };
-        }
-        if self.cli.disable_audio_synth {
-            machine_config.pc98.enable_sound86 = false;
-            machine_config.pc98.enable_mpu98ii = false;
-            machine_config.pc98.midi_sf2_path = None;
-        } else if self.cli.skip_sf2 {
-            machine_config.pc98.midi_sf2_path = None;
-        }
 
         let start_opts = RunnerStartOptions {
             config_path: Some(self.config_path.clone()),
@@ -305,12 +294,7 @@ impl QuteBeeApp {
         self.status_notice = None;
         let ticks = self.console.ticks_ms();
         let _ = self.soft_keyboard.release_all(ticks, false);
-        if let Some(mut old_ipc) = self.ipc_server.take() {
-            old_ipc.shutdown();
-        }
-        if let Some(mut old_runner) = self.runner.take() {
-            old_runner.shutdown();
-        }
+        self.stop_emulator_and_ipc();
         self.start_emulator(ctx)
     }
 
@@ -1057,6 +1041,15 @@ impl QuteBeeApp {
             self.show_exit_confirm = false;
         }
     }
+
+    fn stop_emulator_and_ipc(&mut self) {
+        if let Some(mut ipc) = self.ipc_server.take() {
+            ipc.shutdown();
+        }
+        if let Some(mut runner) = self.runner.take() {
+            runner.shutdown();
+        }
+    }
 }
 
 impl eframe::App for QuteBeeApp {
@@ -1244,11 +1237,6 @@ impl eframe::App for QuteBeeApp {
         self.disk_creator.clear_pending();
         self.pending_diag_dialog.clear();
         self.pending_diag_capture = None;
-        if let Some(mut ipc) = self.ipc_server.take() {
-            ipc.shutdown();
-        }
-        if let Some(mut runner) = self.runner.take() {
-            runner.shutdown();
-        }
+        self.stop_emulator_and_ipc();
     }
 }

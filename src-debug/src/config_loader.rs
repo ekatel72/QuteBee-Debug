@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use anyhow::{bail, Context, Result};
-use qutebee_core::emu_api::{AudioVolumeConfig, HddImage, RtcClockSource, RtcDateTime};
+use qutebee_core::emu_api::{HddImage, RtcClockSource, RtcDateTime};
 use qutebee_core::machine::modules::audio::pc98_opna::RhythmGen;
 use qutebee_core::machine::{MachineConfig, Pc98FddImage};
 use qutebee_core::types::{
@@ -96,21 +96,7 @@ pub fn load_machine_config_from_str(
 ) -> Result<LoadedMachineConfig> {
     let envelope: ConfigFileEnvelope =
         toml::from_str(toml_str).context("Failed to parse config.toml")?;
-    let mut machine = normalize_machine_config(envelope.machine);
-
-    if let Some(dt) = opts.deterministic_rtc {
-        machine.pc98.rtc_clock = RtcClockSource::Deterministic { base: dt };
-    }
-    if opts.disable_audio_synth {
-        machine.pc98.enable_sound86 = false;
-        machine.pc98.enable_mpu98ii = false;
-    }
-
-    load_pc98_roms(base_dir, &mut machine, opts)?;
-    load_pc98_floppies(base_dir, &mut machine, opts)?;
-    load_pc98_hdds(base_dir, &mut machine, opts)?;
-    resolve_pc98_midi_sf2(base_dir, &mut machine, opts);
-
+    let machine = materialize_machine_config(base_dir, envelope.machine, opts)?;
     Ok(LoadedMachineConfig {
         config_path: None,
         base_dir: base_dir.to_path_buf(),
@@ -124,7 +110,9 @@ fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn normalize_machine_config(mut cfg: MachineConfig) -> MachineConfig {
+/// Normalizes bounds, trims optional path strings, and clears transient runtime buffers
+/// on `MachineConfig`. Shared by both headless (`src-debug`) and GUI (`src-gui`).
+pub fn normalize_machine_config(mut cfg: MachineConfig) -> MachineConfig {
     let clk = cfg.normalized_clock();
     cfg.clock_mhz = ((clk * 10.0).round() / 10.0).clamp(PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ);
 
@@ -146,14 +134,7 @@ fn normalize_machine_config(mut cfg: MachineConfig) -> MachineConfig {
     p.mpu98ii_port = normalize_mpu98ii_port(p.mpu98ii_port);
     p.mpu98ii_irq = normalize_mpu98ii_irq(p.mpu98ii_irq);
     p.midi_sf2 = normalize_opt_path(&p.midi_sf2);
-    let vol = p.volume.clamped();
-    p.volume = AudioVolumeConfig {
-        master: vol.master,
-        opna: vol.opna,
-        pcm86: vol.pcm86,
-        beep: vol.beep,
-        midi: vol.midi,
-    };
+    p.volume = p.volume.clamped();
     // Clear transient runtime buffers before loading fresh assets.
     p.bios_data = None;
     p.itf_data = None;
@@ -168,6 +149,30 @@ fn normalize_machine_config(mut cfg: MachineConfig) -> MachineConfig {
     p.hdd_cow_overlay = false;
     p.midi_sf2_path = None;
     cfg
+}
+
+/// Normalizes `machine`, applies `opts`, and loads all referenced ROM/rhythm/FDD/HDD/SF2 assets
+/// relative to `base_dir`. Single source of truth used by both `src-debug` and `src-gui`.
+pub fn materialize_machine_config(
+    base_dir: &Path,
+    machine: MachineConfig,
+    opts: &HeadlessLoadOptions,
+) -> Result<MachineConfig> {
+    let mut machine = normalize_machine_config(machine);
+
+    if let Some(dt) = opts.deterministic_rtc {
+        machine.pc98.rtc_clock = RtcClockSource::Deterministic { base: dt };
+    }
+    if opts.disable_audio_synth {
+        machine.pc98.enable_sound86 = false;
+        machine.pc98.enable_mpu98ii = false;
+    }
+
+    load_pc98_roms(base_dir, &mut machine, opts)?;
+    load_pc98_floppies(base_dir, &mut machine, opts)?;
+    load_pc98_hdds(base_dir, &mut machine, opts)?;
+    resolve_pc98_midi_sf2(base_dir, &mut machine, opts);
+    Ok(machine)
 }
 
 fn load_pc98_roms(
@@ -209,6 +214,7 @@ fn load_pc98_roms(
             PC98_FONT_ROM_SIZE,
         )?)
     } else {
+        log::warn!("machine.pc98.font_rom is not set; text glyphs will be blank");
         None
     };
     let sound_data = if !opts.disable_audio_synth && machine.pc98.sound_rom.is_some() {
@@ -241,13 +247,26 @@ fn load_pc98_roms(
             .and_then(|p| p.parent().map(Path::to_path_buf));
 
         if let Some(dir) = rhythm_search_dir {
+            let mut loaded = 0usize;
             for (slot, fname) in RhythmGen::WAV_FILENAMES.iter().enumerate() {
                 let wav_path = dir.join(fname);
                 if wav_path.is_file() {
-                    if let Ok(bytes) = fs::read(&wav_path) {
-                        rhythm_wavs[slot] = Some(bytes);
+                    match fs::read(&wav_path) {
+                        Ok(bytes) => {
+                            rhythm_wavs[slot] = Some(bytes);
+                            loaded += 1;
+                        }
+                        Err(err) => {
+                            log::warn!("Failed to read rhythm WAV {}: {err}", wav_path.display());
+                        }
                     }
                 }
+            }
+            if loaded > 0 {
+                log::info!(
+                    "Loaded {loaded}/6 OPNA rhythm WAV samples from {}",
+                    dir.display()
+                );
             }
         }
     }

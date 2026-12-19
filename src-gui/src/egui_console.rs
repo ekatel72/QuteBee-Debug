@@ -19,6 +19,7 @@ use eframe::egui::{
 use qutebee_core::emu_api::{DiskActivityKind, FddDriveStatus, SasiDriveStatus};
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer};
 use qutebee_core::types::{format_ext_mem_label, PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ};
+use qutebee_debug::ipc_protocol::STOP_REASON_OBSERVER_BREAK;
 use std::time::Instant;
 
 const TOP_BAR_ID: &str = "top_bar";
@@ -432,7 +433,9 @@ impl EguiConsole {
                         status.last_stop_reason,
                         status.last_break_id,
                     ) {
-                        (_, RunnerControlMode::Paused, 3, id) if id != 0 => {
+                        (_, RunnerControlMode::Paused, STOP_REASON_OBSERVER_BREAK, id)
+                            if id != 0 =>
+                        {
                             format!("BP #{id} Hit @ {:04X}:{:04X}", status.cpu_cs, status.cpu_ip)
                         }
                         (true, RunnerControlMode::Paused, _, _) => {
@@ -452,7 +455,7 @@ impl EguiConsole {
                         }
                         (false, _, _, _) => "IPC Ready".to_string(),
                     };
-                    let color = if status.last_stop_reason == 3
+                    let color = if status.last_stop_reason == STOP_REASON_OBSERVER_BREAK
                         && status.control_mode == RunnerControlMode::Paused
                     {
                         STATUS_ERROR
@@ -950,7 +953,7 @@ impl EguiConsole {
                         {
                             ui.separator();
                             let short = if status.control_mode == RunnerControlMode::Paused
-                                && status.last_stop_reason == 3
+                                && status.last_stop_reason == STOP_REASON_OBSERVER_BREAK
                                 && status.last_break_id != 0
                             {
                                 format!(

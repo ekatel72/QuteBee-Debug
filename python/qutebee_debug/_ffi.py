@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 from pathlib import Path
 
 from ._snapshot_ctypes import (
@@ -25,6 +26,7 @@ from .errors import (
     status_to_exception,
 )
 from .types import DisasmLine, DiskActivityKind, FrameMeta, RtcDateTime, StopReason
+from ._utils import parse_disasm_tsv
 
 EXPECTED_FFI_ABI_VERSION = 3
 EXPECTED_SNAPSHOT_ABI_VERSION = 1
@@ -667,13 +669,12 @@ class FfiBinding:
         raw_arr = (ctypes.c_float * sample_count).from_address(addr)
         return memoryview(raw_arr).cast("B").cast("f"), sample_rate
 
-    def borrow_framebuffer(self, handle: ctypes.c_void_p) -> tuple[memoryview, int, int, int]:
+    def _borrow_fb_via(self, call_fn) -> tuple[memoryview, int, int, int]:
         ptr = ctypes.POINTER(ctypes.c_uint32)()
         w = ctypes.c_uint32()
         h = ctypes.c_uint32()
         stride = ctypes.c_uint32()
-        status = self._lib.qb_borrow_framebuffer(
-            handle,
+        status = call_fn(
             ctypes.byref(ptr),
             ctypes.byref(w),
             ctypes.byref(h),
@@ -682,23 +683,25 @@ class FfiBinding:
         self.check_status(status)
         return self._ptr_to_framebuffer_view(ptr, int(w.value), int(h.value), int(stride.value))
 
+    def _borrow_audio_via(self, call_fn) -> tuple[memoryview, int]:
+        ptr = ctypes.POINTER(ctypes.c_float)()
+        count = ctypes.c_uint32()
+        rate = ctypes.c_uint32()
+        status = call_fn(ctypes.byref(ptr), ctypes.byref(count), ctypes.byref(rate))
+        self.check_status(status)
+        return self._ptr_to_audio_view(ptr, int(count.value), int(rate.value))
+
+    def borrow_framebuffer(self, handle: ctypes.c_void_p) -> tuple[memoryview, int, int, int]:
+        return self._borrow_fb_via(
+            lambda p, w, h, s: self._lib.qb_borrow_framebuffer(handle, p, w, h, s)
+        )
+
     def borrow_archive_framebuffer(
         self, handle: ctypes.c_void_p, index: int
     ) -> tuple[memoryview, int, int, int]:
-        ptr = ctypes.POINTER(ctypes.c_uint32)()
-        w = ctypes.c_uint32()
-        h = ctypes.c_uint32()
-        stride = ctypes.c_uint32()
-        status = self._lib.qb_archive_borrow_framebuffer(
-            handle,
-            index,
-            ctypes.byref(ptr),
-            ctypes.byref(w),
-            ctypes.byref(h),
-            ctypes.byref(stride),
+        return self._borrow_fb_via(
+            lambda p, w, h, s: self._lib.qb_archive_borrow_framebuffer(handle, index, p, w, h, s)
         )
-        self.check_status(status)
-        return self._ptr_to_framebuffer_view(ptr, int(w.value), int(h.value), int(stride.value))
 
     def copy_framebuffer_rgba(self, handle: ctypes.c_void_p) -> tuple[bytearray, int, int]:
         # Fast path: allocate standard 640x400x4 buffer for single FFI call.
@@ -720,24 +723,14 @@ class FfiBinding:
         return buf, w, h
 
     def borrow_audio(self, handle: ctypes.c_void_p) -> tuple[memoryview, int]:
-        ptr = ctypes.POINTER(ctypes.c_float)()
-        count = ctypes.c_uint32()
-        rate = ctypes.c_uint32()
-        status = self._lib.qb_borrow_audio_f32(
-            handle, ctypes.byref(ptr), ctypes.byref(count), ctypes.byref(rate)
+        return self._borrow_audio_via(
+            lambda p, n, r: self._lib.qb_borrow_audio_f32(handle, p, n, r)
         )
-        self.check_status(status)
-        return self._ptr_to_audio_view(ptr, int(count.value), int(rate.value))
 
     def borrow_archive_audio(self, handle: ctypes.c_void_p, index: int) -> tuple[memoryview, int]:
-        ptr = ctypes.POINTER(ctypes.c_float)()
-        count = ctypes.c_uint32()
-        rate = ctypes.c_uint32()
-        status = self._lib.qb_archive_borrow_audio_f32(
-            handle, index, ctypes.byref(ptr), ctypes.byref(count), ctypes.byref(rate)
+        return self._borrow_audio_via(
+            lambda p, n, r: self._lib.qb_archive_borrow_audio_f32(handle, index, p, n, r)
         )
-        self.check_status(status)
-        return self._ptr_to_audio_view(ptr, int(count.value), int(rate.value))
 
     def _read_utf8_with_fast_buf(self, call_fn) -> str:
         # 8 KiB covers standard 80x25 PC-98 UTF-8 text screens in a single FFI call.
@@ -777,34 +770,19 @@ class FfiBinding:
                 handle, int(seg) & 0xFFFF, int(off) & 0xFFFF, int(count), buf, cap, out_len
             )
         )
-        if not raw_text:
-            return []
-        result: list[DisasmLine] = []
-        for line in raw_text.splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            addr_s, hex_s, asm_s = parts
-            seg_s, off_s = addr_s.split(":", 1)
-            result.append(
-                DisasmLine(
-                    seg=int(seg_s, 16),
-                    off=int(off_s, 16),
-                    raw_bytes=bytes.fromhex(hex_s),
-                    text=asm_s,
-                )
-            )
-        return result
+        return parse_disasm_tsv(raw_text)
 
 
+_DEFAULT_BINDINGS_LOCK = threading.Lock()
 _DEFAULT_BINDINGS: dict[Path, FfiBinding] = {}
 
 
 def load_ffi_binding(lib_path: str | Path | None = None) -> FfiBinding:
     resolved = find_ffi_library(lib_path)
-    cached = _DEFAULT_BINDINGS.get(resolved)
-    if cached is not None:
-        return cached
-    binding = FfiBinding(resolved)
-    _DEFAULT_BINDINGS[resolved] = binding
-    return binding
+    with _DEFAULT_BINDINGS_LOCK:
+        cached = _DEFAULT_BINDINGS.get(resolved)
+        if cached is not None:
+            return cached
+        binding = FfiBinding(resolved)
+        _DEFAULT_BINDINGS[resolved] = binding
+        return binding

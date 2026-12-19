@@ -44,6 +44,7 @@ from .types import (
     TraceIoEntry,
     TraceStats,
 )
+from ._utils import parse_disasm_tsv
 
 IPC_MAGIC = b"QBIP"
 IPC_VERSION = 1
@@ -194,92 +195,99 @@ def decode_control_state(data: bytes) -> GuiControlState:
     )
 
 
-def decode_frame_meta(data: bytes) -> FrameMeta:
-    expected = ctypes.sizeof(CQbFrameMeta)
+def _decode_struct(data: bytes, cls, name: str):
+    expected = ctypes.sizeof(cls)
     if len(data) != expected:
         raise QuteBeeAbiMismatchError(
-            f"FrameMeta size mismatch: expected {expected}, got {len(data)}"
+            f"{name} size mismatch: expected {expected}, got {len(data)}"
         )
-    return CQbFrameMeta.from_buffer_copy(data).to_python()
+    return cls.from_buffer_copy(data)
+
+
+def decode_frame_meta(data: bytes) -> FrameMeta:
+    return _decode_struct(data, CQbFrameMeta, "FrameMeta").to_python()
 
 
 def decode_run_result(data: bytes) -> RunResult:
-    expected = ctypes.sizeof(CQbRunResult)
-    if len(data) != expected:
-        raise QuteBeeAbiMismatchError(
-            f"RunResult size mismatch: expected {expected}, got {len(data)}"
-        )
-    return CQbRunResult.from_buffer_copy(data).to_python()
-
-
-def decode_bp_info_list(data: bytes) -> list[BreakpointInfo]:
-    if len(data) < 4:
-        raise QuteBeeAbiMismatchError("Truncated breakpoint list response")
-    (count,) = struct.unpack_from("<I", data, 0)
-    elem_sz = ctypes.sizeof(CQbBreakpointInfo)
-    if len(data) != 4 + count * elem_sz:
-        raise QuteBeeAbiMismatchError("Breakpoint list payload size mismatch")
-    out: list[BreakpointInfo] = []
-    for i in range(count):
-        off = 4 + i * elem_sz
-        out.append(CQbBreakpointInfo.from_buffer_copy(data, off).to_python())
-    return out
+    return _decode_struct(data, CQbRunResult, "RunResult").to_python()
 
 
 def decode_trace_stats(data: bytes) -> TraceStats:
-    expected = ctypes.sizeof(CQbTraceStats)
-    if len(data) != expected:
-        raise QuteBeeAbiMismatchError(
-            f"TraceStats size mismatch: expected {expected}, got {len(data)}"
-        )
-    return CQbTraceStats.from_buffer_copy(data).to_python()
+    return _decode_struct(data, CQbTraceStats, "TraceStats").to_python()
+
+
+def decode_snapshot(data: bytes) -> CSystemSnapshot:
+    return _decode_struct(data, CSystemSnapshot, "SystemSnapshot")
+
+
+def decode_bp_info_list(data: bytes) -> list[BreakpointInfo]:
+    return _decode_struct_array(data, CQbBreakpointInfo, "Breakpoint list")
 
 
 def decode_trace_exec(data: bytes) -> list[TraceExecEntry]:
-    return _decode_struct_array(data, CQbTraceExecEntry)
+    return _decode_struct_array(data, CQbTraceExecEntry, "TraceExec")
 
 
 def decode_trace_io(data: bytes) -> list[TraceIoEntry]:
-    return _decode_struct_array(data, CQbTraceIoEntry)
+    return _decode_struct_array(data, CQbTraceIoEntry, "TraceIo")
 
 
 def decode_trace_int(data: bytes) -> list[TraceIntEntry]:
-    return _decode_struct_array(data, CQbTraceIntEntry)
+    return _decode_struct_array(data, CQbTraceIntEntry, "TraceInt")
 
 
 def decode_trace_dma(data: bytes) -> list[TraceDmaEntry]:
-    return _decode_struct_array(data, CQbTraceDmaEntry)
+    return _decode_struct_array(data, CQbTraceDmaEntry, "TraceDma")
 
 
-def _decode_struct_array(data: bytes, cls):
+def _decode_struct_array(data: bytes, cls, name: str = "Array"):
     if len(data) < 4:
-        raise QuteBeeAbiMismatchError("Truncated trace response")
+        raise QuteBeeAbiMismatchError(f"Truncated {name} response")
     (count,) = struct.unpack_from("<I", data, 0)
     elem_sz = ctypes.sizeof(cls)
     if len(data) != 4 + count * elem_sz:
-        raise QuteBeeAbiMismatchError("Trace payload size mismatch")
+        raise QuteBeeAbiMismatchError(f"{name} payload size mismatch")
     return [cls.from_buffer_copy(data, 4 + i * elem_sz).to_python() for i in range(count)]
 
 
-def parse_disasm_tsv(raw_text: str) -> list[DisasmLine]:
-    if not raw_text:
-        return []
-    result: list[DisasmLine] = []
-    for line in raw_text.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        addr_s, hex_s, asm_s = parts
-        seg_s, off_s = addr_s.split(":", 1)
-        result.append(
-            DisasmLine(
-                seg=int(seg_s, 16),
-                off=int(off_s, 16),
-                raw_bytes=bytes.fromhex(hex_s),
-                text=asm_s,
-            )
+def decode_rgba_payload(data: bytes) -> tuple[bytearray, int, int]:
+    if len(data) < 8:
+        raise QuteBeeAbiMismatchError("Truncated RGBA framebuffer response")
+    w, h = struct.unpack_from("<II", data, 0)
+    expected = int(w) * int(h) * 4
+    if len(data) != 8 + expected:
+        raise QuteBeeAbiMismatchError(
+            f"RGBA payload size mismatch: expected {8 + expected}, got {len(data)}"
         )
-    return result
+    return bytearray(data[8:]), int(w), int(h)
+
+
+def decode_bgra_payload(data: bytes) -> tuple[memoryview, int, int, int]:
+    if len(data) < 12:
+        raise QuteBeeAbiMismatchError("Truncated BGRA framebuffer response")
+    w, h, stride = struct.unpack_from("<III", data, 0)
+    if w == 0 or h == 0 or stride == 0:
+        return memoryview(b""), 0, 0, 0
+    expected = int(h) * int(stride)
+    if len(data) != 12 + expected:
+        raise QuteBeeAbiMismatchError(
+            f"BGRA payload size mismatch: expected {12 + expected}, got {len(data)}"
+        )
+    return memoryview(bytearray(data[12:])).cast("B"), int(w), int(h), int(stride)
+
+
+def decode_audio_payload(data: bytes) -> tuple[memoryview, int]:
+    if len(data) < 8:
+        raise QuteBeeAbiMismatchError("Truncated audio response")
+    rate, count = struct.unpack_from("<II", data, 0)
+    if count == 0:
+        return memoryview(bytearray()).cast("f"), int(rate)
+    expected = int(count) * 4
+    if len(data) != 8 + expected:
+        raise QuteBeeAbiMismatchError(
+            f"Audio payload size mismatch: expected {8 + expected}, got {len(data)}"
+        )
+    return memoryview(bytearray(data[8:])).cast("B").cast("f"), int(rate)
 
 
 class IpcClient:
@@ -361,17 +369,22 @@ class IpcClient:
             raw_hdr = _recv_exact(sock, IPC_HEADER_STRUCT.size)
             magic, version, resp_op, status, resp_len = IPC_HEADER_STRUCT.unpack(raw_hdr)
             if magic != IPC_MAGIC:
+                self.close()
                 raise QuteBeeIoError(f"Invalid IPC response magic: {magic!r}")
             if version != IPC_VERSION:
+                self.close()
                 raise QuteBeeAbiMismatchError(f"Unexpected IPC response version: {version}")
             if resp_op != int(opcode):
+                self.close()
                 raise QuteBeeIoError(
                     f"IPC opcode mismatch: sent 0x{opcode:04X}, got 0x{resp_op:04X}"
                 )
             if resp_len > IPC_MAX_PAYLOAD_BYTES:
+                self.close()
                 raise QuteBeeIoError(f"IPC response payload too large: {resp_len} bytes")
             resp_payload = _recv_exact(sock, resp_len) if resp_len > 0 else b""
         except OSError as exc:
+            self.close()
             raise QuteBeeIoError(f"IPC transport error on {self.endpoint}: {exc}") from exc
         finally:
             if timeout is not None and self._sock is not None:

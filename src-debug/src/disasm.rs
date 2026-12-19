@@ -38,21 +38,46 @@ impl DisasmInstruction {
     }
 }
 
-/// Disassembles `count` consecutive 16-bit instructions starting at `seg:off`.
+/// Maximum instruction count accepted per disassembly request (guards FFI/IPC against OOM).
+pub const MAX_DISASM_COUNT: usize = 65_536;
+
+fn make_intel_formatter() -> IntelFormatter {
+    let mut formatter = IntelFormatter::new();
+    formatter.options_mut().set_hex_prefix("0x");
+    formatter.options_mut().set_hex_suffix("");
+    formatter.options_mut().set_uppercase_hex(true);
+    formatter
+}
+
+/// Formats a slice of decoded instructions into newline-separated TSV lines.
+pub fn format_disasm_tsv(lines: &[DisasmInstruction]) -> String {
+    let mut text = String::with_capacity(lines.len() * 32);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&line.format_tsv_line());
+    }
+    text
+}
+
+/// Disassembles up to `count.min(MAX_DISASM_COUNT)` consecutive 16-bit instructions starting at `seg:off`.
 pub fn disassemble_from_core(
     core: &EmuCore,
     seg: u16,
     off: u16,
     count: usize,
 ) -> Vec<DisasmInstruction> {
+    let clamped = count.min(MAX_DISASM_COUNT);
     let model = core.cpu_model();
-    let mut out = Vec::with_capacity(count);
+    let mut formatter = make_intel_formatter();
+    let mut out = Vec::with_capacity(clamped.min(4096));
     let mut cur_off = off;
     let mut buf = [0u8; 16];
 
-    for _ in 0..count {
+    for _ in 0..clamped {
         core.peek_seg_off(seg, cur_off, &mut buf);
-        let instr = decode_one(&buf, seg, cur_off, model);
+        let instr = decode_one_with_formatter(&buf, seg, cur_off, model, &mut formatter);
         let step = instr.bytes.len().max(1) as u16;
         out.push(instr);
         cur_off = cur_off.wrapping_add(step);
@@ -62,6 +87,17 @@ pub fn disassemble_from_core(
 
 /// Decodes a single 16-bit instruction from `bytes` at `seg:off`.
 pub fn decode_one(bytes: &[u8], seg: u16, off: u16, cpu_model: CpuModel) -> DisasmInstruction {
+    let mut formatter = make_intel_formatter();
+    decode_one_with_formatter(bytes, seg, off, cpu_model, &mut formatter)
+}
+
+fn decode_one_with_formatter(
+    bytes: &[u8],
+    seg: u16,
+    off: u16,
+    cpu_model: CpuModel,
+    formatter: &mut IntelFormatter,
+) -> DisasmInstruction {
     if bytes.is_empty() {
         return DisasmInstruction {
             seg,
@@ -98,11 +134,6 @@ pub fn decode_one(bytes: &[u8], seg: u16, off: u16, cpu_model: CpuModel) -> Disa
     }
 
     let len = instr.len().clamp(1, bytes.len());
-    let mut formatter = IntelFormatter::new();
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_uppercase_hex(true);
-
     let mut text = String::new();
     formatter.format(&instr, &mut text);
 

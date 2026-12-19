@@ -35,6 +35,7 @@ from .types import (
     StopReason,
     TraceFlags,
 )
+from ._utils import format_cpu_flags, parse_access_kind, parse_int
 
 if TYPE_CHECKING:
     from .session import BaseSession
@@ -137,11 +138,6 @@ def _unescape_rsp_binary(data: bytes) -> bytes:
             out.append(b)
             i += 1
     return bytes(out)
-
-
-def _format_flags(flags: int) -> str:
-    active = [f.name for f in CpuFlag if flags & int(f)]
-    return " ".join(active) if active else "(none)"
 
 
 def _parse_int_auto(text: str, *, default_base: int = 16) -> int:
@@ -562,15 +558,15 @@ class GdbRspServer:
 
         try:
             if verb == "regs":
-                r = self._session.regs.as_dict()
                 snap = self._session.snapshot()
+                c = snap.cpu
                 return (
-                    f"CS:IP={r['cs']:04X}:{r['ip']:04X} (phys=0x{r['phys_pc']:06X}) "
-                    f"frame={int(snap.frame_number)} cycles={int(snap.cpu.cycles)}\n"
-                    f"AX={r['ax']:04X} BX={r['bx']:04X} CX={r['cx']:04X} DX={r['dx']:04X}\n"
-                    f"SP={r['sp']:04X} BP={r['bp']:04X} SI={r['si']:04X} DI={r['di']:04X}\n"
-                    f"DS={r['ds']:04X} ES={r['es']:04X} SS={r['ss']:04X} "
-                    f"FLAGS={r['flags']:04X} [{_format_flags(r['flags'])}]"
+                    f"CS:IP={int(c.cs):04X}:{int(c.ip):04X} (phys=0x{int(c.phys_pc):06X}) "
+                    f"frame={int(snap.frame_number)} cycles={int(c.cycles)}\n"
+                    f"AX={int(c.ax):04X} BX={int(c.bx):04X} CX={int(c.cx):04X} DX={int(c.dx):04X}\n"
+                    f"SP={int(c.sp):04X} BP={int(c.bp):04X} SI={int(c.si):04X} DI={int(c.di):04X}\n"
+                    f"DS={int(c.ds):04X} ES={int(c.es):04X} SS={int(c.ss):04X} "
+                    f"FLAGS={int(c.flags):04X} [{' '.join(format_cpu_flags(int(c.flags))) or '-'}]"
                 )
 
             if verb == "disasm":
@@ -604,27 +600,27 @@ class GdbRspServer:
                 self._session.type_text(text, render=self._render_on_run)
                 return f"Typed {text!r}"
 
-            if verb == "intbp" and len(parts) >= 2:
-                int_num = _parse_int_auto(parts[1], default_base=16) & 0xFF
+            if verb == "intbp":
+                if len(parts) < 2:
+                    return "Usage: monitor intbp <vec> [ah=<hex>] [ax=<hex>]"
+                int_num = parse_int(parts[1], default_base=16, field="vec") & 0xFF
                 ah: int | None = None
                 ax: int | None = None
                 for opt in parts[2:]:
                     low = opt.lower()
                     if low.startswith("ah="):
-                        ah = _parse_int_auto(low[3:], default_base=16) & 0xFF
+                        ah = parse_int(low[3:], default_base=16, field="ah") & 0xFF
                     elif low.startswith("ax="):
-                        ax = _parse_int_auto(low[3:], default_base=16) & 0xFFFF
+                        ax = parse_int(low[3:], default_base=16, field="ax") & 0xFFFF
                 bp_id = self._session.breakpoints.add_soft_int(int_num, ah=ah, ax=ax)
                 return f"Added INT {int_num:02X}h BP #{bp_id} (ah={ah}, ax={ax})"
 
-            if verb == "iobp" and len(parts) >= 2:
-                port = _parse_int_auto(parts[1], default_base=16) & 0xFFFF
+            if verb == "iobp":
+                if len(parts) < 2:
+                    return "Usage: monitor iobp <port> [r|w|rw]"
+                port = parse_int(parts[1], default_base=16, field="port") & 0xFFFF
                 mode = parts[2].lower() if len(parts) >= 3 else "rw"
-                access = {
-                    "r": AccessKind.READ,
-                    "w": AccessKind.WRITE,
-                    "rw": AccessKind.READ_WRITE,
-                }.get(mode, AccessKind.READ_WRITE)
+                access = parse_access_kind(mode)
                 bp_id = self._session.breakpoints.add_io(
                     port, access=access, target=IoTargetFilter.ANY
                 )
@@ -775,10 +771,10 @@ class GdbRspServer:
             except (ValueError, QuteBeeError):
                 return "E01", False
 
-        if text == "s" or text.startswith("s"):
+        if text.startswith("s"):
             return self._do_step(), False
 
-        if text == "c" or text.startswith("c"):
+        if text.startswith("c"):
             return self._do_continue(conn), False
 
         if text == "vCont?":
@@ -830,10 +826,15 @@ class GdbRspServer:
             ), False
 
         if text.startswith("qXfer:features:read:target.xml:"):
-            spec = text.split(":", 4)[4]
-            off_s, len_s = spec.split(",", 1)
-            off = int(off_s, 16)
-            length = int(len_s, 16)
+            try:
+                spec = text.split(":", 4)[4]
+                off_s, len_s = spec.split(",", 1)
+                off = int(off_s, 16)
+                length = int(len_s, 16)
+                if off < 0 or length < 0:
+                    return "E01", False
+            except (IndexError, ValueError):
+                return "E01", False
             chunk = _TARGET_XML[off : off + length]
             prefix = b"l" if (off + len(chunk) >= len(_TARGET_XML)) else b"m"
             return prefix + chunk, False
@@ -918,9 +919,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="Frames to advance before accepting GDB connections (default: 0)",
     )
-    parser.add_argument("--disk-readonly", action="store_true", default=True)
-    parser.add_argument("--skip-sf2", action="store_true", default=True)
-    parser.add_argument("--disable-audio-synth", action="store_true", default=True)
+    parser.add_argument(
+        "--disk-readonly",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Protect host disk images with in-memory CoW (default: True)",
+    )
+    parser.add_argument(
+        "--skip-sf2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip SoundFont (.sf2) loading for faster startup (default: True)",
+    )
+    parser.add_argument(
+        "--disable-audio-synth",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Disable Sound86/MPU synthesis for faster debugging (default: True)",
+    )
     parser.add_argument("--once", action="store_true", help="Exit after first client disconnects")
     return parser.parse_args(argv)
 

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::breakpoints::{
-    BreakpointTable, DebugEngineState, ExecIntObserver, ExecOnlyObserver, FullDebugObserver,
-    ObserverTier, INTERNAL_STEP_OVER_BP_ID,
+    BreakpointTable, DebugEngineState, DebugObserver, ObserverTier, INTERNAL_STEP_OVER_BP_ID,
 };
 use crate::config_loader::{load_machine_config, HeadlessLoadOptions};
 use crate::disasm::{decode_one, disassemble_from_core, DisasmInstruction};
@@ -20,6 +19,44 @@ use qutebee_core::sync_state::EmuInputEvent;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+macro_rules! dispatch_observer {
+    ($self:expr, $skip_first:expr, $none_expr:expr, |$obs:ident| $with_obs:expr) => {{
+        $self.debug_state.latest_cycles = $self.core.total_cycles();
+        match $self.debug_state.observer_tier() {
+            ObserverTier::None => $none_expr,
+            ObserverTier::ExecOnly => {
+                let mut $obs = DebugObserver::<false, false, false, false> {
+                    state: &mut $self.debug_state,
+                    skip_first_exec_bp: $skip_first,
+                };
+                $with_obs
+            }
+            ObserverTier::ExecInt => {
+                let mut $obs = DebugObserver::<false, false, true, false> {
+                    state: &mut $self.debug_state,
+                    skip_first_exec_bp: $skip_first,
+                };
+                $with_obs
+            }
+            ObserverTier::IoDma => {
+                let mut $obs = DebugObserver::<false, true, true, true> {
+                    state: &mut $self.debug_state,
+                    skip_first_exec_bp: $skip_first,
+                };
+                $with_obs
+            }
+            ObserverTier::Full => {
+                let mut $obs = DebugObserver::<true, true, true, true> {
+                    state: &mut $self.debug_state,
+                    skip_first_exec_bp: $skip_first,
+                };
+                $with_obs
+            }
+        }
+    }};
+}
 
 /// Construction options for `DebugSession`.
 #[derive(Debug, Clone, Default)]
@@ -35,7 +72,7 @@ pub struct DebugSession {
     initial_config: MachineConfig,
     config_path: Option<PathBuf>,
     disk_readonly: bool,
-    last_frame: Option<FrameOutput>,
+    last_frame: Option<Arc<FrameOutput>>,
     archive: Option<FrameArchive>,
     debug_state: DebugEngineState,
 }
@@ -102,7 +139,7 @@ impl DebugSession {
     }
 
     pub fn last_frame(&self) -> Option<&FrameOutput> {
-        self.last_frame.as_ref()
+        self.last_frame.as_deref()
     }
 
     pub fn archive(&self) -> Option<&FrameArchive> {
@@ -197,106 +234,54 @@ impl DebugSession {
         input_events: &mut VecDeque<EmuInputEvent>,
         capture: FrameCaptureOptions,
     ) -> &FrameOutput {
-        self.debug_state.latest_cycles = self.core.total_cycles();
-        let out = match self.debug_state.observer_tier() {
-            ObserverTier::None => self.core.run_frame_output(input_events, capture),
-            ObserverTier::ExecOnly => {
-                let mut obs = ExecOnlyObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core
-                    .run_frame_output_with_observer(input_events, capture, &mut obs)
-            }
-            ObserverTier::ExecInt => {
-                let mut obs = ExecIntObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core
-                    .run_frame_output_with_observer(input_events, capture, &mut obs)
-            }
-            ObserverTier::Full => {
-                let mut obs = FullDebugObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core
-                    .run_frame_output_with_observer(input_events, capture, &mut obs)
-            }
-        };
+        let out = dispatch_observer!(
+            self,
+            false,
+            self.core.run_frame_output(input_events, capture),
+            |obs| self
+                .core
+                .run_frame_output_with_observer(input_events, capture, &mut obs)
+        );
         self.record_frame(out)
     }
 
-    /// Executes up to `count` frames, periodically invoking `on_preview` for GUI preview throttling.
-    ///
-    /// - `preview_every_n == 0`: throttle by wall-clock interval (`~30ms`).
-    /// - `preview_every_n >= 1`: render & emit preview every `preview_every_n` frames.
-    pub fn step_frames_with_preview<F>(
-        &mut self,
-        count: u32,
-        final_capture: FrameCaptureOptions,
-        preview_every_n: u32,
-        mut on_preview: F,
-    ) -> Option<&FrameOutput>
-    where
-        F: FnMut(&FrameOutput),
-    {
-        if count == 0 {
-            return self.last_frame.as_ref();
-        }
-        let has_archive = self.archive.is_some();
-        let fast_capture = if has_archive {
-            final_capture
-        } else {
-            FrameCaptureOptions {
-                skip_render: true,
-                ..FrameCaptureOptions::default()
-            }
-        };
-        let preview_capture = FrameCaptureOptions {
-            skip_render: false,
-            ..final_capture
-        };
-        let mut last_preview = std::time::Instant::now();
-
-        for idx in 0..count {
-            let is_last = idx + 1 == count;
-            let want_preview = !is_last
-                && if preview_every_n > 0 {
-                    (idx + 1) % preview_every_n == 0
-                } else {
-                    last_preview.elapsed() >= std::time::Duration::from_millis(30)
-                };
-            let cap = if is_last {
-                final_capture
-            } else if want_preview {
-                preview_capture
-            } else {
-                fast_capture
-            };
-            let out = self.run_one_frame_internal(cap);
-            let stopped_early = out.run_result.stop_reason != StopReason::FrameComplete;
-            let frame_ref = self.record_frame(out);
-            if want_preview || is_last || stopped_early {
-                on_preview(frame_ref);
-                last_preview = std::time::Instant::now();
-            }
-            if stopped_early {
-                break;
-            }
-        }
-        self.last_frame.as_ref()
+    fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
+        dispatch_observer!(self, false, self.core.step_frame_queued(capture), |obs| {
+            self.core.step_frame_queued_with_observer(capture, &mut obs)
+        })
     }
 
-    /// Runs up to `max_frames` frames until a breakpoint/watchpoint fires or `max_frames` ends,
-    /// periodically invoking `on_preview` for GUI preview throttling.
-    pub fn run_until_break_with_preview<F>(
+    pub fn step_instruction(&mut self) -> RunResult {
+        dispatch_observer!(self, true, self.core.step_instruction(), |obs| self
+            .core
+            .step_instruction_with_observer(&mut obs))
+    }
+
+    fn run_cycles_internal(
+        &mut self,
+        max_cycles: u64,
+        options: RunOptions,
+        skip_first_exec_bp: bool,
+    ) -> RunResult {
+        dispatch_observer!(
+            self,
+            skip_first_exec_bp,
+            self.core.run_cycles_with_observer(
+                max_cycles,
+                options,
+                &mut qutebee_core::emu_api::NoopObserver,
+            ),
+            |obs| self
+                .core
+                .run_cycles_with_observer(max_cycles, options, &mut obs)
+        )
+    }
+
+    fn run_frames_loop<F>(
         &mut self,
         max_frames: u32,
         final_capture: FrameCaptureOptions,
-        preview_every_n: u32,
-        mut on_preview: F,
+        mut preview: Option<(u32, F)>,
     ) -> RunResult
     where
         F: FnMut(&FrameOutput),
@@ -308,8 +293,7 @@ impl DebugSession {
                 executed_cycles: 0,
             };
         }
-        let has_archive = self.archive.is_some();
-        let fast_capture = if has_archive {
+        let fast_capture = if self.archive.is_some() {
             final_capture
         } else {
             FrameCaptureOptions {
@@ -322,7 +306,6 @@ impl DebugSession {
             ..final_capture
         };
         let mut last_preview = std::time::Instant::now();
-
         let mut total_instrs = 0u64;
         let mut total_cycles = 0u64;
         let mut last_reason = StopReason::FrameComplete;
@@ -330,11 +313,13 @@ impl DebugSession {
         for idx in 0..max_frames {
             let is_last = idx + 1 == max_frames;
             let want_preview = !is_last
-                && if preview_every_n > 0 {
-                    (idx + 1) % preview_every_n == 0
-                } else {
-                    last_preview.elapsed() >= std::time::Duration::from_millis(30)
-                };
+                && preview.as_ref().is_some_and(|(every_n, _)| {
+                    if *every_n > 0 {
+                        (idx + 1) % *every_n == 0
+                    } else {
+                        last_preview.elapsed() >= std::time::Duration::from_millis(30)
+                    }
+                });
             let cap = if is_last {
                 final_capture
             } else if want_preview {
@@ -342,15 +327,18 @@ impl DebugSession {
             } else {
                 fast_capture
             };
+
             let out = self.run_one_frame_internal(cap);
             total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
             total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
             last_reason = out.run_result.stop_reason;
             let stopped_early = last_reason != StopReason::FrameComplete;
             let frame_ref = self.record_frame(out);
-            if want_preview || is_last || stopped_early {
-                on_preview(frame_ref);
-                last_preview = std::time::Instant::now();
+            if let Some((_, ref mut on_preview)) = preview {
+                if want_preview || is_last || stopped_early {
+                    on_preview(frame_ref);
+                    last_preview = std::time::Instant::now();
+                }
             }
             if stopped_early {
                 break;
@@ -364,56 +352,66 @@ impl DebugSession {
         }
     }
 
-    /// Converts the last rendered ARGB8888 framebuffer into tightly packed RGBA8888 bytes.
-    pub fn capture_rgba_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
-        let fb = &self.last_frame.as_ref()?.framebuffer;
-        if fb.width == 0 || fb.height == 0 || fb.pixels.is_empty() {
-            return None;
-        }
-        let w = fb.width as usize;
-        let h = fb.height as usize;
-        let stride_words = (fb.stride / 4).max(w);
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            let src_row = &fb.pixels[y * stride_words..][..w];
-            let dst_row = &mut rgba[y * w * 4..][..w * 4];
-            for (x, &argb) in src_row.iter().enumerate() {
-                let o = x * 4;
-                dst_row[o] = ((argb >> 16) & 0xFF) as u8;
-                dst_row[o + 1] = ((argb >> 8) & 0xFF) as u8;
-                dst_row[o + 2] = (argb & 0xFF) as u8;
-                dst_row[o + 3] = 0xFF;
-            }
-        }
-        Some((rgba, fb.width, fb.height))
+    pub fn step_frames(
+        &mut self,
+        count: u32,
+        final_capture: FrameCaptureOptions,
+    ) -> Option<&FrameOutput> {
+        let _ = self.run_frames_loop::<fn(&FrameOutput)>(count, final_capture, None);
+        self.last_frame.as_deref()
     }
 
-    fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
-        self.debug_state.latest_cycles = self.core.total_cycles();
-        match self.debug_state.observer_tier() {
-            ObserverTier::None => self.core.step_frame_queued(capture),
-            ObserverTier::ExecOnly => {
-                let mut obs = ExecOnlyObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core.step_frame_queued_with_observer(capture, &mut obs)
-            }
-            ObserverTier::ExecInt => {
-                let mut obs = ExecIntObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core.step_frame_queued_with_observer(capture, &mut obs)
-            }
-            ObserverTier::Full => {
-                let mut obs = FullDebugObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: false,
-                };
-                self.core.step_frame_queued_with_observer(capture, &mut obs)
-            }
+    pub fn step_frames_with_preview<F>(
+        &mut self,
+        count: u32,
+        final_capture: FrameCaptureOptions,
+        preview_every_n: u32,
+        on_preview: F,
+    ) -> Option<&FrameOutput>
+    where
+        F: FnMut(&FrameOutput),
+    {
+        let _ = self.run_frames_loop(count, final_capture, Some((preview_every_n, on_preview)));
+        self.last_frame.as_deref()
+    }
+
+    pub fn run_until_break(
+        &mut self,
+        max_frames: u32,
+        final_capture: FrameCaptureOptions,
+    ) -> RunResult {
+        self.run_frames_loop::<fn(&FrameOutput)>(max_frames, final_capture, None)
+    }
+
+    pub fn run_until_break_with_preview<F>(
+        &mut self,
+        max_frames: u32,
+        final_capture: FrameCaptureOptions,
+        preview_every_n: u32,
+        on_preview: F,
+    ) -> RunResult
+    where
+        F: FnMut(&FrameOutput),
+    {
+        self.run_frames_loop(
+            max_frames,
+            final_capture,
+            Some((preview_every_n, on_preview)),
+        )
+    }
+
+    /// Converts the last rendered ARGB8888 framebuffer into tightly packed RGBA8888 bytes.
+    pub fn capture_rgba_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let fb = &self.last_frame.as_deref()?.framebuffer;
+        let needed = (fb.width as usize)
+            .checked_mul(fb.height as usize)?
+            .checked_mul(4)?;
+        if needed == 0 {
+            return None;
         }
+        let mut rgba = vec![0u8; needed];
+        crate::frame_archive::copy_framebuffer_to_rgba(fb, &mut rgba)?;
+        Some((rgba, fb.width, fb.height))
     }
 
     /// Executes 1 video frame using the optimal observer tier (`NoopObserver` when idle),
@@ -433,164 +431,11 @@ impl DebugSession {
         self.record_frame(out)
     }
 
-    /// Executes up to `count` frames. Intermediate frames automatically skip pixel rendering
-    /// unless an archive is active (`archive.is_some()`), while the final frame uses `final_capture`.
-    /// Stops early if any breakpoint/watchpoint fires or the CPU halts/resets.
-    pub fn step_frames(
-        &mut self,
-        count: u32,
-        final_capture: FrameCaptureOptions,
-    ) -> Option<&FrameOutput> {
-        if count == 0 {
-            return self.last_frame.as_ref();
-        }
-        let has_archive = self.archive.is_some();
-        let fast_capture = if has_archive {
-            final_capture
-        } else {
-            FrameCaptureOptions {
-                skip_render: true,
-                ..FrameCaptureOptions::default()
-            }
-        };
-
-        for idx in 0..count {
-            let is_last = idx + 1 == count;
-            let cap = if is_last { final_capture } else { fast_capture };
-            let out = self.run_one_frame_internal(cap);
-            let stopped_early = out.run_result.stop_reason != StopReason::FrameComplete;
-            self.record_frame(out);
-            if stopped_early {
-                break;
-            }
-        }
-        self.last_frame.as_ref()
-    }
-
-    /// Runs up to `max_frames` frames until a breakpoint/watchpoint triggers (or `max_frames` ends).
-    /// Returns the accumulated `RunResult` (with the stopping `StopReason`).
-    pub fn run_until_break(
-        &mut self,
-        max_frames: u32,
-        final_capture: FrameCaptureOptions,
-    ) -> RunResult {
-        if max_frames == 0 {
-            return RunResult {
-                stop_reason: StopReason::FrameComplete,
-                executed_instructions: 0,
-                executed_cycles: 0,
-            };
-        }
-        let has_archive = self.archive.is_some();
-        let fast_capture = if has_archive {
-            final_capture
-        } else {
-            FrameCaptureOptions {
-                skip_render: true,
-                ..FrameCaptureOptions::default()
-            }
-        };
-
-        let mut total_instrs = 0u64;
-        let mut total_cycles = 0u64;
-        let mut last_reason = StopReason::FrameComplete;
-
-        for idx in 0..max_frames {
-            let is_last = idx + 1 == max_frames;
-            let cap = if is_last { final_capture } else { fast_capture };
-            let out = self.run_one_frame_internal(cap);
-            total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
-            total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
-            last_reason = out.run_result.stop_reason;
-            let stopped_early = last_reason != StopReason::FrameComplete;
-            self.record_frame(out);
-            if stopped_early {
-                break;
-            }
-        }
-
-        RunResult {
-            stop_reason: last_reason,
-            executed_instructions: total_instrs,
-            executed_cycles: total_cycles,
-        }
-    }
-
-    /// Executes a single instruction, stepping cleanly past any pre-instruction exec BP at the
-    /// starting PC while still recording trace and evaluating watchpoints / I/O / INT hooks.
-    pub fn step_instruction(&mut self) -> RunResult {
-        self.debug_state.latest_cycles = self.core.total_cycles();
-        match self.debug_state.observer_tier() {
-            ObserverTier::None => self.core.step_instruction(),
-            ObserverTier::ExecOnly => {
-                let mut obs = ExecOnlyObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: true,
-                };
-                self.core.step_instruction_with_observer(&mut obs)
-            }
-            ObserverTier::ExecInt => {
-                let mut obs = ExecIntObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: true,
-                };
-                self.core.step_instruction_with_observer(&mut obs)
-            }
-            ObserverTier::Full => {
-                let mut obs = FullDebugObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp: true,
-                };
-                self.core.step_instruction_with_observer(&mut obs)
-            }
-        }
-    }
-
     pub fn step_instruction_with_observer<O: ExecutionObserver>(
         &mut self,
         observer: &mut O,
     ) -> RunResult {
         self.core.step_instruction_with_observer(observer)
-    }
-
-    fn run_cycles_internal(
-        &mut self,
-        max_cycles: u64,
-        options: RunOptions,
-        skip_first_exec_bp: bool,
-    ) -> RunResult {
-        self.debug_state.latest_cycles = self.core.total_cycles();
-        match self.debug_state.observer_tier() {
-            ObserverTier::None => self.core.run_cycles_with_observer(
-                max_cycles,
-                options,
-                &mut qutebee_core::emu_api::NoopObserver,
-            ),
-            ObserverTier::ExecOnly => {
-                let mut obs = ExecOnlyObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp,
-                };
-                self.core
-                    .run_cycles_with_observer(max_cycles, options, &mut obs)
-            }
-            ObserverTier::ExecInt => {
-                let mut obs = ExecIntObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp,
-                };
-                self.core
-                    .run_cycles_with_observer(max_cycles, options, &mut obs)
-            }
-            ObserverTier::Full => {
-                let mut obs = FullDebugObserver {
-                    state: &mut self.debug_state,
-                    skip_first_exec_bp,
-                };
-                self.core
-                    .run_cycles_with_observer(max_cycles, options, &mut obs)
-            }
-        }
     }
 
     pub fn run_cycles(&mut self, max_cycles: u64) -> RunResult {
@@ -652,11 +497,12 @@ impl DebugSession {
     }
 
     fn record_frame(&mut self, out: FrameOutput) -> &FrameOutput {
+        let arc = Arc::new(out);
         if let Some(ref mut arch) = self.archive {
-            arch.push(out.clone());
+            arch.push_arc(Arc::clone(&arc));
         }
-        self.last_frame = Some(out);
-        self.last_frame.as_ref().expect("last_frame was just set")
+        self.last_frame = Some(arc);
+        self.last_frame.as_deref().expect("last_frame was just set")
     }
 
     // --- Input ---

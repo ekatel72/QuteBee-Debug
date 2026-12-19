@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::error::{classify_anyhow_error, ffi_guard};
+use crate::ffi_util::{archived_frame, c_str_non_empty, session_ref};
 use crate::io::{copy_utf8_to_c_buf, write_borrowed_audio, write_borrowed_framebuffer};
 use crate::lifecycle::QbSession;
 use crate::types::{QbFrameMeta, QbStatus};
-use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::Path;
 
@@ -99,26 +99,14 @@ pub unsafe extern "C" fn qb_archive_get_meta(
     out_meta: *mut QbFrameMeta,
 ) -> QbStatus {
     ffi_guard(|| {
-        if handle.is_null() || out_meta.is_null() {
+        if out_meta.is_null() {
             return Err((
                 QbStatus::QB_ERR_NULL_PTR,
-                "handle and out_meta must not be NULL".to_string(),
+                "out_meta must not be NULL".to_string(),
             ));
         }
-        // SAFETY: caller promised shared read access to valid `QbSession`.
-        let session = unsafe { &(*handle).inner };
-        let Some(arch) = session.archive() else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_STATE,
-                "FrameArchive is disabled".to_string(),
-            ));
-        };
-        let Some(frame) = arch.get(index as usize) else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                format!("Archive index {index} out of range (len={})", arch.len()),
-            ));
-        };
+        let session = unsafe { session_ref(handle)? };
+        let frame = archived_frame(session, index)?;
         // SAFETY: caller promised `out_meta` is valid for writes.
         unsafe {
             *out_meta = QbFrameMeta::from_frame_output(frame);
@@ -143,26 +131,8 @@ pub unsafe extern "C" fn qb_archive_borrow_framebuffer(
     out_stride_bytes: *mut u32,
 ) -> QbStatus {
     ffi_guard(|| {
-        if handle.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle must not be NULL".to_string(),
-            ));
-        }
-        // SAFETY: caller promised shared read access to valid `QbSession`.
-        let session = unsafe { &(*handle).inner };
-        let Some(arch) = session.archive() else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_STATE,
-                "FrameArchive is disabled".to_string(),
-            ));
-        };
-        let Some(frame) = arch.get(index as usize) else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                format!("Archive index {index} out of range (len={})", arch.len()),
-            ));
-        };
+        let session = unsafe { session_ref(handle)? };
+        let frame = archived_frame(session, index)?;
         unsafe {
             write_borrowed_framebuffer(
                 &frame.framebuffer,
@@ -190,26 +160,8 @@ pub unsafe extern "C" fn qb_archive_borrow_audio_f32(
     out_sample_rate: *mut u32,
 ) -> QbStatus {
     ffi_guard(|| {
-        if handle.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle must not be NULL".to_string(),
-            ));
-        }
-        // SAFETY: caller promised shared read access to valid `QbSession`.
-        let session = unsafe { &(*handle).inner };
-        let Some(arch) = session.archive() else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_STATE,
-                "FrameArchive is disabled".to_string(),
-            ));
-        };
-        let Some(frame) = arch.get(index as usize) else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                format!("Archive index {index} out of range (len={})", arch.len()),
-            ));
-        };
+        let session = unsafe { session_ref(handle)? };
+        let frame = archived_frame(session, index)?;
         unsafe {
             write_borrowed_audio(
                 &frame.audio_samples,
@@ -237,26 +189,8 @@ pub unsafe extern "C" fn qb_archive_read_text_utf8(
     out_len: *mut u32,
 ) -> QbStatus {
     ffi_guard(|| {
-        if handle.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle must not be NULL".to_string(),
-            ));
-        }
-        // SAFETY: caller promised shared read access to valid `QbSession`.
-        let session = unsafe { &(*handle).inner };
-        let Some(arch) = session.archive() else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_STATE,
-                "FrameArchive is disabled".to_string(),
-            ));
-        };
-        let Some(frame) = arch.get(index as usize) else {
-            return Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                format!("Archive index {index} out of range (len={})", arch.len()),
-            ));
-        };
+        let session = unsafe { session_ref(handle)? };
+        let frame = archived_frame(session, index)?;
         let text = frame.text_utf8.as_deref().unwrap_or("");
         unsafe { copy_utf8_to_c_buf(text, dst_buf, dst_cap, out_len) }
     })
@@ -273,29 +207,8 @@ pub unsafe extern "C" fn qb_archive_export_dir(
     dir_path_utf8: *const c_char,
 ) -> QbStatus {
     ffi_guard(|| {
-        if handle.is_null() || dir_path_utf8.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle and dir_path_utf8 must not be NULL".to_string(),
-            ));
-        }
-        // SAFETY: caller promised `dir_path_utf8` is a valid NUL-terminated C string.
-        let dir_str = unsafe { CStr::from_ptr(dir_path_utf8) }
-            .to_str()
-            .map_err(|e| {
-                (
-                    QbStatus::QB_ERR_UTF8,
-                    format!("dir_path_utf8 is not valid UTF-8: {e}"),
-                )
-            })?;
-        if dir_str.trim().is_empty() {
-            return Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                "dir_path_utf8 must not be empty".to_string(),
-            ));
-        }
-        // SAFETY: caller promised shared read access to valid `QbSession`.
-        let session = unsafe { &(*handle).inner };
+        let session = unsafe { session_ref(handle)? };
+        let dir_str = unsafe { c_str_non_empty(dir_path_utf8, "dir_path_utf8")? };
         let Some(arch) = session.archive() else {
             return Err((
                 QbStatus::QB_ERR_INVALID_STATE,

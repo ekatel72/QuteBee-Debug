@@ -313,6 +313,38 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<IpcFrame>> {
     }))
 }
 
+/// Wire value for `StopReason::ObserverBreak` (matches `QB_STOP_OBSERVER_BREAK` in `qutebee-ffi`).
+pub const STOP_REASON_OBSERVER_BREAK: u32 = 3;
+
+/// Returns `true` if `opcode` advances emulated CPU execution.
+pub fn is_stepping_opcode(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        OP_STEP_FRAME
+            | OP_STEP_FRAMES
+            | OP_RUN_UNTIL_BREAK
+            | OP_STEP_INSTRUCTION
+            | OP_STEP_OVER
+            | OP_RUN_CYCLES
+    )
+}
+
+/// Extracts `(stop_reason_u32, break_id_u32)` from a successful stepping-opcode response frame.
+/// Kept alongside `encode_frame_meta` / `encode_run_result` so wire layout stays in one place.
+pub fn decode_step_stop_reason(opcode: u16, resp: &IpcFrame) -> Option<(u32, u32)> {
+    if resp.status != IPC_OK {
+        return None;
+    }
+    let offset = match opcode {
+        OP_STEP_FRAME | OP_STEP_FRAMES => 40, // QbFrameMeta: stop_reason @ 40, break_id @ 44
+        OP_RUN_UNTIL_BREAK | OP_STEP_INSTRUCTION | OP_STEP_OVER | OP_RUN_CYCLES => 24, // QbRunResult: 24, 28
+        _ => return None,
+    };
+    let sr = u32::from_le_bytes(resp.payload.get(offset..offset + 4)?.try_into().ok()?);
+    let bid = u32::from_le_bytes(resp.payload.get(offset + 4..offset + 8)?.try_into().ok()?);
+    Some((sr, bid))
+}
+
 /// Converts `StopReason` into the wire `(stop_reason_u32, break_id_u32)` pair matching `qutebee-ffi`.
 pub fn stop_reason_to_wire(reason: StopReason) -> (u32, u32) {
     match reason {
@@ -1042,57 +1074,16 @@ fn dispatch_inner(
             out.extend_from_slice(&cap.to_le_bytes());
             Ok(out)
         }
-        OP_ARCHIVE_GET_META => {
-            let index = read_u32(p, 0)? as usize;
-            let frame = session
-                .archive()
-                .and_then(|a| a.get(index))
-                .ok_or_else(|| {
-                    (
-                        IPC_ERR_INVALID_ARG,
-                        format!("Archive frame index {index} out of range"),
-                    )
-                })?;
-            Ok(encode_frame_meta(frame))
-        }
-        OP_ARCHIVE_GET_BGRA => {
-            let index = read_u32(p, 0)? as usize;
-            let frame = session
-                .archive()
-                .and_then(|a| a.get(index))
-                .ok_or_else(|| {
-                    (
-                        IPC_ERR_INVALID_ARG,
-                        format!("Archive frame index {index} out of range"),
-                    )
-                })?;
-            Ok(encode_bgra_payload(&frame.framebuffer))
-        }
-        OP_ARCHIVE_GET_AUDIO => {
-            let index = read_u32(p, 0)? as usize;
-            let frame = session
-                .archive()
-                .and_then(|a| a.get(index))
-                .ok_or_else(|| {
-                    (
-                        IPC_ERR_INVALID_ARG,
-                        format!("Archive frame index {index} out of range"),
-                    )
-                })?;
-            Ok(encode_audio_payload(&frame.audio_samples))
-        }
+        OP_ARCHIVE_GET_META => Ok(encode_frame_meta(archive_frame(session, p)?)),
+        OP_ARCHIVE_GET_BGRA => Ok(encode_bgra_payload(&archive_frame(session, p)?.framebuffer)),
+        OP_ARCHIVE_GET_AUDIO => Ok(encode_audio_payload(
+            &archive_frame(session, p)?.audio_samples,
+        )),
         OP_ARCHIVE_GET_TEXT => {
-            let index = read_u32(p, 0)? as usize;
-            let frame = session
-                .archive()
-                .and_then(|a| a.get(index))
-                .ok_or_else(|| {
-                    (
-                        IPC_ERR_INVALID_ARG,
-                        format!("Archive frame index {index} out of range"),
-                    )
-                })?;
-            let text = frame.text_utf8.as_deref().unwrap_or("");
+            let text = archive_frame(session, p)?
+                .text_utf8
+                .as_deref()
+                .unwrap_or("");
             Ok(text.as_bytes().to_vec())
         }
         OP_ARCHIVE_EXPORT_DIR => {
@@ -1239,15 +1230,17 @@ fn dispatch_inner(
             let seg = read_u16(p, 0)?;
             let off = read_u16(p, 2)?;
             let count = read_u32(p, 4)? as usize;
-            let lines = session.disassemble(seg, off, count);
-            let mut text = String::with_capacity(lines.len() * 32);
-            for (i, line) in lines.iter().enumerate() {
-                if i > 0 {
-                    text.push('\n');
-                }
-                text.push_str(&line.format_tsv_line());
+            if count > crate::disasm::MAX_DISASM_COUNT {
+                return Err((
+                    IPC_ERR_INVALID_ARG,
+                    format!(
+                        "disassemble count {count} exceeds max {}",
+                        crate::disasm::MAX_DISASM_COUNT
+                    ),
+                ));
             }
-            Ok(text.into_bytes())
+            let lines = session.disassemble(seg, off, count);
+            Ok(crate::disasm::format_disasm_tsv(&lines).into_bytes())
         }
         OP_BP_ADD => {
             let (kind, enabled, temporary, ignore_count) = decode_bp_spec(p)?;
@@ -1327,4 +1320,26 @@ fn dispatch_inner(
             format!("Unsupported IPC opcode: 0x{other:04X}"),
         )),
     }
+}
+
+fn archive_frame<'a>(
+    session: &'a DebugSession,
+    payload: &[u8],
+) -> Result<&'a FrameOutput, (i32, String)> {
+    let index = read_u32(payload, 0)? as usize;
+    let arch = session.archive().ok_or_else(|| {
+        (
+            IPC_ERR_INVALID_STATE,
+            "FrameArchive is disabled (configure_archive with capacity > 0 first)".to_string(),
+        )
+    })?;
+    arch.get(index).ok_or_else(|| {
+        (
+            IPC_ERR_INVALID_ARG,
+            format!(
+                "Archive frame index {index} out of range (len={})",
+                arch.len()
+            ),
+        )
+    })
 }

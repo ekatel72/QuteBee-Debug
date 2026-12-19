@@ -94,11 +94,13 @@ pub struct Breakpoint {
 pub enum ObserverTier {
     /// Zero breakpoints & tracing disabled -> `NoopObserver` (zero cost).
     None,
-    /// Only instruction-level hooks needed -> `ExecOnlyObserver`.
+    /// Only instruction-level hooks needed.
     ExecOnly,
-    /// Instruction + interrupt hooks needed -> `ExecIntObserver`.
+    /// Instruction + interrupt hooks needed.
     ExecInt,
-    /// Memory, I/O, or DMA hooks needed -> `FullDebugObserver`.
+    /// Instruction + interrupt + I/O + DMA hooks needed (no per-memory-access overhead).
+    IoDma,
+    /// Full hooks including per-memory-access watchpoints.
     Full,
 }
 
@@ -243,24 +245,25 @@ impl BreakpointTable {
     }
 
     #[inline]
-    pub(crate) fn check_exec(&mut self, evt: &InstructionEvent) -> Option<u32> {
+    fn check_matching(&mut self, mut pred: impl FnMut(&BreakpointKind) -> bool) -> Option<u32> {
         for idx in 0..self.entries.len() {
             let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            let matched = match bp.kind {
-                BreakpointKind::ExecCsIp { cs, ip } => evt.cs == cs && evt.ip == ip,
-                BreakpointKind::ExecPhys { phys_pc } => evt.phys_pc == phys_pc,
-                _ => false,
-            };
-            if matched {
+            if bp.enabled && pred(&bp.kind) {
                 if let Some(id) = self.evaluate_hit(idx) {
                     return Some(id);
                 }
             }
         }
         None
+    }
+
+    #[inline]
+    pub(crate) fn check_exec(&mut self, evt: &InstructionEvent) -> Option<u32> {
+        self.check_matching(|kind| match *kind {
+            BreakpointKind::ExecCsIp { cs, ip } => evt.cs == cs && evt.ip == ip,
+            BreakpointKind::ExecPhys { phys_pc } => evt.phys_pc == phys_pc,
+            _ => false,
+        })
     }
 
     #[inline]
@@ -273,32 +276,20 @@ impl BreakpointTable {
         let access_end = evt
             .phys_addr24
             .saturating_add(u32::from(evt.width.saturating_sub(1)));
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            if let BreakpointKind::Memory {
-                start_phys,
-                end_phys,
-                access_mask,
-                include_fetch,
-            } = bp.kind
-            {
-                if evt.is_fetch && !include_fetch {
-                    continue;
-                }
-                if (access_mask & bit) == 0 {
-                    continue;
-                }
-                if evt.phys_addr24 <= end_phys && access_end >= start_phys {
-                    if let Some(id) = self.evaluate_hit(idx) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-        None
+        self.check_matching(|kind| {
+            matches!(
+                *kind,
+                BreakpointKind::Memory {
+                    start_phys,
+                    end_phys,
+                    access_mask,
+                    include_fetch,
+                } if (!evt.is_fetch || include_fetch)
+                    && (access_mask & bit) != 0
+                    && evt.phys_addr24 <= end_phys
+                    && access_end >= start_phys
+            )
+        })
     }
 
     #[inline]
@@ -308,98 +299,56 @@ impl BreakpointTable {
         } else {
             ACCESS_READ
         };
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            if let BreakpointKind::Io {
-                port_start,
-                port_end,
-                access_mask,
-                target,
-            } = bp.kind
-            {
-                if (access_mask & bit) == 0 {
-                    continue;
-                }
-                if evt.port >= port_start && evt.port <= port_end && target.matches(evt.target) {
-                    if let Some(id) = self.evaluate_hit(idx) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-        None
+        self.check_matching(|kind| {
+            matches!(
+                *kind,
+                BreakpointKind::Io {
+                    port_start,
+                    port_end,
+                    access_mask,
+                    target,
+                } if (access_mask & bit) != 0
+                    && evt.port >= port_start
+                    && evt.port <= port_end
+                    && target.matches(evt.target)
+            )
+        })
     }
 
     #[inline]
     pub(crate) fn check_soft_int(&mut self, evt: &SoftwareIntEvent) -> Option<u32> {
         let evt_ah = (evt.ax >> 8) as u8;
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            if let BreakpointKind::SoftInt { int_num, ah, ax } = bp.kind {
-                if evt.int_num != int_num {
-                    continue;
-                }
-                if let Some(expected_ah) = ah {
-                    if evt_ah != expected_ah {
-                        continue;
-                    }
-                }
-                if let Some(expected_ax) = ax {
-                    if evt.ax != expected_ax {
-                        continue;
-                    }
-                }
-                if let Some(id) = self.evaluate_hit(idx) {
-                    return Some(id);
-                }
-            }
-        }
-        None
+        self.check_matching(|kind| {
+            matches!(
+                *kind,
+                BreakpointKind::SoftInt { int_num, ah, ax }
+                    if evt.int_num == int_num
+                        && ah.is_none_or(|expected| evt_ah == expected)
+                        && ax.is_none_or(|expected| evt.ax == expected)
+            )
+        })
     }
 
     #[inline]
     pub(crate) fn check_irq_raised(&mut self, evt: &IrqEvent) -> Option<u32> {
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            if let BreakpointKind::Irq { irq, on_raised, .. } = bp.kind {
-                if on_raised && (irq == 0xFF || irq == evt.irq) {
-                    if let Some(id) = self.evaluate_hit(idx) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-        None
+        self.check_matching(|kind| {
+            matches!(
+                *kind,
+                BreakpointKind::Irq { irq, on_raised: true, .. }
+                    if irq == 0xFF || irq == evt.irq
+            )
+        })
     }
 
     #[inline]
     pub(crate) fn check_irq_delivered(&mut self, evt: &IrqDeliveredEvent) -> Option<u32> {
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if !bp.enabled {
-                continue;
-            }
-            if let BreakpointKind::Irq {
-                irq, on_delivered, ..
-            } = bp.kind
-            {
-                if on_delivered && (irq == 0xFF || irq == evt.irq) {
-                    if let Some(id) = self.evaluate_hit(idx) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-        None
+        self.check_matching(|kind| {
+            matches!(
+                *kind,
+                BreakpointKind::Irq { irq, on_delivered: true, .. }
+                    if irq == 0xFF || irq == evt.irq
+            )
+        })
     }
 }
 
@@ -431,8 +380,10 @@ impl DebugEngineState {
         let tr_int = self.trace.wants_int();
         let tr_dma = self.trace.wants_dma();
 
-        if bp_mem || bp_io || tr_io || tr_dma {
+        if bp_mem {
             ObserverTier::Full
+        } else if bp_io || tr_io || tr_dma {
+            ObserverTier::IoDma
         } else if bp_int || tr_int {
             ObserverTier::ExecInt
         } else if bp_exec || tr_exec {
@@ -531,93 +482,27 @@ impl DebugEngineState {
     }
 }
 
-/// Static-dispatch observer for instruction-only breakpoints / exec trace.
-pub(crate) struct ExecOnlyObserver<'a> {
+/// Static-dispatch observer parameterized by enabled hook categories.
+/// Disabled hooks are eliminated at compile time via `ExecutionObserver::WANTS_*`.
+pub(crate) struct DebugObserver<
+    'a,
+    const MEM: bool,
+    const IO: bool,
+    const INT: bool,
+    const DMA: bool,
+> {
     pub state: &'a mut DebugEngineState,
     pub skip_first_exec_bp: bool,
 }
 
-impl ExecutionObserver for ExecOnlyObserver<'_> {
+impl<const MEM: bool, const IO: bool, const INT: bool, const DMA: bool> ExecutionObserver
+    for DebugObserver<'_, MEM, IO, INT, DMA>
+{
     const WANTS_INSTRUCTION: bool = true;
-    const WANTS_MEMORY: bool = false;
-    const WANTS_IO: bool = false;
-    const WANTS_INTERRUPT: bool = false;
-    const WANTS_DMA: bool = false;
-
-    #[inline]
-    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
-        self.state
-            .handle_instruction_pre(evt, &mut self.skip_first_exec_bp)
-    }
-
-    #[inline]
-    fn on_instruction_post(&mut self, evt: &InstructionPostEvent) -> ObserverControl {
-        self.state.handle_instruction_post(evt)
-    }
-
-    #[inline]
-    fn on_hlt_skip(&mut self, skip_cycles: u64) {
-        self.state.handle_hlt_skip(skip_cycles);
-    }
-}
-
-/// Static-dispatch observer for instruction + INT/IRQ breakpoints & trace.
-pub(crate) struct ExecIntObserver<'a> {
-    pub state: &'a mut DebugEngineState,
-    pub skip_first_exec_bp: bool,
-}
-
-impl ExecutionObserver for ExecIntObserver<'_> {
-    const WANTS_INSTRUCTION: bool = true;
-    const WANTS_MEMORY: bool = false;
-    const WANTS_IO: bool = false;
-    const WANTS_INTERRUPT: bool = true;
-    const WANTS_DMA: bool = false;
-
-    #[inline]
-    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
-        self.state
-            .handle_instruction_pre(evt, &mut self.skip_first_exec_bp)
-    }
-
-    #[inline]
-    fn on_instruction_post(&mut self, evt: &InstructionPostEvent) -> ObserverControl {
-        self.state.handle_instruction_post(evt)
-    }
-
-    #[inline]
-    fn on_hlt_skip(&mut self, skip_cycles: u64) {
-        self.state.handle_hlt_skip(skip_cycles);
-    }
-
-    #[inline]
-    fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
-        self.state.handle_soft_int(evt)
-    }
-
-    #[inline]
-    fn on_irq_raised(&mut self, evt: &IrqEvent) -> ObserverControl {
-        self.state.handle_irq_raised(evt)
-    }
-
-    #[inline]
-    fn on_irq_delivered(&mut self, evt: &IrqDeliveredEvent) -> ObserverControl {
-        self.state.handle_irq_delivered(evt)
-    }
-}
-
-/// Full static-dispatch observer enabling memory watchpoints, I/O, INT/IRQ, and DMA hooks.
-pub(crate) struct FullDebugObserver<'a> {
-    pub state: &'a mut DebugEngineState,
-    pub skip_first_exec_bp: bool,
-}
-
-impl ExecutionObserver for FullDebugObserver<'_> {
-    const WANTS_INSTRUCTION: bool = true;
-    const WANTS_MEMORY: bool = true;
-    const WANTS_IO: bool = true;
-    const WANTS_INTERRUPT: bool = true;
-    const WANTS_DMA: bool = true;
+    const WANTS_MEMORY: bool = MEM;
+    const WANTS_IO: bool = IO;
+    const WANTS_INTERRUPT: bool = INT;
+    const WANTS_DMA: bool = DMA;
 
     #[inline]
     fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
@@ -637,31 +522,55 @@ impl ExecutionObserver for FullDebugObserver<'_> {
 
     #[inline]
     fn on_memory_access(&mut self, evt: &MemoryAccessEvent) -> ObserverControl {
-        self.state.handle_memory(evt)
+        if MEM {
+            self.state.handle_memory(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 
     #[inline]
     fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
-        self.state.handle_io(evt)
+        if IO {
+            self.state.handle_io(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 
     #[inline]
     fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
-        self.state.handle_soft_int(evt)
+        if INT {
+            self.state.handle_soft_int(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 
     #[inline]
     fn on_irq_raised(&mut self, evt: &IrqEvent) -> ObserverControl {
-        self.state.handle_irq_raised(evt)
+        if INT {
+            self.state.handle_irq_raised(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 
     #[inline]
     fn on_irq_delivered(&mut self, evt: &IrqDeliveredEvent) -> ObserverControl {
-        self.state.handle_irq_delivered(evt)
+        if INT {
+            self.state.handle_irq_delivered(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 
     #[inline]
     fn on_dma_transfer(&mut self, evt: &DmaTransferEvent) -> ObserverControl {
-        self.state.handle_dma(evt)
+        if DMA {
+            self.state.handle_dma(evt)
+        } else {
+            ObserverControl::Continue
+        }
     }
 }

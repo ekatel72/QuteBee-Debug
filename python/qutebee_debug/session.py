@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
+from collections import deque
 
 from ._ffi import CQbFrameMeta, FfiBinding, load_ffi_binding
 from ._ipc import (
@@ -73,10 +74,14 @@ from ._ipc import (
     OP_TRACE_STATS,
     OP_WAIT_FOR_PAUSE,
     IpcClient,
+    decode_audio_payload,
+    decode_bgra_payload,
     decode_bp_info_list,
     decode_control_state,
     decode_frame_meta,
+    decode_rgba_payload,
     decode_run_result,
+    decode_snapshot,
     decode_trace_dma,
     decode_trace_exec,
     decode_trace_int,
@@ -107,7 +112,7 @@ from .errors import (
     QuteBeeIoError,
     QuteBeeTimeoutError,
 )
-from .input import Key, MouseButton, ascii_to_pc98_sequence
+from .input import Key, MouseButton, ascii_to_pc98_sequence, parse_mouse_button
 from .media import FrameArchiveView, write_png_rgba, write_ppm_rgba, write_wav_f32_stereo
 from .types import (
     BreakpointInfo,
@@ -138,6 +143,42 @@ def _resolve_capture_flags(
         return int(capture_flags)
     return int(CaptureFlags.NONE if render else CaptureFlags.SKIP_RENDER)
 
+
+def _close_process_pipes(proc: subprocess.Popen[str]) -> None:
+    for pipe in (proc.stdout, proc.stderr, proc.stdin):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+
+def _terminate_process(
+    proc: subprocess.Popen[str],
+    *,
+    graceful_wait: float = 0.0,
+    terminate_wait: float = 3.0,
+) -> None:
+    """Cleanly stops a child GUI process, falling back to kill() and reaping it."""
+    try:
+        if graceful_wait > 0.0 and proc.poll() is None:
+            try:
+                proc.wait(timeout=graceful_wait)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=terminate_wait)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        if proc.poll() is not None:
+            _close_process_pipes(proc)
 
 class BaseSession(ABC):
     """Common session interface shared by `HeadlessSession` (FFI) and `GuiSession` (IPC)."""
@@ -1156,14 +1197,7 @@ class GuiSession(BaseSession):
         proc = self._process
         self._process = None
         if proc is not None and do_shutdown:
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            _terminate_process(proc, graceful_wait=5.0, terminate_wait=3.0)
 
         if self._temp_socket_dir is not None:
             try:
@@ -1238,29 +1272,18 @@ class GuiSession(BaseSession):
         return resp.decode("utf-8", errors="replace")
 
     def screen_rgba_bytes(self) -> tuple[bytearray, int, int]:
-        resp = self._require_client().request(OP_GET_FRAMEBUFFER_RGBA)
-        w, h = struct.unpack_from("<II", resp, 0)
-        return bytearray(resp[8:]), int(w), int(h)
+        return decode_rgba_payload(self._require_client().request(OP_GET_FRAMEBUFFER_RGBA))
 
     def screen_bgra_view(self) -> tuple[memoryview, int, int, int]:
-        resp = self._require_client().request(OP_GET_FRAMEBUFFER_BGRA)
-        w, h, stride = struct.unpack_from("<III", resp, 0)
-        if w == 0 or h == 0 or stride == 0:
-            return memoryview(b""), 0, 0, 0
-        return memoryview(bytearray(resp[12:])).cast("B"), int(w), int(h), int(stride)
+        return decode_bgra_payload(self._require_client().request(OP_GET_FRAMEBUFFER_BGRA))
 
     def audio_view(self) -> tuple[memoryview, int]:
-        resp = self._require_client().request(OP_GET_AUDIO_F32)
-        rate, count = struct.unpack_from("<II", resp, 0)
-        if count == 0:
-            return memoryview(bytearray()).cast("f"), int(rate)
-        return memoryview(bytearray(resp[8:])).cast("B").cast("f"), int(rate)
+        return decode_audio_payload(self._require_client().request(OP_GET_AUDIO_F32))
 
     # --- D4: Fine-grained execution & state inspection ---
 
     def snapshot(self) -> CSystemSnapshot:
-        resp = self._require_client().request(OP_SNAPSHOT)
-        return CSystemSnapshot.from_buffer_copy(resp)
+        return decode_snapshot(self._require_client().request(OP_SNAPSHOT))
 
     def step_instruction(self) -> RunResult:
         resp = self._require_client().request(OP_STEP_INSTRUCTION)
@@ -1430,17 +1453,11 @@ class GuiSession(BaseSession):
 
     def _archive_bgra_view(self, index: int) -> tuple[memoryview, int, int, int]:
         resp = self._require_client().request(OP_ARCHIVE_GET_BGRA, struct.pack("<I", index))
-        w, h, stride = struct.unpack_from("<III", resp, 0)
-        if w == 0 or h == 0 or stride == 0:
-            return memoryview(b""), 0, 0, 0
-        return memoryview(bytearray(resp[12:])).cast("B"), int(w), int(h), int(stride)
+        return decode_bgra_payload(resp)
 
     def _archive_audio_view(self, index: int) -> tuple[memoryview, int]:
         resp = self._require_client().request(OP_ARCHIVE_GET_AUDIO, struct.pack("<I", index))
-        rate, count = struct.unpack_from("<II", resp, 0)
-        if count == 0:
-            return memoryview(bytearray()).cast("f"), int(rate)
-        return memoryview(bytearray(resp[8:])).cast("B").cast("f"), int(rate)
+        return decode_audio_payload(resp)
 
     def _archive_text(self, index: int) -> str:
         resp = self._require_client().request(OP_ARCHIVE_GET_TEXT, struct.pack("<I", index))
@@ -1451,14 +1468,10 @@ class GuiSession(BaseSession):
 
 
 def _resolve_mouse_button_is_left(button: MouseButton | str) -> int:
-    if isinstance(button, str):
-        b = button.strip().lower()
-        if b in ("left", "l"):
-            return 1
-        if b in ("right", "r"):
-            return 0
-        raise QuteBeeInvalidArgError(f"Unknown mouse button: {button!r}")
-    return 1 if MouseButton(button) == MouseButton.LEFT else 0
+    try:
+        return 1 if parse_mouse_button(button) == MouseButton.LEFT else 0
+    except ValueError as exc:
+        raise QuteBeeInvalidArgError(str(exc)) from exc
 
 
 class QuteBee:
@@ -1552,32 +1565,62 @@ class QuteBee:
         )
 
         ready: list[tuple[str, str]] = []
-        stdout_lines: list[str] = []
+        stderr_tail: deque[str] = deque(maxlen=64)
         ready_event = threading.Event()
 
         def _drain_stdout() -> None:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                stdout_lines.append(line.rstrip())
-                parsed = parse_ready_line(line)
-                if parsed is not None and not ready_event.is_set():
-                    ready.append(parsed)
-                    ready_event.set()
+            stream = proc.stdout
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    if not ready_event.is_set():
+                        parsed = parse_ready_line(line)
+                        if parsed is not None:
+                            ready.append(parsed)
+                            ready_event.set()
+            except ValueError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
-        reader_thread = threading.Thread(target=_drain_stdout, daemon=True)
-        reader_thread.start()
+        def _drain_stderr() -> None:
+            stream = proc.stderr
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    stderr_tail.append(line.rstrip())
+            except ValueError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_drain_stdout, daemon=True, name="qb-gui-stdout").start()
+        stderr_thread = threading.Thread(
+            target=_drain_stderr, daemon=True, name="qb-gui-stderr"
+        )
+        stderr_thread.start()
 
         deadline = time.monotonic() + startup_timeout
         while not ready_event.is_set():
             if proc.poll() is not None:
-                stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+                stderr_thread.join(timeout=1.0)
+                stderr_text = "\n".join(stderr_tail).strip()
+                _close_process_pipes(proc)
                 if temp_dir is not None:
                     temp_dir.cleanup()
                 raise QuteBeeIoError(
-                    f"QuteBee GUI exited prematurely (code={proc.returncode}): {stderr_text.strip()}"
+                    f"QuteBee GUI exited prematurely (code={proc.returncode}): {stderr_text}"
                 )
             if time.monotonic() >= deadline:
-                proc.terminate()
+                _terminate_process(proc)
                 if temp_dir is not None:
                     temp_dir.cleanup()
                 raise QuteBeeTimeoutError(
@@ -1589,7 +1632,7 @@ class QuteBee:
         try:
             client = IpcClient.connect(endpoint, token=token, timeout=startup_timeout)
         except Exception:
-            proc.terminate()
+            _terminate_process(proc)
             if temp_dir is not None:
                 temp_dir.cleanup()
             raise

@@ -261,19 +261,12 @@ pub unsafe extern "C" fn qb_trace_stats(
     })
 }
 
-/// Drains up to `max_entries` instruction execution trace entries into `out_entries`.
-///
-/// # Safety
-/// - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
-///   with exclusive access for the duration of this call.
-/// - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
-/// - `out_count` must be non-NULL, aligned, and writable.
-#[no_mangle]
-pub unsafe extern "C" fn qb_drain_trace_exec(
+unsafe fn drain_trace_to_c<S: Copy, D: From<S>>(
     handle: *mut QbSession,
-    out_entries: *mut QbTraceExecEntry,
+    out_entries: *mut D,
     max_entries: u32,
     out_count: *mut u32,
+    drain_fn: impl FnOnce(&mut qutebee_debug::TraceRecorder, usize) -> Vec<S>,
 ) -> QbStatus {
     ffi_guard(|| {
         if handle.is_null() || out_count.is_null() {
@@ -294,16 +287,37 @@ pub unsafe extern "C" fn qb_drain_trace_exec(
                 "out_entries must not be NULL when max_entries > 0".to_string(),
             ));
         }
-        let session = unsafe { &mut (*handle).inner };
-        let drained = session.trace_mut().drain_exec(max_entries as usize);
+        let session = unsafe { crate::ffi_util::session_mut(handle)? };
+        let drained = drain_fn(session.trace_mut(), max_entries as usize);
         unsafe {
             for (i, item) in drained.iter().copied().enumerate() {
-                *out_entries.add(i) = QbTraceExecEntry::from(item);
+                *out_entries.add(i) = D::from(item);
             }
             *out_count = drained.len() as u32;
         }
         Ok(())
     })
+}
+
+/// Drains up to `max_entries` instruction execution trace entries into `out_entries`.
+///
+/// # Safety
+/// - `handle` must be a valid, non-destroyed pointer returned by `qb_session_create_from_config`,
+///   with exclusive access for the duration of this call.
+/// - When `max_entries > 0`, `out_entries` must point to at least `max_entries` writable slots.
+/// - `out_count` must be non-NULL, aligned, and writable.
+#[no_mangle]
+pub unsafe extern "C" fn qb_drain_trace_exec(
+    handle: *mut QbSession,
+    out_entries: *mut QbTraceExecEntry,
+    max_entries: u32,
+    out_count: *mut u32,
+) -> QbStatus {
+    unsafe {
+        drain_trace_to_c(handle, out_entries, max_entries, out_count, |t, n| {
+            t.drain_exec(n)
+        })
+    }
 }
 
 /// Drains up to `max_entries` I/O port trace entries into `out_entries`.
@@ -320,35 +334,11 @@ pub unsafe extern "C" fn qb_drain_trace_io(
     max_entries: u32,
     out_count: *mut u32,
 ) -> QbStatus {
-    ffi_guard(|| {
-        if handle.is_null() || out_count.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle and out_count must not be NULL".to_string(),
-            ));
-        }
-        if max_entries == 0 {
-            unsafe {
-                *out_count = 0;
-            }
-            return Ok(());
-        }
-        if out_entries.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "out_entries must not be NULL when max_entries > 0".to_string(),
-            ));
-        }
-        let session = unsafe { &mut (*handle).inner };
-        let drained = session.trace_mut().drain_io(max_entries as usize);
-        unsafe {
-            for (i, item) in drained.iter().copied().enumerate() {
-                *out_entries.add(i) = QbTraceIoEntry::from(item);
-            }
-            *out_count = drained.len() as u32;
-        }
-        Ok(())
-    })
+    unsafe {
+        drain_trace_to_c(handle, out_entries, max_entries, out_count, |t, n| {
+            t.drain_io(n)
+        })
+    }
 }
 
 /// Drains up to `max_entries` software INT / hardware IRQ trace entries into `out_entries`.
@@ -365,35 +355,11 @@ pub unsafe extern "C" fn qb_drain_trace_int(
     max_entries: u32,
     out_count: *mut u32,
 ) -> QbStatus {
-    ffi_guard(|| {
-        if handle.is_null() || out_count.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle and out_count must not be NULL".to_string(),
-            ));
-        }
-        if max_entries == 0 {
-            unsafe {
-                *out_count = 0;
-            }
-            return Ok(());
-        }
-        if out_entries.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "out_entries must not be NULL when max_entries > 0".to_string(),
-            ));
-        }
-        let session = unsafe { &mut (*handle).inner };
-        let drained = session.trace_mut().drain_int(max_entries as usize);
-        unsafe {
-            for (i, item) in drained.iter().copied().enumerate() {
-                *out_entries.add(i) = QbTraceIntEntry::from(item);
-            }
-            *out_count = drained.len() as u32;
-        }
-        Ok(())
-    })
+    unsafe {
+        drain_trace_to_c(handle, out_entries, max_entries, out_count, |t, n| {
+            t.drain_int(n)
+        })
+    }
 }
 
 /// Drains up to `max_entries` 8237A DMA transfer trace entries into `out_entries`.
@@ -410,33 +376,9 @@ pub unsafe extern "C" fn qb_drain_trace_dma(
     max_entries: u32,
     out_count: *mut u32,
 ) -> QbStatus {
-    ffi_guard(|| {
-        if handle.is_null() || out_count.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "handle and out_count must not be NULL".to_string(),
-            ));
-        }
-        if max_entries == 0 {
-            unsafe {
-                *out_count = 0;
-            }
-            return Ok(());
-        }
-        if out_entries.is_null() {
-            return Err((
-                QbStatus::QB_ERR_NULL_PTR,
-                "out_entries must not be NULL when max_entries > 0".to_string(),
-            ));
-        }
-        let session = unsafe { &mut (*handle).inner };
-        let drained = session.trace_mut().drain_dma(max_entries as usize);
-        unsafe {
-            for (i, item) in drained.iter().copied().enumerate() {
-                *out_entries.add(i) = QbTraceDmaEntry::from(item);
-            }
-            *out_count = drained.len() as u32;
-        }
-        Ok(())
-    })
+    unsafe {
+        drain_trace_to_c(handle, out_entries, max_entries, out_count, |t, n| {
+            t.drain_dma(n)
+        })
+    }
 }

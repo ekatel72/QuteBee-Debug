@@ -84,19 +84,70 @@ pub struct TraceStats {
     pub dropped_dma: u64,
 }
 
+#[derive(Debug)]
+struct TraceRing<T> {
+    buf: VecDeque<T>,
+    dropped: u64,
+}
+
+impl<T> Default for TraceRing<T> {
+    fn default() -> Self {
+        Self {
+            buf: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+}
+
+impl<T> TraceRing<T> {
+    #[inline]
+    fn push(&mut self, capacity: usize, item: T) {
+        if capacity == 0 {
+            return;
+        }
+        if self.buf.len() >= capacity {
+            self.buf.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.buf.push_back(item);
+    }
+
+    fn trim(&mut self, capacity: usize) {
+        while self.buf.len() > capacity {
+            self.buf.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.dropped = 0;
+    }
+
+    fn drain(&mut self, max_items: usize) -> Vec<T> {
+        let n = max_items.min(self.buf.len());
+        self.buf.drain(..n).collect()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
 /// Fixed-capacity ring-buffer execution trace recorder for instructions, I/O, INT/IRQ, and DMA.
 #[derive(Debug, Default)]
 pub struct TraceRecorder {
     flags: u32,
     capacity: usize,
-    exec: VecDeque<TraceExecEntry>,
-    io: VecDeque<TraceIoEntry>,
-    int: VecDeque<TraceIntEntry>,
-    dma: VecDeque<TraceDmaEntry>,
-    dropped_exec: u64,
-    dropped_io: u64,
-    dropped_int: u64,
-    dropped_dma: u64,
+    exec: TraceRing<TraceExecEntry>,
+    io: TraceRing<TraceIoEntry>,
+    int: TraceRing<TraceIntEntry>,
+    dma: TraceRing<TraceDmaEntry>,
 }
 
 impl TraceRecorder {
@@ -113,10 +164,10 @@ impl TraceRecorder {
             flags & TRACE_ALL
         };
         self.capacity = capacity;
-        trim_ring(&mut self.exec, capacity);
-        trim_ring(&mut self.io, capacity);
-        trim_ring(&mut self.int, capacity);
-        trim_ring(&mut self.dma, capacity);
+        self.exec.trim(capacity);
+        self.io.trim(capacity);
+        self.int.trim(capacity);
+        self.dma.trim(capacity);
     }
 
     #[inline]
@@ -154,10 +205,6 @@ impl TraceRecorder {
         self.io.clear();
         self.int.clear();
         self.dma.clear();
-        self.dropped_exec = 0;
-        self.dropped_io = 0;
-        self.dropped_int = 0;
-        self.dropped_dma = 0;
     }
 
     pub fn stats(&self) -> TraceStats {
@@ -168,10 +215,10 @@ impl TraceRecorder {
             io_len: self.io.len(),
             int_len: self.int.len(),
             dma_len: self.dma.len(),
-            dropped_exec: self.dropped_exec,
-            dropped_io: self.dropped_io,
-            dropped_int: self.dropped_int,
-            dropped_dma: self.dropped_dma,
+            dropped_exec: self.exec.dropped(),
+            dropped_io: self.io.dropped(),
+            dropped_int: self.int.dropped(),
+            dropped_dma: self.dma.dropped(),
         }
     }
 
@@ -180,10 +227,8 @@ impl TraceRecorder {
         if !self.wants_exec() {
             return;
         }
-        push_ring(
-            &mut self.exec,
+        self.exec.push(
             self.capacity,
-            &mut self.dropped_exec,
             TraceExecEntry {
                 total_cycles: evt.total_cycles,
                 phys_pc: evt.phys_pc,
@@ -205,10 +250,8 @@ impl TraceRecorder {
             IoTarget::Cbus(slot) => (TRACE_IO_TARGET_CBUS, slot),
             IoTarget::Unmapped => (TRACE_IO_TARGET_UNMAPPED, 0xFF),
         };
-        push_ring(
-            &mut self.io,
+        self.io.push(
             self.capacity,
-            &mut self.dropped_io,
             TraceIoEntry {
                 total_cycles,
                 port: evt.port,
@@ -226,10 +269,8 @@ impl TraceRecorder {
         if !self.wants_int() {
             return;
         }
-        push_ring(
-            &mut self.int,
+        self.int.push(
             self.capacity,
-            &mut self.dropped_int,
             TraceIntEntry {
                 total_cycles,
                 cs: evt.cs,
@@ -246,10 +287,8 @@ impl TraceRecorder {
         if !self.wants_int() {
             return;
         }
-        push_ring(
-            &mut self.int,
+        self.int.push(
             self.capacity,
-            &mut self.dropped_int,
             TraceIntEntry {
                 total_cycles,
                 cs: 0,
@@ -266,10 +305,8 @@ impl TraceRecorder {
         if !self.wants_int() {
             return;
         }
-        push_ring(
-            &mut self.int,
+        self.int.push(
             self.capacity,
-            &mut self.dropped_int,
             TraceIntEntry {
                 total_cycles,
                 cs: 0,
@@ -291,10 +328,8 @@ impl TraceRecorder {
             DmaDirection::WriteToMemory => TRACE_DMA_WRITE_TO_MEM,
             DmaDirection::ReadFromMemory => TRACE_DMA_READ_FROM_MEM,
         };
-        push_ring(
-            &mut self.dma,
+        self.dma.push(
             self.capacity,
-            &mut self.dropped_dma,
             TraceDmaEntry {
                 total_cycles,
                 phys_addr24: evt.phys_addr24,
@@ -307,40 +342,18 @@ impl TraceRecorder {
     }
 
     pub fn drain_exec(&mut self, max_items: usize) -> Vec<TraceExecEntry> {
-        let n = max_items.min(self.exec.len());
-        self.exec.drain(..n).collect()
+        self.exec.drain(max_items)
     }
 
     pub fn drain_io(&mut self, max_items: usize) -> Vec<TraceIoEntry> {
-        let n = max_items.min(self.io.len());
-        self.io.drain(..n).collect()
+        self.io.drain(max_items)
     }
 
     pub fn drain_int(&mut self, max_items: usize) -> Vec<TraceIntEntry> {
-        let n = max_items.min(self.int.len());
-        self.int.drain(..n).collect()
+        self.int.drain(max_items)
     }
 
     pub fn drain_dma(&mut self, max_items: usize) -> Vec<TraceDmaEntry> {
-        let n = max_items.min(self.dma.len());
-        self.dma.drain(..n).collect()
-    }
-}
-
-#[inline]
-fn push_ring<T>(ring: &mut VecDeque<T>, capacity: usize, dropped: &mut u64, item: T) {
-    if capacity == 0 {
-        return;
-    }
-    if ring.len() >= capacity {
-        ring.pop_front();
-        *dropped = dropped.saturating_add(1);
-    }
-    ring.push_back(item);
-}
-
-fn trim_ring<T>(ring: &mut VecDeque<T>, capacity: usize) {
-    while ring.len() > capacity {
-        ring.pop_front();
+        self.dma.drain(max_items)
     }
 }

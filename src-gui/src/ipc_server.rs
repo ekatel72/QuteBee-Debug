@@ -52,7 +52,19 @@ impl IpcServerHandle {
                 let thread = thread::Builder::new()
                     .name(IPC_THREAD_NAME.to_string())
                     .spawn(move || {
-                        run_tcp_accept_loop(listener, token, bridge, shutdown_clone);
+                        run_accept_loop(
+                            "TCP",
+                            move || {
+                                let (stream, peer) = listener.accept()?;
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+                                Ok((stream, peer.to_string()))
+                            },
+                            token,
+                            bridge,
+                            shutdown_clone,
+                        );
                     })?;
 
                 Ok(Self {
@@ -91,7 +103,18 @@ impl IpcServerHandle {
                     let thread = thread::Builder::new()
                         .name(IPC_THREAD_NAME.to_string())
                         .spawn(move || {
-                            run_unix_accept_loop(listener, token, bridge, shutdown_clone);
+                            run_accept_loop(
+                                "Unix",
+                                move || {
+                                    let (stream, _peer) = listener.accept()?;
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+                                    Ok((stream, "unix".to_string()))
+                                },
+                                token,
+                                bridge,
+                                shutdown_clone,
+                            );
                         })?;
 
                     Ok(Self {
@@ -168,55 +191,33 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn run_tcp_accept_loop(
-    listener: TcpListener,
-    expected_token: String,
-    bridge: RemoteBridge,
-    shutdown: Arc<AtomicBool>,
-) {
-    while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                log::info!("IPC TCP client connected from {peer}");
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                handle_client_stream(stream, &expected_token, &bridge, &shutdown);
-                log::info!("IPC TCP client disconnected ({peer})");
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                log::warn!("IPC TCP accept error: {err}");
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-}
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
+const ACCEPT_ERROR_SLEEP: Duration = Duration::from_millis(50);
 
-#[cfg(unix)]
-fn run_unix_accept_loop(
-    listener: std::os::unix::net::UnixListener,
+fn run_accept_loop<S, A>(
+    label: &str,
+    mut accept_next: A,
     expected_token: String,
     bridge: RemoteBridge,
     shutdown: Arc<AtomicBool>,
-) {
+) where
+    S: Read + Write,
+    A: FnMut() -> io::Result<(S, String)>,
+{
     while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                log::info!("IPC Unix client connected");
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        match accept_next() {
+            Ok((stream, peer_desc)) => {
+                log::info!("IPC {label} client connected ({peer_desc})");
                 handle_client_stream(stream, &expected_token, &bridge, &shutdown);
-                log::info!("IPC Unix client disconnected");
+                log::info!("IPC {label} client disconnected ({peer_desc})");
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(ACCEPT_POLL_SLEEP);
             }
             Err(err) => {
-                log::warn!("IPC Unix accept error: {err}");
-                thread::sleep(Duration::from_millis(50));
+                log::warn!("IPC {label} accept error: {err}");
+                thread::sleep(ACCEPT_ERROR_SLEEP);
             }
         }
     }
@@ -302,9 +303,11 @@ fn handle_client_stream<S: Read + Write>(
                         req.payload[2],
                         req.payload[3],
                     ]);
-                    let (reached, state) =
-                        bridge.wait_for_pause(Duration::from_millis(u64::from(timeout_ms)));
-                    let mut out = Vec::with_capacity(1 + 32);
+                    let (reached, state) = bridge
+                        .wait_for_pause(Duration::from_millis(u64::from(timeout_ms)), shutdown);
+                    let mut out = Vec::with_capacity(
+                        1 + qutebee_debug::ipc_protocol::IpcControlState::WIRE_SIZE,
+                    );
                     out.push(u8::from(reached));
                     out.extend_from_slice(&state.encode());
                     IpcFrame::ok(OP_WAIT_FOR_PAUSE, out)

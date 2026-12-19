@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import array
-import ctypes
 import struct
+import sys
 import wave
 import zlib
 from pathlib import Path
@@ -48,6 +48,18 @@ def encode_png_rgba(width: int, height: int, rgba_bytes: bytes | bytearray | mem
     )
 
 
+def _validate_rgba_buffer(
+    width: int, height: int, rgba_bytes: bytes | bytearray | memoryview
+) -> memoryview:
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {width}x{height}")
+    expected = width * height * 4
+    mv = memoryview(rgba_bytes)
+    if len(mv) != expected:
+        raise ValueError(f"RGBA buffer length mismatch: expected {expected}, got {len(mv)}")
+    return mv
+
+
 def write_png_rgba(
     path: str | Path,
     width: int,
@@ -55,15 +67,16 @@ def write_png_rgba(
     rgba_bytes: bytes | bytearray | memoryview,
 ) -> Path:
     """Writes RGBA8888 pixels to a PNG file (uses Pillow if installed, otherwise stdlib zlib)."""
+    mv = _validate_rgba_buffer(width, height, rgba_bytes)
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         from PIL import Image  # type: ignore[import-not-found]
 
-        img = Image.frombytes("RGBA", (width, height), bytes(rgba_bytes))
+        img = Image.frombytes("RGBA", (width, height), bytes(mv))
         img.save(out_path, format="PNG")
     except ImportError:
-        out_path.write_bytes(encode_png_rgba(width, height, rgba_bytes))
+        out_path.write_bytes(encode_png_rgba(width, height, mv))
     return out_path
 
 
@@ -74,9 +87,9 @@ def write_ppm_rgba(
     rgba_bytes: bytes | bytearray | memoryview,
 ) -> Path:
     """Writes RGBA8888 pixels as a binary PPM (P6) image with zero external dependencies."""
+    mv = _validate_rgba_buffer(width, height, rgba_bytes)
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    mv = memoryview(rgba_bytes)
     rgb = bytearray(width * height * 3)
     rgb[0::3] = mv[0::4]
     rgb[1::3] = mv[1::4]
@@ -105,6 +118,8 @@ def f32_samples_to_pcm16_bytes(samples: Iterable[float] | memoryview) -> bytes:
             pcm_arr.append(int(round(val * 32767.0)))
         if pcm_arr.itemsize != 2:
             return struct.pack(f"<{len(pcm_arr)}h", *pcm_arr)
+        if sys.byteorder == "big":
+            pcm_arr.byteswap()
         return pcm_arr.tobytes()
 
 

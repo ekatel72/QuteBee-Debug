@@ -291,6 +291,7 @@ class CGdcSnapshot(ctypes.Structure):
         ("crtc_sdr", ctypes.c_uint8),
         ("_pad0", ctypes.c_uint8),
         ("anapal_grb", (ctypes.c_uint8 * 3) * 16),
+        ("_pad1", ctypes.c_uint32),
     ]
 
 
@@ -406,8 +407,10 @@ class CSystemSnapshot(ctypes.Structure):
         ("dmac", CDmacSnapshot),
         ("ppi", CPpiSnapshot),
         ("sys_io", CSysIoSnapshot),
+        ("_pad_gdc", ctypes.c_uint32),
         ("gdc", CGdcSnapshot),
         ("cbus", CCbusSnapshot),
+        ("_pad_tail", ctypes.c_uint32),
     ]
 
 

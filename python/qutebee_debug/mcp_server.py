@@ -15,12 +15,13 @@ import base64
 import json
 import sys
 import traceback
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .errors import QuteBeeError
-from .input import Key, MouseButton
+from .errors import QuteBeeError, QuteBeeInvalidStateError
+from .input import Key, parse_mouse_button
 from .media import encode_png_rgba
 from .mouse_helper import (
     click_mouse,
@@ -33,11 +34,11 @@ from .session import BaseSession, GuiSession, QuteBee
 from .types import (
     AccessKind,
     BreakpointKind,
-    CpuFlag,
     IoTargetFilter,
     ResetKind,
     TraceFlags,
 )
+from ._utils import format_cpu_flags, phys_to_seg_off, parse_access_kind, parse_int
 
 MCP_SERVER_NAME = "qutebee-debug-mcp"
 MCP_SERVER_VERSION = "0.1.0"
@@ -50,20 +51,6 @@ _MAX_SEARCH_HITS = 256
 _MAX_TRACE_DRAIN = 1024
 
 
-def _parse_int(value: Any, *, field: str = "value") -> int:
-    """Accepts int or decimal/hex string (`'0x21'`, `'100'`)."""
-    if isinstance(value, bool):
-        raise ValueError(f"{field} must be an integer, got bool")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            raise ValueError(f"{field} must not be empty")
-        return int(s, 0)
-    raise ValueError(f"{field} must be int or hex string, got {type(value).__name__}")
-
-
 def _parse_key(value: Any) -> Key | int:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
@@ -71,29 +58,8 @@ def _parse_key(value: Any) -> Key | int:
         name = value.strip().upper()
         if name in Key.__members__:
             return Key[name]
-        return _parse_int(value, field="key")
+        return parse_int(value, field="key")
     raise ValueError(f"Unsupported key specifier: {value!r}")
-
-
-def _parse_access(value: str | None, default: AccessKind = AccessKind.WRITE) -> AccessKind:
-    if not value:
-        return default
-    low = value.strip().lower()
-    mapping = {
-        "r": AccessKind.READ,
-        "read": AccessKind.READ,
-        "w": AccessKind.WRITE,
-        "write": AccessKind.WRITE,
-        "rw": AccessKind.READ_WRITE,
-        "read_write": AccessKind.READ_WRITE,
-    }
-    if low not in mapping:
-        raise ValueError(f"Invalid access mode: {value!r} (expected read/write/read_write)")
-    return mapping[low]
-
-
-def _format_flags(flags: int) -> list[str]:
-    return [f.name for f in CpuFlag if flags & int(f)]
 
 
 def _text_result(payload: Any) -> dict[str, Any]:
@@ -120,7 +86,15 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[str, _ManagedSession] = {}
         self._next_id = 1
-        atexit.register(self.close_all)
+        self_ref = weakref.ref(self)
+
+        def _cleanup() -> None:
+            mgr = self_ref()
+            if mgr is not None:
+                mgr.close_all()
+
+        self._atexit_cb = _cleanup
+        atexit.register(_cleanup)
 
     def create(
         self,
@@ -623,11 +597,19 @@ class QuteBeeMcpServer:
         """Processes one decoded JSON-RPC 2.0 request/notification and returns a response or None."""
         method = msg.get("method")
         req_id = msg.get("id")
-        params = msg.get("params") or {}
-
-        # Notifications have no `id` and must not produce a response.
+        raw_params = msg.get("params")
         if req_id is None:
             return None
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: object expected"},
+            }
 
         try:
             if method == "initialize":
@@ -776,7 +758,7 @@ class QuteBeeMcpServer:
             "executed_cycles": res.executed_cycles,
             "total_cycles": res.total_cycles,
             "regs": {k: f"0x{v:04X}" if k != "phys_pc" else f"0x{v:06X}" for k, v in r.items()},
-            "flags": _format_flags(r["flags"]),
+            "flags": format_cpu_flags(r["flags"]),
             "disasm": disasm,
         }
 
@@ -848,14 +830,23 @@ class QuteBeeMcpServer:
         )
         return _text_result(text)
 
+    def _session_from_args(self, args: dict[str, Any]) -> BaseSession:
+        return self.manager.get(str(args["session_id"])).session
+
     def _tool_qutebee_capture_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
-        emu = self.manager.get(str(args["session_id"])).session
+        emu = self._session_from_args(args)
         if bool(args.get("step_one_frame", False)):
             emu.step_frame(render=True)
-        rgba, w, h = emu.screen_rgba_bytes()
-        if w == 0 or h == 0:
-            emu.step_frame(render=True)
             rgba, w, h = emu.screen_rgba_bytes()
+        else:
+            try:
+                rgba, w, h = emu.screen_rgba_bytes()
+            except QuteBeeInvalidStateError:
+                emu.step_frame(render=True)
+                rgba, w, h = emu.screen_rgba_bytes()
+            if w == 0 or h == 0:
+                emu.step_frame(render=True)
+                rgba, w, h = emu.screen_rgba_bytes()
         png_bytes = encode_png_rgba(w, h, rgba)
         save_path = args.get("save_path")
         saved_str = None
@@ -897,25 +888,33 @@ class QuteBeeMcpServer:
         raise ValueError(f"Unsupported floppy action: {action!r}")
 
     def _tool_qutebee_get_regs(self, args: dict[str, Any]) -> dict[str, Any]:
-        emu = self.manager.get(str(args["session_id"])).session
+        emu = self._session_from_args(args)
         snap = emu.snapshot()
-        r = emu.regs.as_dict()
+        c = snap.cpu
+        r = {
+            "ax": int(c.ax), "bx": int(c.bx), "cx": int(c.cx), "dx": int(c.dx),
+            "sp": int(c.sp), "bp": int(c.bp), "si": int(c.si), "di": int(c.di),
+            "es": int(c.es), "cs": int(c.cs), "ss": int(c.ss), "ds": int(c.ds),
+            "ip": int(c.ip), "flags": int(c.flags), "phys_pc": int(c.phys_pc),
+        }
         return _text_result(
             {
                 "frame_number": int(snap.frame_number),
-                "total_cycles": int(snap.cpu.cycles),
-                "protected_mode": bool(snap.cpu.protected_mode),
+                "total_cycles": int(c.cycles),
+                "protected_mode": bool(c.protected_mode),
                 "cs_ip": f"{r['cs']:04X}:{r['ip']:04X}",
                 "phys_pc": f"0x{r['phys_pc']:06X}",
                 "regs": {k: f"0x{v:04X}" for k, v in r.items() if k != "phys_pc"},
-                "flags": _format_flags(r["flags"]),
+                "flags": format_cpu_flags(r["flags"]),
             }
         )
 
     def _tool_qutebee_set_regs(self, args: dict[str, Any]) -> dict[str, Any]:
-        emu = self.manager.get(str(args["session_id"])).session
-        raw_regs = args.get("regs") or {}
-        parsed = {str(k): _parse_int(v, field=str(k)) for k, v in raw_regs.items()}
+        emu = self._session_from_args(args)
+        raw_regs = args.get("regs")
+        if not isinstance(raw_regs, dict) or not raw_regs:
+            raise ValueError("regs must be a non-empty object mapping register names to values")
+        parsed = {str(k): parse_int(v, field=str(k)) for k, v in raw_regs.items()}
         emu.regs.update(**parsed)
         return self._tool_qutebee_get_regs({"session_id": args["session_id"]})
 
@@ -931,8 +930,8 @@ class QuteBeeMcpServer:
             raise ValueError("Specify either phys_addr or both seg and off.")
 
         if has_seg:
-            seg = _parse_int(args["seg"], field="seg") & 0xFFFF
-            off = _parse_int(args["off"], field="off") & 0xFFFF
+            seg = parse_int(args["seg"], field="seg") & 0xFFFF
+            off = parse_int(args["off"], field="off") & 0xFFFF
             if fmt == "cstr":
                 return _text_result({"address": f"{seg:04X}:{off:04X}", "text": emu.mem.read_cstr(seg, off, encoding=encoding, max_len=length)})
             if fmt == "dos_str":
@@ -942,7 +941,7 @@ class QuteBeeMcpServer:
             raw = emu.mem.read_bytes(seg, off, length)
             return _text_result({"address": f"{seg:04X}:{off:04X}", "hex": raw.hex()})
 
-        phys = _parse_int(args["phys_addr"], field="phys_addr")
+        phys = parse_int(args["phys_addr"], field="phys_addr")
         raw = emu.mem.read_phys(phys, length)
         if fmt == "hex":
             return _text_result({"phys_addr": f"0x{phys:06X}", "hex": raw.hex()})
@@ -963,20 +962,20 @@ class QuteBeeMcpServer:
         emu = self.manager.get(str(args["session_id"])).session
         raw = bytes.fromhex(str(args["hex_bytes"]).replace(" ", ""))
         if args.get("seg") is not None and args.get("off") is not None:
-            seg = _parse_int(args["seg"], field="seg") & 0xFFFF
-            off = _parse_int(args["off"], field="off") & 0xFFFF
+            seg = parse_int(args["seg"], field="seg") & 0xFFFF
+            off = parse_int(args["off"], field="off") & 0xFFFF
             emu.mem.write_bytes(seg, off, raw)
             return _text_result({"written_bytes": len(raw), "address": f"{seg:04X}:{off:04X}"})
         if args.get("phys_addr") is not None:
-            phys = _parse_int(args["phys_addr"], field="phys_addr")
+            phys = parse_int(args["phys_addr"], field="phys_addr")
             emu.mem.write_phys(phys, raw)
             return _text_result({"written_bytes": len(raw), "phys_addr": f"0x{phys:06X}"})
         raise ValueError("Specify either phys_addr or both seg and off.")
 
     def _tool_qutebee_search_memory(self, args: dict[str, Any]) -> dict[str, Any]:
         emu = self.manager.get(str(args["session_id"])).session
-        start_phys = _parse_int(args.get("start_phys", 0), field="start_phys")
-        end_phys = _parse_int(args.get("end_phys", 0x100000), field="end_phys")
+        start_phys = parse_int(args.get("start_phys", 0), field="start_phys")
+        end_phys = parse_int(args.get("end_phys", 0x100000), field="end_phys")
         max_hits = max(1, min(_MAX_SEARCH_HITS, int(args.get("max_hits", 32))))
         encoding = str(args.get("encoding", "cp932"))
         mask = bytes.fromhex(str(args["hex_mask"]).replace(" ", "")) if args.get("hex_mask") else None
@@ -1000,7 +999,10 @@ class QuteBeeMcpServer:
             {
                 "count": len(hits),
                 "hits": [
-                    {"phys": f"0x{addr:06X}", "seg_off": f"{(addr >> 4) & 0xFFFF:04X}:{addr & 0xF:04X}"}
+                    {
+                        "phys": f"0x{addr:06X}",
+                        "seg_off": "{:04X}:{:04X}".format(*phys_to_seg_off(addr)),
+                    }
                     for addr in hits
                 ],
             }
@@ -1008,8 +1010,8 @@ class QuteBeeMcpServer:
 
     def _tool_qutebee_disassemble(self, args: dict[str, Any]) -> dict[str, Any]:
         emu = self.manager.get(str(args["session_id"])).session
-        seg = _parse_int(args["seg"], field="seg") if args.get("seg") is not None else None
-        off = _parse_int(args["off"], field="off") if args.get("off") is not None else None
+        seg = parse_int(args["seg"], field="seg") if args.get("seg") is not None else None
+        off = parse_int(args["off"], field="off") if args.get("off") is not None else None
         count = max(1, min(_MAX_DISASM_COUNT, int(args.get("count", 16))))
         lines = emu.disassemble(seg, off, count=count)
         return _text_result("\n".join(str(line) for line in lines))
@@ -1053,8 +1055,8 @@ class QuteBeeMcpServer:
             return _text_result({"bp_id": bp_id, "enabled": enabled})
         if action == "add_exec":
             bp_id = emu.breakpoints.add_exec(
-                _parse_int(args["cs"], field="cs"),
-                _parse_int(args["ip"], field="ip"),
+                parse_int(args["cs"], field="cs"),
+                parse_int(args["ip"], field="ip"),
                 enabled=enabled,
                 temporary=temporary,
                 ignore_count=ignore_count,
@@ -1062,31 +1064,31 @@ class QuteBeeMcpServer:
             return _text_result({"bp_id": bp_id, "kind": BreakpointKind.EXEC_CS_IP.name})
         if action == "add_exec_phys":
             bp_id = emu.breakpoints.add_exec_phys(
-                _parse_int(args["phys_pc"], field="phys_pc"),
+                parse_int(args["phys_pc"], field="phys_pc"),
                 enabled=enabled,
                 temporary=temporary,
                 ignore_count=ignore_count,
             )
             return _text_result({"bp_id": bp_id, "kind": BreakpointKind.EXEC_PHYS.name})
         if action == "add_watchpoint":
-            start = _parse_int(args["start_phys"], field="start_phys")
-            end = _parse_int(args["end_phys"], field="end_phys") if args.get("end_phys") is not None else start
+            start = parse_int(args["start_phys"], field="start_phys")
+            end = parse_int(args["end_phys"], field="end_phys") if args.get("end_phys") is not None else start
             bp_id = emu.breakpoints.add_watchpoint(
                 start,
                 end,
-                access=_parse_access(args.get("access"), AccessKind.WRITE),
+                access=parse_access_kind(args.get("access"), default=AccessKind.WRITE),
                 enabled=enabled,
                 temporary=temporary,
                 ignore_count=ignore_count,
             )
             return _text_result({"bp_id": bp_id, "kind": BreakpointKind.MEMORY.name})
         if action == "add_io":
-            p0 = _parse_int(args["port_start"], field="port_start")
-            p1 = _parse_int(args["port_end"], field="port_end") if args.get("port_end") is not None else p0
+            p0 = parse_int(args["port_start"], field="port_start")
+            p1 = parse_int(args["port_end"], field="port_end") if args.get("port_end") is not None else p0
             bp_id = emu.breakpoints.add_io(
                 p0,
                 p1,
-                access=_parse_access(args.get("access"), AccessKind.READ_WRITE),
+                access=parse_access_kind(args.get("access"), default=AccessKind.READ_WRITE),
                 target=IoTargetFilter.ANY,
                 enabled=enabled,
                 temporary=temporary,
@@ -1094,9 +1096,9 @@ class QuteBeeMcpServer:
             )
             return _text_result({"bp_id": bp_id, "kind": BreakpointKind.IO.name})
         if action == "add_soft_int":
-            int_num = _parse_int(args["int_num"], field="int_num")
-            ah = _parse_int(args["ah"], field="ah") if args.get("ah") is not None else None
-            ax = _parse_int(args["ax"], field="ax") if args.get("ax") is not None else None
+            int_num = parse_int(args["int_num"], field="int_num")
+            ah = parse_int(args["ah"], field="ah") if args.get("ah") is not None else None
+            ax = parse_int(args["ax"], field="ax") if args.get("ax") is not None else None
             bp_id = emu.breakpoints.add_soft_int(
                 int_num,
                 ah=ah,
@@ -1107,7 +1109,7 @@ class QuteBeeMcpServer:
             )
             return _text_result({"bp_id": bp_id, "kind": BreakpointKind.SOFT_INT.name})
         if action == "add_irq":
-            irq = _parse_int(args.get("irq", 0xFF), field="irq")
+            irq = parse_int(args.get("irq", 0xFF), field="irq")
             bp_id = emu.breakpoints.add_irq(
                 irq,
                 enabled=enabled,
@@ -1221,7 +1223,7 @@ class QuteBeeMcpServer:
             move_mouse_relative(emu, int(args.get("dx", 0)), int(args.get("dy", 0)), render=render)
             return _text_result({"moved": [int(args.get("dx", 0)), int(args.get("dy", 0))]})
         if action == "click":
-            btn = MouseButton.LEFT if str(args.get("button", "left")).lower() == "left" else MouseButton.RIGHT
+            btn = parse_mouse_button(args.get("button", "left"))
             click_mouse(emu, btn, clicks=int(args.get("clicks", 1)), render=render)
             return _text_result({"clicked": btn.name})
         if action == "find_xy_addresses":
@@ -1247,8 +1249,8 @@ class QuteBeeMcpServer:
                 from .mouse_helper import make_ram_coord_reader
 
                 reader = make_ram_coord_reader(
-                    _parse_int(args["x_addr"], field="x_addr"),
-                    _parse_int(args["y_addr"], field="y_addr"),
+                    parse_int(args["x_addr"], field="x_addr"),
+                    parse_int(args["y_addr"], field="y_addr"),
                     width=int(args.get("width", 2)),
                 )
             else:

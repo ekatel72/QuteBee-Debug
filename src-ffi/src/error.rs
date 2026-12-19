@@ -7,12 +7,14 @@ use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").expect("empty CString"));
+    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn clear_last_error() {
     LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = CString::new("").expect("empty CString");
+        if cell.borrow().is_some() {
+            *cell.borrow_mut() = None;
+        }
     });
 }
 
@@ -21,7 +23,7 @@ pub(crate) fn set_last_error(msg: impl AsRef<str>) {
     let sanitized = msg.as_ref().replace('\0', " ");
     let cstr = CString::new(sanitized).unwrap_or_else(|_| CString::new("FFI error").unwrap());
     LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = cstr;
+        *cell.borrow_mut() = Some(cstr);
     });
 }
 
@@ -76,7 +78,7 @@ pub(crate) fn classify_anyhow_error(err: &anyhow::Error, fallback: QbStatus) -> 
 /// The returned pointer remains valid until the next `qutebee-ffi` call on the same thread.
 #[no_mangle]
 pub extern "C" fn qb_last_error_message() -> *const c_char {
-    LAST_ERROR.with(|cell| cell.borrow().as_ptr())
+    LAST_ERROR.with(|cell| cell.borrow().as_ref().map_or(c"".as_ptr(), |s| s.as_ptr()))
 }
 
 /// Clears the thread-local error message on the calling thread.
@@ -102,7 +104,12 @@ pub unsafe extern "C" fn qb_last_error_copy(
     out_len: *mut u32,
 ) -> QbStatus {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let bytes: Vec<u8> = LAST_ERROR.with(|cell| cell.borrow().as_bytes().to_vec());
+        let bytes: Vec<u8> = LAST_ERROR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default()
+        });
         let len_u32 = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
 
         if !out_len.is_null() {

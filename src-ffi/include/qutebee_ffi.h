@@ -695,6 +695,10 @@ typedef struct GdcSnapshot {
      * Analog 16-color palette entries `[index][0=G, 1=R, 2=B]` (`0..=15`).
      */
     uint8_t anapal_grb[16][3];
+    /**
+     * Explicit tail padding for 8-byte struct alignment (keeps `sizeof == 232` with no uninit bytes).
+     */
+    uint32_t _pad1;
 } GdcSnapshot;
 
 typedef struct CbusSlotSnapshot {
@@ -812,8 +816,16 @@ typedef struct SystemSnapshot {
     struct DmacSnapshot dmac;
     struct PpiSnapshot ppi;
     struct SysIoSnapshot sys_io;
+    /**
+     * Explicit alignment padding before 8-byte-aligned `gdc` (offset `692..696`).
+     */
+    uint32_t _pad_gdc;
     struct GdcSnapshot gdc;
     struct CbusSnapshot cbus;
+    /**
+     * Explicit tail padding for 8-byte alignment (offset `1180..1184`).
+     */
+    uint32_t _pad_tail;
 } SystemSnapshot;
 
 /**

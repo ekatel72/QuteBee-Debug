@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Result};
 use qutebee_core::emu_api::RtcDateTime;
+use qutebee_debug::HeadlessLoadOptions;
 use std::path::PathBuf;
 
 pub const CONFIG_FLAG_SHORT: &str = "-c";
@@ -71,48 +72,61 @@ impl CliOptions {
         let mut opts = CliOptions::default();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            if arg == CONFIG_FLAG_SHORT || arg == CONFIG_FLAG_LONG {
-                let value = next_value(&mut iter, arg)?;
-                set_config_path(&mut opts, arg, value)?;
-            } else if let Some(value) = arg.strip_prefix("--config=") {
-                set_config_path(&mut opts, CONFIG_FLAG_LONG, value)?;
-            } else if arg == AUTOSTART_FLAG_SHORT || arg == AUTOSTART_FLAG_LONG {
-                opts.autostart = true;
-            } else if arg == CONTROL_SOCKET_FLAG {
-                let value = next_value(&mut iter, arg)?;
-                set_control_socket(&mut opts, value)?;
-            } else if let Some(value) = arg.strip_prefix("--control-socket=") {
-                set_control_socket(&mut opts, value)?;
-            } else if arg == CONTROL_PORT_FLAG {
-                let value = next_value(&mut iter, arg)?;
-                set_control_port(&mut opts, value)?;
-            } else if let Some(value) = arg.strip_prefix("--control-port=") {
-                set_control_port(&mut opts, value)?;
-            } else if arg == CONTROL_TOKEN_FLAG {
-                let value = next_value(&mut iter, arg)?;
-                set_control_token(&mut opts, value)?;
-            } else if let Some(value) = arg.strip_prefix("--control-token=") {
-                set_control_token(&mut opts, value)?;
-            } else if arg == PAUSED_FLAG {
-                opts.paused = true;
-            } else if arg == DISK_READONLY_FLAG {
-                opts.disk_readonly = true;
-            } else if arg == DETERMINISTIC_RTC_FLAG {
-                let value = next_value(&mut iter, arg)?;
-                opts.deterministic_rtc = Some(parse_rtc_datetime(value)?);
-            } else if let Some(value) = arg.strip_prefix("--deterministic-rtc=") {
-                opts.deterministic_rtc = Some(parse_rtc_datetime(value)?);
-            } else if arg == SKIP_SF2_FLAG {
-                opts.skip_sf2 = true;
-            } else if arg == DISABLE_AUDIO_SYNTH_FLAG {
-                opts.disable_audio_synth = true;
-            } else if arg == ARCHIVE_CAPACITY_FLAG {
-                let value = next_value(&mut iter, arg)?;
-                opts.archive_capacity = parse_archive_capacity(value)?;
-            } else if let Some(value) = arg.strip_prefix("--archive-capacity=") {
-                opts.archive_capacity = parse_archive_capacity(value)?;
+            let (flag, inline_val) = if arg.starts_with("--") {
+                match arg.split_once('=') {
+                    Some((f, v)) => (f, Some(v)),
+                    None => (arg.as_str(), None),
+                }
             } else {
-                bail!("Unknown argument: {}\n{}", arg, USAGE);
+                (arg.as_str(), None)
+            };
+
+            match flag {
+                CONFIG_FLAG_SHORT | CONFIG_FLAG_LONG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    set_config_path(&mut opts, flag, value)?;
+                }
+                AUTOSTART_FLAG_SHORT | AUTOSTART_FLAG_LONG => {
+                    reject_inline_value(arg, inline_val)?;
+                    opts.autostart = true;
+                }
+                CONTROL_SOCKET_FLAG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    set_control_socket(&mut opts, value)?;
+                }
+                CONTROL_PORT_FLAG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    set_control_port(&mut opts, value)?;
+                }
+                CONTROL_TOKEN_FLAG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    set_control_token(&mut opts, value)?;
+                }
+                PAUSED_FLAG => {
+                    reject_inline_value(arg, inline_val)?;
+                    opts.paused = true;
+                }
+                DISK_READONLY_FLAG => {
+                    reject_inline_value(arg, inline_val)?;
+                    opts.disk_readonly = true;
+                }
+                DETERMINISTIC_RTC_FLAG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    opts.deterministic_rtc = Some(parse_rtc_datetime(value)?);
+                }
+                SKIP_SF2_FLAG => {
+                    reject_inline_value(arg, inline_val)?;
+                    opts.skip_sf2 = true;
+                }
+                DISABLE_AUDIO_SYNTH_FLAG => {
+                    reject_inline_value(arg, inline_val)?;
+                    opts.disable_audio_synth = true;
+                }
+                ARCHIVE_CAPACITY_FLAG => {
+                    let value = take_value(flag, inline_val, &mut iter)?;
+                    opts.archive_capacity = parse_archive_capacity(value)?;
+                }
+                _ => bail!("Unknown argument: {}\n{}", arg, USAGE),
             }
         }
         // Enabling IPC remote control implies skipping the launcher UI.
@@ -121,6 +135,17 @@ impl CliOptions {
         }
         Ok(opts)
     }
+
+    /// Converts CLI override flags into `HeadlessLoadOptions` for `materialize_machine_config`.
+    pub fn to_load_options(&self) -> HeadlessLoadOptions {
+        HeadlessLoadOptions {
+            deterministic_rtc: self.deterministic_rtc,
+            disk_readonly: self.disk_readonly,
+            fdd_force_write_protect: false,
+            skip_sf2: self.skip_sf2,
+            disable_audio_synth: self.disable_audio_synth,
+        }
+    }
 }
 
 fn next_value<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str> {
@@ -128,6 +153,24 @@ fn next_value<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result
         Some(v) => Ok(v.as_str()),
         None => bail!("Missing value after {}\n{}", flag, USAGE),
     }
+}
+
+fn take_value<'a>(
+    flag: &str,
+    inline_val: Option<&'a str>,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str> {
+    match inline_val {
+        Some(v) => Ok(v),
+        None => next_value(iter, flag),
+    }
+}
+
+fn reject_inline_value(arg: &str, inline_val: Option<&str>) -> Result<()> {
+    if inline_val.is_some() {
+        bail!("Unexpected value for flag: {}\n{}", arg, USAGE);
+    }
+    Ok(())
 }
 
 fn set_config_path(opts: &mut CliOptions, flag: &str, value: &str) -> Result<()> {

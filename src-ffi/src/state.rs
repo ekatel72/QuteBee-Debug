@@ -364,16 +364,20 @@ pub unsafe extern "C" fn qb_disassemble(
                 "handle must not be NULL".to_string(),
             ));
         }
+        let count_usize = count as usize;
+        if count_usize > qutebee_debug::disasm::MAX_DISASM_COUNT {
+            return Err((
+                QbStatus::QB_ERR_INVALID_ARG,
+                format!(
+                    "disassemble count {count_usize} exceeds max {}",
+                    qutebee_debug::disasm::MAX_DISASM_COUNT
+                ),
+            ));
+        }
         // SAFETY: caller promised shared read access to valid `QbSession`.
         let session = unsafe { &(*handle).inner };
-        let lines = session.disassemble(seg, off, count as usize);
-        let mut text = String::with_capacity(lines.len() * 32);
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                text.push('\n');
-            }
-            text.push_str(&line.format_tsv_line());
-        }
+        let lines = session.disassemble(seg, off, count_usize);
+        let text = qutebee_debug::disasm::format_disasm_tsv(&lines);
         unsafe { copy_utf8_to_c_buf(&text, dst_buf, dst_cap, out_len) }
     })
 }
