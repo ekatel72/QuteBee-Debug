@@ -937,7 +937,7 @@ mod tests {
         let mut egc = Pc98Egc::new();
         let mut gram = make_gram();
 
-        // Source at 0x0000..0x0002: B=0xF000 (first 4 pixels on), R=0x0FF0, G=0xAA55, E=0x00FF
+        // Source at 0x0000..0x0002: B=[0xF0, 0x00] (first 4 pixels on), R=[0x0F, 0xF0]
         // In PC-98 VRAM, byte 0 holds x=0..7 (MSB=x0), byte 1 holds x=8..15 (MSB=x8).
         gram[0][0][0] = 0xF0;
         gram[0][0][1] = 0x00;

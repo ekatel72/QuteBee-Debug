@@ -1061,7 +1061,7 @@ impl KeyMapConfig {
     }
 
     /// Loads a standalone `.toml` keymap file.
-    /// Keys omitted from `[bindings]` are treated as unassigned when `[bindings]` is present.
+    /// Keys omitted from `[bindings]` are treated as unassigned.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read keymap file: {}", path.display()))?;

@@ -472,7 +472,7 @@ impl Pc98Sasi {
             self.blocks = self.blocks.saturating_sub(1);
             if self.blocks == 0 {
                 self.set_stat(0x00);
-                // Stop DMA immediately while delayed IRQ transitions to Stat
+                // Transition to Stat immediately to stop DMA; delayed IRQ later asserts INT
                 self.datsize = 0;
                 self.phase = SasiPhase::Stat;
             } else {

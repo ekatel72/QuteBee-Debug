@@ -51,7 +51,7 @@ IPC_VERSION = 1
 IPC_HEADER_STRUCT = struct.Struct("<4sHHiI")
 IPC_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 
-# --- Wire opcodes (1:1 with `src-debug/src/ipc_protocol.rs`) ---
+# --- Wire opcodes (1:1 with `src-debug/src/ipc_protocol/mod.rs`) ---
 OP_HELLO = 0x0001
 OP_PING = 0x0002
 OP_SHUTDOWN = 0x0003

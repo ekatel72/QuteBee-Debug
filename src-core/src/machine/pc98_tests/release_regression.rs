@@ -276,7 +276,7 @@ fn pc98_p25_bus_mouse_deterministic_input_via_emu_core() {
 
 #[test]
 fn pc98_p25_diagnostic_capture_profile_and_instant_snapshot() {
-    // F800:0000: IN AL, 31h; OUT 5Fh, AL; JMP -5
+    // F800:0000: IN AL, 31h; OUT 5Fh, AL; JMP -6
     let code = [0xE4, 0x31, 0xE6, 0x5F, 0xEB, 0xFA];
     let mut core = make_p22_emu_core(&code, true);
 

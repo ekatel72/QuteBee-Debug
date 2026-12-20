@@ -8,7 +8,7 @@ pub const PC98_CLOCK_MAX_MHZ: f64 = 100.0;
 pub const PC98_DEFAULT_FREQUENCY: u64 = 10_000_000;
 pub const PC98_FB_WIDTH: u32 = 640;
 pub const PC98_FB_HEIGHT: u32 = 400;
-/// Standard PC-9801 24.83kHz mode vertical refresh rate (2,631,575 Hz / 106 / 440 ≈ 56.4229 Hz).
+/// Standard PC-9801 24.83kHz mode vertical refresh rate (2,631,575 Hz / 106 / 440 ≈ 56.4231 Hz).
 pub const PC98_VSYNC_HZ_24K: f64 = 2_631_575.0 / (106.0 * 440.0);
 /// Standard PC-9801 15.98kHz mode vertical refresh rate (1,789,772.5 Hz / 112 / 260 ≈ 61.4620 Hz).
 pub const PC98_VSYNC_HZ_15K: f64 = 1_789_772.5 / (112.0 * 260.0);

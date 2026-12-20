@@ -3075,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-core"
-version = "2026.12.18"
+version = "2026.12.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3087,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-debug"
-version = "2026.12.18"
+version = "2026.12.20"
 dependencies = [
  "anyhow",
  "iced-x86",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-ffi"
-version = "2026.12.18"
+version = "2026.12.20"
 dependencies = [
  "anyhow",
  "qutebee-core",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "qutebee-gui"
-version = "2026.12.18"
+version = "2026.12.20"
 dependencies = [
  "anyhow",
  "chrono",

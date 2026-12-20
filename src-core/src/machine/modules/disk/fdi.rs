@@ -95,7 +95,7 @@ enum ImageFormat {
         sector_size: usize,
         n: u8,
     },
-    /// Generic track/sector indexed format used by D88, NFD (R0/R1), sparse/HDB DCU, and HDB raw.
+    /// Generic track/sector indexed format used by D88, NFD (R0/R1), VFD (FDD), FIX, sparse/HDB DCU, and HDB raw.
     IndexedTracks {
         tracks: Vec<Vec<TrackSectorEntry>>, // len = MAX_TRACKS (164)
         double_step_2d: bool,

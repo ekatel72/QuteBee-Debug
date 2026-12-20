@@ -2148,7 +2148,7 @@ mod tests {
         assert!(pl > 1000, "Expected strong left FM output, got {pl}");
         assert_eq!(pr, 0, "Expected zero right output when panned L only");
 
-        // Switch pan to RIGHT only and verify signal moves to R (skip 1-sample resampler tail)
+        // Switch pan to RIGHT only and verify signal moves to R (skip 2-frame resampler tail)
         opna.write_register(0xB4, 0x40, 10_000_000);
         let mut buf2 = vec![0i32; 512 * 2];
         opna.mix_pcm(&mut buf2, 512);

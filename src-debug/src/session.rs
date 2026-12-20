@@ -225,10 +225,10 @@ impl DebugSession {
         self.core.flush_to_disk().map_err(|e| anyhow!(e))
     }
 
-    // --- Execution (4-tier static-dispatch observer optimization) ---
+    // --- Execution (5-tier static-dispatch observer optimization) ---
 
     /// Executes 1 video frame consuming caller-provided real-time input events (`EmuInputEvent`),
-    /// using the active 4-tier static-dispatch observer. Used by GUI `FreeRun` mode.
+    /// using the active 5-tier static-dispatch observer. Used by GUI `FreeRun` mode.
     pub fn run_frame_with_events(
         &mut self,
         input_events: &mut VecDeque<EmuInputEvent>,

@@ -92,7 +92,7 @@ fn pc98_p9_sound86_id_rom_opna_fm_ssg_and_timer_irq12() {
     m.data_bus.write_port_u8(0x0188, 0x0E);
     assert_eq!(m.data_bus.read_port_u8(0x018A), 0xFF);
 
-    // 3. Play FM Ch0 (Left only) + SSG ChA (Centered) and verify stereo audio output
+    // 3. Play FM Ch0 (Left only) and verify stereo panning output
     let write_opna_lo = |bus: &mut crate::machine::data_bus::DataBus, reg: u8, val: u8| {
         bus.write_port_u8(0x0188, reg);
         bus.write_port_u8(0x018A, val);

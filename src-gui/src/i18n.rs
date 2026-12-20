@@ -545,9 +545,9 @@ pub const TEXTS_ENG: Texts = Texts {
     // --- Main Viewport & Status Bar ---
     waiting_video_signal: "Waiting for video signal...",
     title_settings_suffix: "Settings",
-    title_mouse_captured: "mouse: captured (Ctrl+Alt / middle-click releases)",
+    title_mouse_captured: "mouse: captured (Ctrl+Alt+Click / middle-click releases)",
     title_mouse_free: "mouse: free (click screen to capture)",
-    status_mouse_captured: "Mouse Captured (Ctrl+Alt or Middle Click to release)",
+    status_mouse_captured: "Mouse Captured (Ctrl+Alt+Click or Middle Click to release)",
     status_mouse_free: "Click screen to capture mouse",
     drive_state_idle: "Idle",
     drive_state_empty: "Empty",
@@ -890,9 +890,9 @@ pub const TEXTS_JPN: Texts = Texts {
     // --- Main Viewport & Status Bar ---
     waiting_video_signal: "映像信号を待機中...",
     title_settings_suffix: "設定",
-    title_mouse_captured: "マウス: キャプチャ中 (Ctrl+Alt / 中クリックで解除)",
+    title_mouse_captured: "マウス: キャプチャ中 (Ctrl+Alt+クリック / 中クリックで解除)",
     title_mouse_free: "マウス: 解放 (画面クリックでキャプチャ)",
-    status_mouse_captured: "マウスキャプチャ中 (Ctrl+Alt または中クリックで解除)",
+    status_mouse_captured: "マウスキャプチャ中 (Ctrl+Alt+クリック または中クリックで解除)",
     status_mouse_free: "画面をクリックしてマウスをキャプチャ",
     drive_state_idle: "待機中",
     drive_state_empty: "空",

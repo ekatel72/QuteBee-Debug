@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Blank raw PC-9801 disk image (`*.img`) creator for FDD (2HD/2DD) and SASI HDD (5MB..=40MB).
+// Blank raw PC-9801 disk image (`*.img`) creator for FDD (2HD/2DD), SASI HDD (5MB..=40MB), and IDE HDD (64MB..=1GB).
 
 use crate::types::generate_temp_path_in;
 use anyhow::{Context, Result};

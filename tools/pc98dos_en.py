@@ -400,7 +400,7 @@ class Volume:
         self.f.seek(self.base + start * self.bytes_per_sector)
         self.f.write(data)
 
-    def _read_fat(self) -> bytes:
+    def _read_fat(self) -> bytearray:
         # read only the first FAT (mutable: updated on cluster allocation)
         self.f.seek(self.base + self.first_fat_sector * self.bytes_per_sector)
         return bytearray(self.f.read(self.sectors_per_fat * self.bytes_per_sector))
@@ -793,7 +793,7 @@ class Volume:
 
         return writer2
 
-    # -- deleting (used internally when overwriting) -------------------------
+    # -- deleting ------------------------------------------------------------
 
     def delete(self, guest_path: str) -> None:
         e = self.resolve(guest_path)
@@ -878,8 +878,8 @@ def open_image(path: str) -> tuple[object, Container, int, list[VolumeInfo], lis
     except Exception:
         parts = []
 
-    # candidate volume offsets: partition-table CHS (both endiannesses) and
-    # every cylinder start; verified by BPB validation.
+    # candidate volume offsets: partition-table CHS and every cylinder start;
+    # verified by BPB validation.
     candidates: list[int] = []
     for e in parts:
         if not e.used:

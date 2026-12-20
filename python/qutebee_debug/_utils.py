@@ -41,7 +41,7 @@ def phys_to_seg_off(phys_addr: int) -> tuple[int, int]:
 
 
 def parse_int(value: Any, *, default_base: int = 0, field: str = "value") -> int:
-    """Parses an integer from `int` or decimal/`0x`/`0x..h` hex string."""
+    """Parses an integer from `int` or decimal/`0x`/`..h` hex string."""
     if isinstance(value, bool):
         raise ValueError(f"{field} must be an integer, not bool")
     if isinstance(value, int):

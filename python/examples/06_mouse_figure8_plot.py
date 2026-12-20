@@ -57,6 +57,8 @@ PROXIMITY_RADIUS_PX = 12.0
 DEFAULT_MIN_SPEED = 12.0
 MAX_MOVE_SPEED = 20.0
 MOVE_INTERVAL_FRAMES = 3
+DEFAULT_AMP_X = 90.0
+DEFAULT_AMP_Y = 170.0
 
 
 class _FreeRunSessionProxy:
@@ -384,8 +386,8 @@ def run_figure8_demo(
     program: str = "MDEMO",
     min_speed: float = DEFAULT_MIN_SPEED,
     max_speed: float = MAX_MOVE_SPEED,
-    amp_x: float = 115.0,
-    amp_y: float = 148.0,
+    amp_x: float = DEFAULT_AMP_X,
+    amp_y: float = DEFAULT_AMP_Y,
     use_gui: bool = True,
     wait_after_seconds: float = 5.0,
     save_screenshot: Path | None = None,
@@ -654,14 +656,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--amp-x",
         type=float,
-        default=90.0,
-        help="Horizontal half-width of the figure-8 in pixels (default: 115.0)",
+        default=DEFAULT_AMP_X,
+        help=f"Horizontal half-width of the figure-8 in pixels (default: {DEFAULT_AMP_X:g})",
     )
     parser.add_argument(
         "--amp-y",
         type=float,
-        default=170.0,
-        help="Vertical half-height of the figure-8 in pixels (default: 148.0)",
+        default=DEFAULT_AMP_Y,
+        help=f"Vertical half-height of the figure-8 in pixels (default: {DEFAULT_AMP_Y:g})",
     )
     parser.add_argument(
         "--wait-after",

@@ -116,7 +116,7 @@ class TestD6GdbRsp(unittest.TestCase):
                         self.assertEqual(_send_rsp(cli, "M610,2:cdab", no_ack=True), "OK")
                         self.assertEqual(_send_rsp(cli, "m610,2", no_ack=True), "cdab")
 
-                        # Custom `monitor regs` & `monitor disasm 2`
+                        # Custom `monitor regs`
                         mon_hex = _send_rsp(cli, "qRcmd," + b"regs".hex(), no_ack=True)
                         mon_text = bytes.fromhex(mon_hex).decode("utf-8")
                         self.assertIn("AX=1234", mon_text)

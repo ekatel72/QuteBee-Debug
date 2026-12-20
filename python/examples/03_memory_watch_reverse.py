@@ -27,7 +27,6 @@ from qutebee_debug import (
     StopReason,
     TraceFlags,
     find_mouse_xy_addresses,
-    move_mouse_relative,
     trace_mouse_port_readers,
 )
 
@@ -208,8 +207,6 @@ def reverse_mouse_writer(
 
     watch_start = min(top.x_addr, top.y_addr)
     watch_end = max(top.x_addr, top.y_addr) + top.width - 1
-    # Small nudge ensures the guest mouse handler writes fresh coordinates
-    move_mouse_relative(emu, 0, 0, settle_frames=1)
     return watch_memory_writers(
         emu,
         watch_start,

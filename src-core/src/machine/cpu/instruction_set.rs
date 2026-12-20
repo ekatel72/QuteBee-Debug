@@ -911,8 +911,8 @@ impl Cpu {
             _ => return,
         }
         // Keep the 6-byte prefetch queue intact across REP iterations on both NEC V30
-        // and Intel 80286; execute_cpu resumes directly via RepResumeState without
-        // re-fetching prefix/opcode bytes from the queue.
+        // and Intel 80286; Machine::fetch_next_opcode resumes directly via RepResumeState
+        // without re-fetching prefix/opcode bytes from the queue.
         // Also rewind `self.ip = self.first_ip` (without flushing prefetch) so that
         // architectural IP between iterations points at the first prefix byte.
         self.rep_resume = Some(RepResumeState {

@@ -23,7 +23,7 @@ pub enum StopReason {
     ObserverBreak(u32),
     /// CPU is in `HLT` state (returned by `step_instruction`, or when `RunOptions::stop_on_halt` is set).
     CpuHalted,
-    /// CPU software/port reset (`OUT 0xF0` or triple fault) occurred when `RunOptions::stop_on_cpu_reset` is set.
+    /// CPU software/port reset (`OUT 0xF0`) occurred when `RunOptions::stop_on_cpu_reset` is set.
     CpuReset,
 }
 

@@ -418,7 +418,7 @@ mod tests {
         dma.init();
         dma.set_1mb_boundary(false);
 
-        // Configure ch0 at 0x02_FFFF, count=3 bytes
+        // Configure ch0 at 0x02_FFFF, 4 bytes (count=3)
         dma.write_page(0x27, 0x02);
         dma.write_port(0x19, 0x00);
         dma.write_port(0x01, 0xFF);

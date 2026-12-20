@@ -21,7 +21,7 @@ enum DiskMediaCategory {
 pub enum PostCreateMount {
     None,
     Fdd(usize), // 0 = FDD1 (A:), 1 = FDD2 (B:)
-    Hdd(usize), // 0 = HDD1 (SASI #0), 1 = HDD2 (SASI #1)
+    Hdd(usize), // 0 = HDD1 (#0), 1 = HDD2 (#1)
 }
 
 #[derive(Debug, Clone)]

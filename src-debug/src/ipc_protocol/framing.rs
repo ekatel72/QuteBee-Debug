@@ -137,8 +137,9 @@ impl<'a> PayloadReader<'a> {
     }
 }
 
-/// Control state payload returned by `OP_GET_CONTROL_STATE` / `OP_PAUSE` / `OP_RESUME` /
-/// `OP_WAIT_FOR_PAUSE` (32 bytes little-endian).
+/// Control state payload returned directly by `OP_PING` / `OP_GET_CONTROL_STATE` /
+/// `OP_PAUSE` / `OP_RESUME` (32 bytes little-endian), and appended after a 1-byte `reached`
+/// flag in `OP_WAIT_FOR_PAUSE` (33 bytes total).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IpcControlState {
     pub mode: u8,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// PC-9801 uPD7220 GDC (Master text + Slave graphics skeleton), Mode FF1/FF2,
+// PC-9801 uPD7220 GDC (Master text + Slave graphics), Mode FF1/FF2,
 // and Digital/Analog Palette emulation.
 // Behavior referenced from NP2 (`io/gdc.c`, `io/gdc_cmd.tbl`, `vram/palettes.c`).
 

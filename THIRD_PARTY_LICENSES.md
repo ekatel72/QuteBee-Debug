@@ -77,3 +77,36 @@ PC-9801 hardware register behaviors, I/O maps, and timings were researched and v
 
 By default, QuteBee-Debug discovers standard OS Japanese/CJK fonts at runtime and does **not** ship font binaries in this repository.
 If a downstream packager bundles a CJK font under `assets/fonts/` (e.g., **Noto Sans JP** under `OFL-1.1`, **M+ 1p** under `OFL-1.1`, or **IPAexGothic** under the `IPA Font License Agreement v1.0`), include the corresponding font license notice alongside the redistributed package.
+
+---
+
+## 6. Third-Party DOS Software in Example Disk Images
+
+The sample floppy disk images under `python/examples/` (`mouse_test.img` and `mimpi.img`) contain third-party MS-DOS software and binaries used exclusively for running the example scripts. **These third-party DOS binaries and libraries are NOT licensed under `GPL-2.0-or-later`**; each remains copyrighted by its original author(s) and subject to its original distribution terms (including non-commercial / free-of-charge restrictions).
+
+### 6.1. LSI C-86 Ver 3.30 試食版 (Trial Edition)
+
+- **Author / Copyright**: エル・エス・アイ ジャパン株式会社 (LSI Japan Co., Ltd.)
+- **Reference**: <https://www.vector.co.jp/soft/maker/lsi/se001169.html>
+- **Usage**: Used to compile and link the MS-DOS sample executables (`MDEMO.EXE`, `GTEST.EXE`) stored in `python/examples/mouse_test.img` (the compiler itself is not bundled).
+- **Terms Note**: Executables built with LSI C-86 試食版 are restricted to non-commercial / freeware use under the original license terms.
+
+### 6.2. 共同製作 Graphic Library (Kyodo Seisaku Graphic Library)
+
+- **Authors / Copyright**: Priss, Misick, けむ (Kem), 謎の二面相 (Riddle ][)
+- **Reference**: <https://www.vector.co.jp/soft/dos/prog/se008423.html>
+- **Included In**: `python/examples/mouse_test.img` (`/GLIB100/*`, linked into `MDEMO.EXE` and `GTEST.EXE`)
+- **Terms Note** (per `/GLIB100/COPYRIGH.DOC` inside the image):
+  - Free to distribute, reprint, use, and modify without author permission provided that the copyright notice (`COPYRIGH.DOC`) is retained and no fee is charged for distribution.
+  - Any published program linked with this library must explicitly state in its documentation that it uses this library, and must not require payment for distribution.
+  - Provided as-is without warranty.
+
+### 6.3. MIMPI (Ver 3.8)
+
+- **Author / Copyright**: ［斎　藤］ (Saito; original creator: おんちゅう)
+- **Reference**: <https://www.vector.co.jp/soft/dos/art/se003886.html>
+- **Included In**: `python/examples/mimpi.img` (`/MIMPI/MIMPIV3.EXE`, `/MIMPI/MIMPIV38.DOC`, `/MIMPI/V38.DOC`)
+- **Terms Note** (per `/MIMPI/MIMPIV38.DOC` and `/MIMPI/V38.DOC` inside the image):
+  - Free to redistribute so long as no money changes hands (non-commercial / free-of-charge only; prior contact required for magazines, books, or commercial products).
+  - File contents and filenames must not be modified; original authors requested redistribution in original archive form as a rule.
+  - Provided as-is without warranty.

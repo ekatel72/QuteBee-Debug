@@ -76,7 +76,8 @@ pub enum MouseInputMode {
     #[default]
     #[serde(rename = "auto", alias = "Auto")]
     Auto,
-    /// Always uses Raw Input (`pointer.motion()`) without anomaly suppression.
+    /// Prefers Raw Input (`pointer.motion()`) without anomaly suppression
+    /// (falls back to `pointer.delta()` when raw motion is zero).
     #[serde(rename = "raw", alias = "Raw")]
     Raw,
     /// RDP / VM compatibility mode: ignores Raw Input, uses window pointer coordinate deltas

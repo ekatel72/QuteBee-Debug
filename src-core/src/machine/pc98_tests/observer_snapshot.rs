@@ -263,7 +263,7 @@ fn p22_observer_dma_transfer_hook() {
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
 
-    // Mount a minimal 1.2MB (2HD) floppy with known sector 0 signature
+    // Mount a minimal 1.25MB (2HD) floppy with known sector 0 signature
     let mut fdd = vec![0u8; 1_261_568];
     fdd[0] = 0xDE;
     fdd[1] = 0xAD;

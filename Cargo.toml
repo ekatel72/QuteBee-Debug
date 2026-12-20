@@ -3,7 +3,7 @@ members = ["src-core", "src-debug", "src-ffi", "src-gui"]
 resolver = "2"
 
 [workspace.package]
-version = "2026.12.18"
+version = "2026.12.20"
 edition = "2021"
 license = "GPL-2.0-or-later"
 

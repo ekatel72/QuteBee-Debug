@@ -91,8 +91,9 @@ pub extern "C" fn qb_clear_last_error() {
 ///
 /// - If `out_len` is non-NULL, writes the UTF-8 byte length excluding the trailing NUL.
 /// - If `dst` is NULL and `dst_cap == 0`, acts as a length query and returns `QB_OK` (requires non-NULL `out_len`).
-/// - If `dst_cap < len + 1`, writes the required byte length to `out_len` (if non-NULL) and returns
-///   `QB_ERR_BUFFER_TOO_SMALL` without clearing the stored error message.
+/// - If `dst_cap < len + 1`, writes `len` (UTF-8 byte length excluding the trailing NUL; allocate
+///   at least `len + 1` bytes) to `out_len` (if non-NULL) and returns `QB_ERR_BUFFER_TOO_SMALL`
+///   without clearing the stored error message.
 ///
 /// # Safety
 /// - If `dst` is non-NULL, it must point to writable memory of at least `dst_cap` bytes.

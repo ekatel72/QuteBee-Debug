@@ -105,7 +105,7 @@ language = "eng"
     let mut session = DebugSession::from_config(&cfg_path, opts).expect("from_config");
     assert!(session.is_disk_readonly());
 
-    // Execute 60 frames deterministically (59 fast + 1 captured)
+    // Execute 60 frames deterministically (all frames captured while FrameArchive is active)
     let capture = FrameCaptureOptions {
         include_snapshot: true,
         include_text_utf8: true,

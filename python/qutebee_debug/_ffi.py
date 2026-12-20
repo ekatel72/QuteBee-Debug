@@ -424,7 +424,7 @@ class FfiBinding:
         )
 
     def copy_framebuffer_rgba(self, handle: ctypes.c_void_p) -> tuple[bytearray, int, int]:
-        # Fast path: allocate standard 640x400x4 buffer for single FFI call.
+        # Query current rendered framebuffer dimensions, then copy RGBA pixels.
         _, w, h, _ = self.borrow_framebuffer(handle)
         if w == 0 or h == 0:
             from .errors import QuteBeeInvalidStateError
