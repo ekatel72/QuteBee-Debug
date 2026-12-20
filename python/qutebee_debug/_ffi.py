@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 from ._snapshot_ctypes import (
     CCpuRegPatch,
@@ -148,6 +149,103 @@ def find_ffi_library(explicit_path: str | Path | None = None) -> Path:
     )
 
 
+_VOID_P = ctypes.c_void_p
+_CHAR_P = ctypes.c_char_p
+_U8 = ctypes.c_uint8
+_U16 = ctypes.c_uint16
+_U32 = ctypes.c_uint32
+_I32 = ctypes.c_int32
+_U64 = ctypes.c_uint64
+_SIZE = ctypes.c_size_t
+_P_U8 = ctypes.POINTER(ctypes.c_uint8)
+_P_U32 = ctypes.POINTER(ctypes.c_uint32)
+_P_SIZE = ctypes.POINTER(ctypes.c_size_t)
+_P_VOID_P = ctypes.POINTER(ctypes.c_void_p)
+_PP_U32 = ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32))
+_PP_F32 = ctypes.POINTER(ctypes.POINTER(ctypes.c_float))
+
+# Declarative C ABI signature table: (symbol_name, argtypes, restype)
+_FFI_SIGNATURES: tuple[tuple[str, list[Any], Any], ...] = (
+    # ABI & layout queries
+    ("qb_abi_version", [], _U32),
+    ("qb_snapshot_abi_version", [], _U32),
+    ("qb_session_options_struct_size", [], _SIZE),
+    ("qb_frame_meta_struct_size", [], _SIZE),
+    ("qb_snapshot_struct_size", [], _SIZE),
+    ("qb_cpu_reg_patch_struct_size", [], _SIZE),
+    ("qb_run_result_struct_size", [], _SIZE),
+    ("qb_bp_spec_struct_size", [], _SIZE),
+    ("qb_bp_info_struct_size", [], _SIZE),
+    # Error inspection
+    ("qb_last_error_message", [], _CHAR_P),
+    ("qb_clear_last_error", [], None),
+    ("qb_last_error_copy", [_P_U8, _U32, _P_U32], _I32),
+    # Lifecycle
+    ("qb_session_options_default", [ctypes.POINTER(CQbSessionOptions)], _I32),
+    ("qb_session_create_from_config", [_CHAR_P, ctypes.POINTER(CQbSessionOptions), _P_VOID_P], _I32),
+    ("qb_session_reset", [_VOID_P, _U32], _I32),
+    ("qb_session_reload_clean", [_VOID_P], _I32),
+    ("qb_session_destroy", [_VOID_P], None),
+    # Frame execution
+    ("qb_step_frame", [_VOID_P, _U32, ctypes.POINTER(CQbFrameMeta)], _I32),
+    ("qb_step_frames", [_VOID_P, _U32, _U32, ctypes.POINTER(CQbFrameMeta)], _I32),
+    # D3: Input
+    ("qb_push_key", [_VOID_P, _U8, _U8, _U64], _I32),
+    ("qb_push_mouse_move", [_VOID_P, _I32, _I32], _I32),
+    ("qb_push_mouse_button", [_VOID_P, _U8, _U8], _I32),
+    ("qb_clear_pending_inputs", [_VOID_P], _I32),
+    # D3: Floppy Disk
+    ("qb_insert_floppy_file", [_VOID_P, _U32, _CHAR_P, _U8], _I32),
+    ("qb_insert_floppy_bytes", [_VOID_P, _U32, _P_U8, _SIZE, _U8], _I32),
+    ("qb_eject_floppy", [_VOID_P, _U32], _I32),
+    ("qb_set_floppy_write_protected", [_VOID_P, _U32, _U8], _I32),
+    # D3: Zero-copy outputs & text
+    ("qb_borrow_framebuffer", [_VOID_P, _PP_U32, _P_U32, _P_U32, _P_U32], _I32),
+    ("qb_copy_framebuffer_rgba", [_VOID_P, _P_U8, _SIZE, _P_SIZE], _I32),
+    ("qb_borrow_audio_f32", [_VOID_P, _PP_F32, _P_U32, _P_U32], _I32),
+    ("qb_read_text_screen_utf8", [_VOID_P, _U8, _P_U8, _U32, _P_U32], _I32),
+    # D3: FrameArchive
+    ("qb_archive_configure", [_VOID_P, _U32], _I32),
+    ("qb_archive_clear", [_VOID_P], _I32),
+    ("qb_archive_len", [_VOID_P, _P_U32, _P_U32], _I32),
+    ("qb_archive_get_meta", [_VOID_P, _U32, ctypes.POINTER(CQbFrameMeta)], _I32),
+    ("qb_archive_borrow_framebuffer", [_VOID_P, _U32, _PP_U32, _P_U32, _P_U32, _P_U32], _I32),
+    ("qb_archive_borrow_audio_f32", [_VOID_P, _U32, _PP_F32, _P_U32, _P_U32], _I32),
+    ("qb_archive_read_text_utf8", [_VOID_P, _U32, _P_U8, _U32, _P_U32], _I32),
+    ("qb_archive_export_dir", [_VOID_P, _CHAR_P], _I32),
+    # D4: Fine-grained execution
+    ("qb_step_instruction", [_VOID_P, ctypes.POINTER(CQbRunResult)], _I32),
+    ("qb_step_over", [_VOID_P, _U64, ctypes.POINTER(CQbRunResult)], _I32),
+    ("qb_run_cycles", [_VOID_P, _U64, _U32, ctypes.POINTER(CQbRunResult)], _I32),
+    ("qb_run_until_break", [_VOID_P, _U32, _U32, ctypes.POINTER(CQbRunResult)], _I32),
+    # D4: State inspection, mutation, search & disassembly
+    ("qb_snapshot", [_VOID_P, ctypes.POINTER(CSystemSnapshot)], _I32),
+    ("qb_set_cpu_regs", [_VOID_P, ctypes.POINTER(CCpuRegPatch)], _I32),
+    ("qb_peek_phys", [_VOID_P, _U32, _P_U8, _SIZE], _I32),
+    ("qb_poke_phys", [_VOID_P, _U32, _P_U8, _SIZE], _I32),
+    ("qb_peek_seg_off", [_VOID_P, _U16, _U16, _P_U8, _SIZE], _I32),
+    ("qb_poke_seg_off", [_VOID_P, _U16, _U16, _P_U8, _SIZE], _I32),
+    ("qb_read_tvram", [_VOID_P, _P_U8], _I32),
+    ("qb_read_gram_plane", [_VOID_P, _U32, _U32, _P_U8], _I32),
+    ("qb_search_memory", [_VOID_P, _U32, _U32, _P_U8, _P_U8, _SIZE, _P_U32, _SIZE, _P_SIZE], _I32),
+    ("qb_disassemble", [_VOID_P, _U16, _U16, _U32, _P_U8, _U32, _P_U32], _I32),
+    # D4: Breakpoints & watchpoints
+    ("qb_bp_add", [_VOID_P, ctypes.POINTER(CQbBreakpointSpec), _P_U32], _I32),
+    ("qb_bp_remove", [_VOID_P, _U32], _I32),
+    ("qb_bp_set_enabled", [_VOID_P, _U32, _U8], _I32),
+    ("qb_bp_clear_all", [_VOID_P], _I32),
+    ("qb_bp_list", [_VOID_P, ctypes.POINTER(CQbBreakpointInfo), _U32, _P_U32], _I32),
+    # D4: Ring-buffer trace
+    ("qb_trace_configure", [_VOID_P, _U32, _U32], _I32),
+    ("qb_trace_clear", [_VOID_P], _I32),
+    ("qb_trace_stats", [_VOID_P, ctypes.POINTER(CQbTraceStats)], _I32),
+    ("qb_drain_trace_exec", [_VOID_P, ctypes.POINTER(CQbTraceExecEntry), _U32, _P_U32], _I32),
+    ("qb_drain_trace_io", [_VOID_P, ctypes.POINTER(CQbTraceIoEntry), _U32, _P_U32], _I32),
+    ("qb_drain_trace_int", [_VOID_P, ctypes.POINTER(CQbTraceIntEntry), _U32, _P_U32], _I32),
+    ("qb_drain_trace_dma", [_VOID_P, ctypes.POINTER(CQbTraceDmaEntry), _U32, _P_U32], _I32),
+)
+
+
 class FfiBinding:
     """Low-level `ctypes` wrapper around `qutebee-ffi` with ABI validation."""
 
@@ -159,388 +257,10 @@ class FfiBinding:
 
     def _configure_signatures(self) -> None:
         lib = self._lib
-
-        # ABI & layout queries
-        lib.qb_abi_version.argtypes = []
-        lib.qb_abi_version.restype = ctypes.c_uint32
-
-        lib.qb_snapshot_abi_version.argtypes = []
-        lib.qb_snapshot_abi_version.restype = ctypes.c_uint32
-
-        lib.qb_session_options_struct_size.argtypes = []
-        lib.qb_session_options_struct_size.restype = ctypes.c_size_t
-
-        lib.qb_frame_meta_struct_size.argtypes = []
-        lib.qb_frame_meta_struct_size.restype = ctypes.c_size_t
-
-        lib.qb_snapshot_struct_size.argtypes = []
-        lib.qb_snapshot_struct_size.restype = ctypes.c_size_t
-
-        # Error inspection
-        lib.qb_last_error_message.argtypes = []
-        lib.qb_last_error_message.restype = ctypes.c_char_p
-
-        lib.qb_clear_last_error.argtypes = []
-        lib.qb_clear_last_error.restype = None
-
-        lib.qb_last_error_copy.argtypes = [
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_last_error_copy.restype = ctypes.c_int32
-
-        # Lifecycle
-        lib.qb_session_options_default.argtypes = [ctypes.POINTER(CQbSessionOptions)]
-        lib.qb_session_options_default.restype = ctypes.c_int32
-
-        lib.qb_session_create_from_config.argtypes = [
-            ctypes.c_char_p,
-            ctypes.POINTER(CQbSessionOptions),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        lib.qb_session_create_from_config.restype = ctypes.c_int32
-
-        lib.qb_session_reset.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.qb_session_reset.restype = ctypes.c_int32
-
-        lib.qb_session_reload_clean.argtypes = [ctypes.c_void_p]
-        lib.qb_session_reload_clean.restype = ctypes.c_int32
-
-        lib.qb_session_destroy.argtypes = [ctypes.c_void_p]
-        lib.qb_session_destroy.restype = None
-
-        # Execution
-        lib.qb_step_frame.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(CQbFrameMeta),
-        ]
-        lib.qb_step_frame.restype = ctypes.c_int32
-
-        lib.qb_step_frames.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(CQbFrameMeta),
-        ]
-        lib.qb_step_frames.restype = ctypes.c_int32
-
-        # D3: Input
-        lib.qb_push_key.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint8,
-            ctypes.c_uint8,
-            ctypes.c_uint64,
-        ]
-        lib.qb_push_key.restype = ctypes.c_int32
-
-        lib.qb_push_mouse_move.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
-        lib.qb_push_mouse_move.restype = ctypes.c_int32
-
-        lib.qb_push_mouse_button.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint8]
-        lib.qb_push_mouse_button.restype = ctypes.c_int32
-
-        lib.qb_clear_pending_inputs.argtypes = [ctypes.c_void_p]
-        lib.qb_clear_pending_inputs.restype = ctypes.c_int32
-
-        # D3: Floppy Disk
-        lib.qb_insert_floppy_file.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_char_p,
-            ctypes.c_uint8,
-        ]
-        lib.qb_insert_floppy_file.restype = ctypes.c_int32
-
-        lib.qb_insert_floppy_bytes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-            ctypes.c_uint8,
-        ]
-        lib.qb_insert_floppy_bytes.restype = ctypes.c_int32
-
-        lib.qb_eject_floppy.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.qb_eject_floppy.restype = ctypes.c_int32
-
-        lib.qb_set_floppy_write_protected.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint8,
-        ]
-        lib.qb_set_floppy_write_protected.restype = ctypes.c_int32
-
-        # D3: Zero-copy outputs & text
-        lib.qb_borrow_framebuffer.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_borrow_framebuffer.restype = ctypes.c_int32
-
-        lib.qb_copy_framebuffer_rgba.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        lib.qb_copy_framebuffer_rgba.restype = ctypes.c_int32
-
-        lib.qb_borrow_audio_f32.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_borrow_audio_f32.restype = ctypes.c_int32
-
-        lib.qb_read_text_screen_utf8.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint8,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_read_text_screen_utf8.restype = ctypes.c_int32
-
-        # D3: FrameArchive
-        lib.qb_archive_configure.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.qb_archive_configure.restype = ctypes.c_int32
-
-        lib.qb_archive_clear.argtypes = [ctypes.c_void_p]
-        lib.qb_archive_clear.restype = ctypes.c_int32
-
-        lib.qb_archive_len.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_archive_len.restype = ctypes.c_int32
-
-        lib.qb_archive_get_meta.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(CQbFrameMeta),
-        ]
-        lib.qb_archive_get_meta.restype = ctypes.c_int32
-
-        lib.qb_archive_borrow_framebuffer.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_archive_borrow_framebuffer.restype = ctypes.c_int32
-
-        lib.qb_archive_borrow_audio_f32.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_archive_borrow_audio_f32.restype = ctypes.c_int32
-
-        lib.qb_archive_read_text_utf8.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_archive_read_text_utf8.restype = ctypes.c_int32
-
-        lib.qb_archive_export_dir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        lib.qb_archive_export_dir.restype = ctypes.c_int32
-
-        # D4: Layout queries
-        lib.qb_cpu_reg_patch_struct_size.argtypes = []
-        lib.qb_cpu_reg_patch_struct_size.restype = ctypes.c_size_t
-
-        lib.qb_run_result_struct_size.argtypes = []
-        lib.qb_run_result_struct_size.restype = ctypes.c_size_t
-
-        lib.qb_bp_spec_struct_size.argtypes = []
-        lib.qb_bp_spec_struct_size.restype = ctypes.c_size_t
-
-        lib.qb_bp_info_struct_size.argtypes = []
-        lib.qb_bp_info_struct_size.restype = ctypes.c_size_t
-
-        # D4: Fine-grained execution
-        lib.qb_step_instruction.argtypes = [ctypes.c_void_p, ctypes.POINTER(CQbRunResult)]
-        lib.qb_step_instruction.restype = ctypes.c_int32
-
-        lib.qb_step_over.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.POINTER(CQbRunResult),
-        ]
-        lib.qb_step_over.restype = ctypes.c_int32
-
-        lib.qb_run_cycles.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.c_uint32,
-            ctypes.POINTER(CQbRunResult),
-        ]
-        lib.qb_run_cycles.restype = ctypes.c_int32
-
-        lib.qb_run_until_break.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(CQbRunResult),
-        ]
-        lib.qb_run_until_break.restype = ctypes.c_int32
-
-        # D4: State inspection, mutation, search & disassembly
-        lib.qb_snapshot.argtypes = [ctypes.c_void_p, ctypes.POINTER(CSystemSnapshot)]
-        lib.qb_snapshot.restype = ctypes.c_int32
-
-        lib.qb_set_cpu_regs.argtypes = [ctypes.c_void_p, ctypes.POINTER(CCpuRegPatch)]
-        lib.qb_set_cpu_regs.restype = ctypes.c_int32
-
-        lib.qb_peek_phys.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-        ]
-        lib.qb_peek_phys.restype = ctypes.c_int32
-
-        lib.qb_poke_phys.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-        ]
-        lib.qb_poke_phys.restype = ctypes.c_int32
-
-        lib.qb_peek_seg_off.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint16,
-            ctypes.c_uint16,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-        ]
-        lib.qb_peek_seg_off.restype = ctypes.c_int32
-
-        lib.qb_poke_seg_off.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint16,
-            ctypes.c_uint16,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-        ]
-        lib.qb_poke_seg_off.restype = ctypes.c_int32
-
-        lib.qb_read_tvram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
-        lib.qb_read_tvram.restype = ctypes.c_int32
-
-        lib.qb_read_gram_plane.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-        ]
-        lib.qb_read_gram_plane.restype = ctypes.c_int32
-
-        lib.qb_search_memory.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        lib.qb_search_memory.restype = ctypes.c_int32
-
-        lib.qb_disassemble.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint16,
-            ctypes.c_uint16,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_disassemble.restype = ctypes.c_int32
-
-        # D4: Breakpoints & watchpoints
-        lib.qb_bp_add.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbBreakpointSpec),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_bp_add.restype = ctypes.c_int32
-
-        lib.qb_bp_remove.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.qb_bp_remove.restype = ctypes.c_int32
-
-        lib.qb_bp_set_enabled.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint8]
-        lib.qb_bp_set_enabled.restype = ctypes.c_int32
-
-        lib.qb_bp_clear_all.argtypes = [ctypes.c_void_p]
-        lib.qb_bp_clear_all.restype = ctypes.c_int32
-
-        lib.qb_bp_list.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbBreakpointInfo),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_bp_list.restype = ctypes.c_int32
-
-        # D4: Ring-buffer trace
-        lib.qb_trace_configure.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
-        lib.qb_trace_configure.restype = ctypes.c_int32
-
-        lib.qb_trace_clear.argtypes = [ctypes.c_void_p]
-        lib.qb_trace_clear.restype = ctypes.c_int32
-
-        lib.qb_trace_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(CQbTraceStats)]
-        lib.qb_trace_stats.restype = ctypes.c_int32
-
-        lib.qb_drain_trace_exec.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbTraceExecEntry),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_drain_trace_exec.restype = ctypes.c_int32
-
-        lib.qb_drain_trace_io.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbTraceIoEntry),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_drain_trace_io.restype = ctypes.c_int32
-
-        lib.qb_drain_trace_int.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbTraceIntEntry),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_drain_trace_int.restype = ctypes.c_int32
-
-        lib.qb_drain_trace_dma.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(CQbTraceDmaEntry),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.qb_drain_trace_dma.restype = ctypes.c_int32
+        for name, argtypes, restype in _FFI_SIGNATURES:
+            fn = getattr(lib, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
 
     def _verify_abi(self) -> None:
         ffi_ver = int(self._lib.qb_abi_version())

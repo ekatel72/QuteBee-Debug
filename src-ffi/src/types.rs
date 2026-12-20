@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use qutebee_debug::{
-    Breakpoint, BreakpointKind, DebugSessionOptions, DiskActivityKind, FrameCaptureOptions,
-    FrameOutput, HeadlessLoadOptions, IoTargetFilter, ResetKind, RtcDateTime, RunOptions,
-    RunResult, StopReason, TraceDmaEntry, TraceExecEntry, TraceIntEntry, TraceIoEntry, TraceStats,
-    ACCESS_READ, ACCESS_WRITE, MAX_PHYS_ADDR_END,
+    wire, Breakpoint, BreakpointKind, DebugSessionOptions, DiskActivityKind, FrameCaptureOptions,
+    FrameOutput, HeadlessLoadOptions, ResetKind, RtcDateTime, RunOptions, RunResult, StopReason,
+    TraceDmaEntry, TraceExecEntry, TraceIntEntry, TraceIoEntry, TraceStats,
 };
 use std::mem::size_of;
 
@@ -23,12 +22,6 @@ pub const QB_CAPTURE_TVRAM: u32 = 1 << 1;
 pub const QB_CAPTURE_PALETTE: u32 = 1 << 2;
 pub const QB_CAPTURE_SNAPSHOT: u32 = 1 << 3;
 pub const QB_CAPTURE_TEXT_UTF8: u32 = 1 << 4;
-
-pub(crate) const QB_CAPTURE_KNOWN_MASK: u32 = QB_CAPTURE_SKIP_RENDER
-    | QB_CAPTURE_TVRAM
-    | QB_CAPTURE_PALETTE
-    | QB_CAPTURE_SNAPSHOT
-    | QB_CAPTURE_TEXT_UTF8;
 
 // --- StopReason constants ---
 pub const QB_STOP_FRAME_COMPLETE: u32 = 0;
@@ -67,6 +60,44 @@ const _: () = {
     assert!(CBUS_KIND_IDE == qutebee_core::emu_api::CBUS_KIND_IDE);
     assert!(CBUS_KIND_MPU98II == qutebee_core::emu_api::CBUS_KIND_MPU98II);
     assert!(CBUS_KIND_CUSTOM == qutebee_core::emu_api::CBUS_KIND_CUSTOM);
+};
+
+const _: () = {
+    assert!(QB_RESET_SOFT == wire::RESET_SOFT);
+    assert!(QB_RESET_HARD == wire::RESET_HARD);
+    assert!(QB_CAPTURE_NONE == wire::CAP_NONE);
+    assert!(QB_CAPTURE_SKIP_RENDER == wire::CAP_SKIP_RENDER);
+    assert!(QB_CAPTURE_TVRAM == wire::CAP_TVRAM);
+    assert!(QB_CAPTURE_PALETTE == wire::CAP_PALETTE);
+    assert!(QB_CAPTURE_SNAPSHOT == wire::CAP_SNAPSHOT);
+    assert!(QB_CAPTURE_TEXT_UTF8 == wire::CAP_TEXT_UTF8);
+    assert!(QB_STOP_FRAME_COMPLETE == wire::STOP_FRAME_COMPLETE);
+    assert!(QB_STOP_CYCLE_BUDGET == wire::STOP_CYCLE_BUDGET);
+    assert!(QB_STOP_STEP_COMPLETE == wire::STOP_STEP_COMPLETE);
+    assert!(QB_STOP_OBSERVER_BREAK == wire::STOP_OBSERVER_BREAK);
+    assert!(QB_STOP_CPU_HALTED == wire::STOP_CPU_HALTED);
+    assert!(QB_STOP_CPU_RESET == wire::STOP_CPU_RESET);
+    assert!(QB_DISK_ACTIVITY_IDLE == wire::DISK_ACTIVITY_IDLE);
+    assert!(QB_DISK_ACTIVITY_READ == wire::DISK_ACTIVITY_READ);
+    assert!(QB_DISK_ACTIVITY_WRITE == wire::DISK_ACTIVITY_WRITE);
+    assert!(QB_RUN_NONE == wire::RUN_NONE);
+    assert!(QB_RUN_STOP_ON_HALT == wire::RUN_STOP_ON_HALT);
+    assert!(QB_RUN_STOP_ON_CPU_RESET == wire::RUN_STOP_ON_CPU_RESET);
+    assert!(QB_BP_KIND_EXEC_CS_IP == wire::BP_KIND_EXEC_CS_IP);
+    assert!(QB_BP_KIND_EXEC_PHYS == wire::BP_KIND_EXEC_PHYS);
+    assert!(QB_BP_KIND_MEMORY == wire::BP_KIND_MEMORY);
+    assert!(QB_BP_KIND_IO == wire::BP_KIND_IO);
+    assert!(QB_BP_KIND_SOFT_INT == wire::BP_KIND_SOFT_INT);
+    assert!(QB_BP_KIND_IRQ == wire::BP_KIND_IRQ);
+    assert!(QB_IO_TARGET_ANY == wire::IO_TARGET_ANY);
+    assert!(QB_IO_TARGET_ONBOARD == wire::IO_TARGET_ONBOARD);
+    assert!(QB_IO_TARGET_CBUS_ANY == wire::IO_TARGET_CBUS_ANY);
+    assert!(QB_IO_TARGET_CBUS_SLOT == wire::IO_TARGET_CBUS_SLOT);
+    assert!(QB_IO_TARGET_UNMAPPED == wire::IO_TARGET_UNMAPPED);
+    assert!(QB_INT_FILTER_AH == wire::INT_FILTER_AH);
+    assert!(QB_INT_FILTER_AX == wire::INT_FILTER_AX);
+    assert!(QB_IRQ_TRIGGER_RAISED == wire::IRQ_TRIGGER_RAISED);
+    assert!(QB_IRQ_TRIGGER_DELIVERED == wire::IRQ_TRIGGER_DELIVERED);
 };
 
 // --- Framebuffer & audio constants (verified against qutebee-core at compile time) ---
@@ -265,52 +296,25 @@ impl QbFrameMeta {
 }
 
 pub(crate) fn stop_reason_to_c(reason: StopReason) -> (u32, u32) {
-    match reason {
-        StopReason::FrameComplete => (QB_STOP_FRAME_COMPLETE, 0),
-        StopReason::CycleBudget => (QB_STOP_CYCLE_BUDGET, 0),
-        StopReason::StepComplete => (QB_STOP_STEP_COMPLETE, 0),
-        StopReason::ObserverBreak(id) => (QB_STOP_OBSERVER_BREAK, id),
-        StopReason::CpuHalted => (QB_STOP_CPU_HALTED, 0),
-        StopReason::CpuReset => (QB_STOP_CPU_RESET, 0),
-    }
+    wire::stop_reason_to_wire(reason)
 }
 
 pub(crate) fn disk_activity_to_c(kind: DiskActivityKind) -> u8 {
-    match kind {
-        DiskActivityKind::Idle => QB_DISK_ACTIVITY_IDLE,
-        DiskActivityKind::Read => QB_DISK_ACTIVITY_READ,
-        DiskActivityKind::Write => QB_DISK_ACTIVITY_WRITE,
-    }
+    wire::disk_activity_to_wire(kind)
 }
 
 pub(crate) fn capture_flags_to_options(
     flags: u32,
 ) -> Result<FrameCaptureOptions, (QbStatus, String)> {
-    let unknown = flags & !QB_CAPTURE_KNOWN_MASK;
-    if unknown != 0 {
-        return Err((
-            QbStatus::QB_ERR_INVALID_ARG,
-            format!("Unknown capture_flags bits set: 0x{unknown:08X}"),
-        ));
-    }
-    Ok(FrameCaptureOptions {
-        skip_render: (flags & QB_CAPTURE_SKIP_RENDER) != 0,
-        include_tvram: (flags & QB_CAPTURE_TVRAM) != 0,
-        include_palette: (flags & QB_CAPTURE_PALETTE) != 0,
-        include_snapshot: (flags & QB_CAPTURE_SNAPSHOT) != 0,
-        include_text_utf8: (flags & QB_CAPTURE_TEXT_UTF8) != 0,
-    })
+    wire::capture_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
 }
 
 pub(crate) fn reset_kind_from_c(kind: u32) -> Result<ResetKind, (QbStatus, String)> {
-    match kind {
-        QB_RESET_SOFT => Ok(ResetKind::Soft),
-        QB_RESET_HARD => Ok(ResetKind::Hard),
-        other => Err((
-            QbStatus::QB_ERR_INVALID_ARG,
-            format!("Invalid reset_kind: {other} (expected QB_RESET_SOFT=0 or QB_RESET_HARD=1)"),
-        )),
-    }
+    wire::reset_kind_from_wire(kind).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
+}
+
+pub(crate) fn run_flags_to_options(flags: u32) -> Result<RunOptions, (QbStatus, String)> {
+    wire::run_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
 }
 
 // --- D4: CPU register patch constants (mirrored for cbindgen & verified at compile time) ---
@@ -358,7 +362,6 @@ const _: () = {
 pub const QB_RUN_NONE: u32 = 0;
 pub const QB_RUN_STOP_ON_HALT: u32 = 1 << 0;
 pub const QB_RUN_STOP_ON_CPU_RESET: u32 = 1 << 1;
-pub(crate) const QB_RUN_KNOWN_MASK: u32 = QB_RUN_STOP_ON_HALT | QB_RUN_STOP_ON_CPU_RESET;
 
 // --- D4: Breakpoint / watchpoint constants ---
 pub const QB_BP_KIND_EXEC_CS_IP: u32 = 1;
@@ -427,20 +430,6 @@ impl QbRunResult {
     }
 }
 
-pub(crate) fn run_flags_to_options(flags: u32) -> Result<RunOptions, (QbStatus, String)> {
-    let unknown = flags & !QB_RUN_KNOWN_MASK;
-    if unknown != 0 {
-        return Err((
-            QbStatus::QB_ERR_INVALID_ARG,
-            format!("Unknown run_flags bits set: 0x{unknown:08X}"),
-        ));
-    }
-    Ok(RunOptions {
-        stop_on_halt: (flags & QB_RUN_STOP_ON_HALT) != 0,
-        stop_on_cpu_reset: (flags & QB_RUN_STOP_ON_CPU_RESET) != 0,
-    })
-}
-
 /// Breakpoint or watchpoint specification passed to `qb_bp_add` (`#[repr(C)]`, 40 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -481,209 +470,43 @@ pub struct QbBreakpointSpec {
 
 impl QbBreakpointSpec {
     pub(crate) fn to_debug_kind(self) -> Result<BreakpointKind, (QbStatus, String)> {
-        match self.kind {
-            QB_BP_KIND_EXEC_CS_IP => Ok(BreakpointKind::ExecCsIp {
-                cs: self.seg_or_port_start,
-                ip: self.off_or_port_end,
-            }),
-            QB_BP_KIND_EXEC_PHYS => {
-                if self.addr_start >= MAX_PHYS_ADDR_END {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        format!("phys_pc out of 24-bit range: 0x{:08X}", self.addr_start),
-                    ));
-                }
-                Ok(BreakpointKind::ExecPhys {
-                    phys_pc: self.addr_start,
-                })
-            }
-            QB_BP_KIND_MEMORY => {
-                if self.addr_start > self.addr_end || self.addr_end >= MAX_PHYS_ADDR_END {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        format!(
-                            "Invalid memory watchpoint range [0x{:06X}..=0x{:06X}]",
-                            self.addr_start, self.addr_end
-                        ),
-                    ));
-                }
-                let mask = self.access_mask & (ACCESS_READ | ACCESS_WRITE);
-                if mask == 0 {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        "Memory watchpoint access_mask must include READ or WRITE".to_string(),
-                    ));
-                }
-                Ok(BreakpointKind::Memory {
-                    start_phys: self.addr_start,
-                    end_phys: self.addr_end,
-                    access_mask: mask,
-                    include_fetch: self.flags != 0,
-                })
-            }
-            QB_BP_KIND_IO => {
-                if self.seg_or_port_start > self.off_or_port_end {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        format!(
-                            "Invalid I/O port range [0x{:04X}..=0x{:04X}]",
-                            self.seg_or_port_start, self.off_or_port_end
-                        ),
-                    ));
-                }
-                let mask = self.access_mask & (ACCESS_READ | ACCESS_WRITE);
-                if mask == 0 {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        "I/O breakpoint access_mask must include READ or WRITE".to_string(),
-                    ));
-                }
-                let target = match self.flags {
-                    QB_IO_TARGET_ANY => IoTargetFilter::Any,
-                    QB_IO_TARGET_ONBOARD => IoTargetFilter::Onboard,
-                    QB_IO_TARGET_CBUS_ANY => IoTargetFilter::CbusAny,
-                    QB_IO_TARGET_CBUS_SLOT => {
-                        if self.int_ah_or_slot >= 8 {
-                            return Err((
-                                QbStatus::QB_ERR_INVALID_ARG,
-                                format!(
-                                    "Invalid C-Bus slot: {} (expected 0..=7)",
-                                    self.int_ah_or_slot
-                                ),
-                            ));
-                        }
-                        IoTargetFilter::CbusSlot(self.int_ah_or_slot)
-                    }
-                    QB_IO_TARGET_UNMAPPED => IoTargetFilter::Unmapped,
-                    other => {
-                        return Err((
-                            QbStatus::QB_ERR_INVALID_ARG,
-                            format!("Invalid I/O target filter: {other}"),
-                        ));
-                    }
-                };
-                Ok(BreakpointKind::Io {
-                    port_start: self.seg_or_port_start,
-                    port_end: self.off_or_port_end,
-                    access_mask: mask,
-                    target,
-                })
-            }
-            QB_BP_KIND_SOFT_INT => {
-                let ah = ((self.flags & QB_INT_FILTER_AH) != 0).then_some(self.int_ah_or_slot);
-                let ax = ((self.flags & QB_INT_FILTER_AX) != 0).then_some(self.int_ax);
-                Ok(BreakpointKind::SoftInt {
-                    int_num: self.int_or_irq,
-                    ah,
-                    ax,
-                })
-            }
-            QB_BP_KIND_IRQ => {
-                if self.int_or_irq > 15 && self.int_or_irq != 0xFF {
-                    return Err((
-                        QbStatus::QB_ERR_INVALID_ARG,
-                        format!(
-                            "Invalid IRQ number: {} (expected 0..=15 or 0xFF)",
-                            self.int_or_irq
-                        ),
-                    ));
-                }
-                let trig = if self.flags == 0 {
-                    QB_IRQ_TRIGGER_DELIVERED
-                } else {
-                    self.flags
-                };
-                Ok(BreakpointKind::Irq {
-                    irq: self.int_or_irq,
-                    on_raised: (trig & QB_IRQ_TRIGGER_RAISED) != 0,
-                    on_delivered: (trig & QB_IRQ_TRIGGER_DELIVERED) != 0,
-                })
-            }
-            other => Err((
-                QbStatus::QB_ERR_INVALID_ARG,
-                format!("Unknown breakpoint kind: {other}"),
-            )),
+        wire::WireBreakpointFields {
+            kind: self.kind,
+            access_mask: self.access_mask,
+            temporary: self.temporary != 0,
+            enabled: self.enabled != 0,
+            flags: self.flags,
+            ignore_count: self.ignore_count,
+            addr_start: self.addr_start,
+            addr_end: self.addr_end,
+            seg_or_port_start: self.seg_or_port_start,
+            off_or_port_end: self.off_or_port_end,
+            int_ax: self.int_ax,
+            int_or_irq: self.int_or_irq,
+            int_ah_or_slot: self.int_ah_or_slot,
         }
+        .to_debug_kind()
+        .map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
     }
 
     pub(crate) fn from_debug(bp: Breakpoint) -> Self {
-        let mut spec = Self {
-            temporary: u8::from(bp.temporary),
-            enabled: u8::from(bp.enabled),
-            ignore_count: bp.ignore_count,
-            ..Self::default()
-        };
-        match bp.kind {
-            BreakpointKind::ExecCsIp { cs, ip } => {
-                spec.kind = QB_BP_KIND_EXEC_CS_IP;
-                spec.seg_or_port_start = cs;
-                spec.off_or_port_end = ip;
-            }
-            BreakpointKind::ExecPhys { phys_pc } => {
-                spec.kind = QB_BP_KIND_EXEC_PHYS;
-                spec.addr_start = phys_pc;
-            }
-            BreakpointKind::Memory {
-                start_phys,
-                end_phys,
-                access_mask,
-                include_fetch,
-            } => {
-                spec.kind = QB_BP_KIND_MEMORY;
-                spec.addr_start = start_phys;
-                spec.addr_end = end_phys;
-                spec.access_mask = access_mask;
-                spec.flags = u8::from(include_fetch);
-            }
-            BreakpointKind::Io {
-                port_start,
-                port_end,
-                access_mask,
-                target,
-            } => {
-                spec.kind = QB_BP_KIND_IO;
-                spec.seg_or_port_start = port_start;
-                spec.off_or_port_end = port_end;
-                spec.access_mask = access_mask;
-                match target {
-                    IoTargetFilter::Any => spec.flags = QB_IO_TARGET_ANY,
-                    IoTargetFilter::Onboard => spec.flags = QB_IO_TARGET_ONBOARD,
-                    IoTargetFilter::CbusAny => spec.flags = QB_IO_TARGET_CBUS_ANY,
-                    IoTargetFilter::CbusSlot(slot) => {
-                        spec.flags = QB_IO_TARGET_CBUS_SLOT;
-                        spec.int_ah_or_slot = slot;
-                    }
-                    IoTargetFilter::Unmapped => spec.flags = QB_IO_TARGET_UNMAPPED,
-                }
-            }
-            BreakpointKind::SoftInt { int_num, ah, ax } => {
-                spec.kind = QB_BP_KIND_SOFT_INT;
-                spec.int_or_irq = int_num;
-                if let Some(v) = ah {
-                    spec.flags |= QB_INT_FILTER_AH;
-                    spec.int_ah_or_slot = v;
-                }
-                if let Some(v) = ax {
-                    spec.flags |= QB_INT_FILTER_AX;
-                    spec.int_ax = v;
-                }
-            }
-            BreakpointKind::Irq {
-                irq,
-                on_raised,
-                on_delivered,
-            } => {
-                spec.kind = QB_BP_KIND_IRQ;
-                spec.int_or_irq = irq;
-                if on_raised {
-                    spec.flags |= QB_IRQ_TRIGGER_RAISED;
-                }
-                if on_delivered {
-                    spec.flags |= QB_IRQ_TRIGGER_DELIVERED;
-                }
-            }
+        let f = wire::WireBreakpointFields::from_debug(bp);
+        Self {
+            kind: f.kind,
+            access_mask: f.access_mask,
+            temporary: u8::from(f.temporary),
+            enabled: u8::from(f.enabled),
+            flags: f.flags,
+            ignore_count: f.ignore_count,
+            addr_start: f.addr_start,
+            addr_end: f.addr_end,
+            seg_or_port_start: f.seg_or_port_start,
+            off_or_port_end: f.off_or_port_end,
+            int_ax: f.int_ax,
+            int_or_irq: f.int_or_irq,
+            int_ah_or_slot: f.int_ah_or_slot,
+            _reserved: [0; 3],
         }
-        spec
     }
 }
 

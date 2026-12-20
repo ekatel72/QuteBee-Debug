@@ -8,6 +8,7 @@ pub mod ipc_protocol;
 pub mod memory_search;
 pub mod session;
 pub mod trace;
+pub mod wire;
 
 pub use breakpoints::{
     Breakpoint, BreakpointKind, BreakpointTable, IoTargetFilter, ObserverTier, ACCESS_READ,

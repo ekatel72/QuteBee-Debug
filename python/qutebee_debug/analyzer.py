@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 from ._snapshot_ctypes import (
     CPU_PATCH_AX,
@@ -62,6 +62,57 @@ _REG_PATCH_MASKS: dict[str, int] = {
 }
 
 
+class _Reg16:
+    """Data descriptor for a read/write 16-bit architectural CPU register."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @overload
+    def __get__(self, instance: None, owner: type[RegistersView]) -> _Reg16: ...
+
+    @overload
+    def __get__(self, instance: RegistersView, owner: type[RegistersView]) -> int: ...
+
+    def __get__(
+        self, instance: RegistersView | None, owner: type[RegistersView]
+    ) -> int | _Reg16:
+        if instance is None:
+            return self
+        return int(getattr(instance._cpu(), self._name))
+
+    def __set__(self, instance: RegistersView, value: int) -> None:
+        instance.update(**{self._name: value})
+
+
+class _Reg8:
+    """Read-only data descriptor for an 8-bit low/high slice of a 16-bit register."""
+
+    __slots__ = ("_parent", "_shift")
+
+    def __init__(self, parent: str, shift: int) -> None:
+        self._parent = parent
+        self._shift = shift
+
+    @overload
+    def __get__(self, instance: None, owner: type[RegistersView]) -> _Reg8: ...
+
+    @overload
+    def __get__(self, instance: RegistersView, owner: type[RegistersView]) -> int: ...
+
+    def __get__(
+        self, instance: RegistersView | None, owner: type[RegistersView]
+    ) -> int | _Reg8:
+        if instance is None:
+            return self
+        return (int(getattr(instance._cpu(), self._parent)) >> self._shift) & 0xFF
+
+    def __set__(self, instance: RegistersView, value: int) -> None:
+        raise AttributeError("8-bit CPU register view is read-only; assign the 16-bit register")
+
+
 class RegistersView:
     """Property-based view for reading and mutating 16-bit CPU registers and FLAGS."""
 
@@ -117,150 +168,30 @@ class RegistersView:
         }
 
     # --- 16-bit architectural registers ---
-    @property
-    def ax(self) -> int:
-        return int(self._cpu().ax)
-
-    @ax.setter
-    def ax(self, value: int) -> None:
-        self.update(ax=value)
-
-    @property
-    def bx(self) -> int:
-        return int(self._cpu().bx)
-
-    @bx.setter
-    def bx(self, value: int) -> None:
-        self.update(bx=value)
-
-    @property
-    def cx(self) -> int:
-        return int(self._cpu().cx)
-
-    @cx.setter
-    def cx(self, value: int) -> None:
-        self.update(cx=value)
-
-    @property
-    def dx(self) -> int:
-        return int(self._cpu().dx)
-
-    @dx.setter
-    def dx(self, value: int) -> None:
-        self.update(dx=value)
-
-    @property
-    def sp(self) -> int:
-        return int(self._cpu().sp)
-
-    @sp.setter
-    def sp(self, value: int) -> None:
-        self.update(sp=value)
-
-    @property
-    def bp(self) -> int:
-        return int(self._cpu().bp)
-
-    @bp.setter
-    def bp(self, value: int) -> None:
-        self.update(bp=value)
-
-    @property
-    def si(self) -> int:
-        return int(self._cpu().si)
-
-    @si.setter
-    def si(self, value: int) -> None:
-        self.update(si=value)
-
-    @property
-    def di(self) -> int:
-        return int(self._cpu().di)
-
-    @di.setter
-    def di(self, value: int) -> None:
-        self.update(di=value)
-
-    @property
-    def es(self) -> int:
-        return int(self._cpu().es)
-
-    @es.setter
-    def es(self, value: int) -> None:
-        self.update(es=value)
-
-    @property
-    def cs(self) -> int:
-        return int(self._cpu().cs)
-
-    @cs.setter
-    def cs(self, value: int) -> None:
-        self.update(cs=value)
-
-    @property
-    def ss(self) -> int:
-        return int(self._cpu().ss)
-
-    @ss.setter
-    def ss(self, value: int) -> None:
-        self.update(ss=value)
-
-    @property
-    def ds(self) -> int:
-        return int(self._cpu().ds)
-
-    @ds.setter
-    def ds(self, value: int) -> None:
-        self.update(ds=value)
-
-    @property
-    def ip(self) -> int:
-        return int(self._cpu().ip)
-
-    @ip.setter
-    def ip(self, value: int) -> None:
-        self.update(ip=value)
-
-    @property
-    def flags(self) -> int:
-        return int(self._cpu().flags)
-
-    @flags.setter
-    def flags(self, value: int) -> None:
-        self.update(flags=value)
+    ax = _Reg16("ax")
+    bx = _Reg16("bx")
+    cx = _Reg16("cx")
+    dx = _Reg16("dx")
+    sp = _Reg16("sp")
+    bp = _Reg16("bp")
+    si = _Reg16("si")
+    di = _Reg16("di")
+    es = _Reg16("es")
+    cs = _Reg16("cs")
+    ss = _Reg16("ss")
+    ds = _Reg16("ds")
+    ip = _Reg16("ip")
+    flags = _Reg16("flags")
 
     # --- 8-bit & derived read-only conveniences ---
-    @property
-    def al(self) -> int:
-        return self.ax & 0xFF
-
-    @property
-    def ah(self) -> int:
-        return (self.ax >> 8) & 0xFF
-
-    @property
-    def bl(self) -> int:
-        return self.bx & 0xFF
-
-    @property
-    def bh(self) -> int:
-        return (self.bx >> 8) & 0xFF
-
-    @property
-    def cl(self) -> int:
-        return self.cx & 0xFF
-
-    @property
-    def ch(self) -> int:
-        return (self.cx >> 8) & 0xFF
-
-    @property
-    def dl(self) -> int:
-        return self.dx & 0xFF
-
-    @property
-    def dh(self) -> int:
-        return (self.dx >> 8) & 0xFF
+    al = _Reg8("ax", 0)
+    ah = _Reg8("ax", 8)
+    bl = _Reg8("bx", 0)
+    bh = _Reg8("bx", 8)
+    cl = _Reg8("cx", 0)
+    ch = _Reg8("cx", 8)
+    dl = _Reg8("dx", 0)
+    dh = _Reg8("dx", 8)
 
     @property
     def phys_pc(self) -> int:
