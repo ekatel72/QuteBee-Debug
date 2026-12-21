@@ -8,6 +8,8 @@
 
 ## デモ動画
 
+[![QuteBee-Debug デモ動画](./QuteBee-Debug_demo.jpg)](https://youtu.be/0P2OB_qKBds)
+
 - **[YouTube デモ動画: `06_mouse_figure8_plot.py`](https://youtu.be/0P2OB_qKBds)**
   MS-DOS 起動から `mouse_test.img` の FDD ホットスワップ、`MDEMO.EXE` の起動、640KB RAM 差分スキャンによるバスマウス座標アドレスの自動特定、フィードバック制御による 8 の字プロットまでを GUI ライブ実行（FreeRun）で自動化するデモです。
 

@@ -8,6 +8,8 @@
 
 ## Demo Video
 
+[![QuteBee-Debug Demo Video](./QuteBee-Debug_demo.jpg)](https://youtu.be/0P2OB_qKBds)
+
 - **[YouTube Demo Video: `06_mouse_figure8_plot.py`](https://youtu.be/0P2OB_qKBds)**
   An end-to-end live GUI (FreeRun) automation demo: booting MS-DOS, hot-inserting `mouse_test.img`, launching `MDEMO.EXE`, automatically discovering guest bus-mouse `(x, y)` RAM addresses via differential 640 KB RAM scanning, and plotting a figure-8 using closed-loop mouse control.
 
