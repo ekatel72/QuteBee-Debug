@@ -1016,9 +1016,9 @@ impl Cpu {
         if (self.regs[REG_CX] != 0) && (self.zf == 0) {
             self.ip = self.ip.wrapping_add(rel);
             self.flush_prefetch();
-            self.add_cycles_type(TimingType::LoopT);
+            self.add_cycles_type(TimingType::LoopeT);
         } else {
-            self.add_cycles_type(TimingType::LoopNt);
+            self.add_cycles_type(TimingType::LoopeNt);
         }
     }
     #[inline]

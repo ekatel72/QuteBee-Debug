@@ -97,7 +97,6 @@ pub struct CbusAction {
     pub deassert_irq: Option<u8>,
     pub sync_sasi_dma: bool,
     pub pump_sasi_dma: bool,
-    pub pump_dma_channel: Option<u8>,
 }
 
 /// Trait for dynamically attachable C-Bus expansion boards (e.g. future SCSI / EMS /
@@ -486,7 +485,14 @@ impl CbusManager {
                     return (0xFF, CbusAction::default());
                 }
                 let val = self.sound86.read_port(port, ctx.cpu_cycles, ctx.cpu_freq);
-                (val, CbusAction::default())
+                let mut action = CbusAction::default();
+                if let Some(irq) = self.sound86.take_pending_irq() {
+                    action.sound86 = Some(Sound86Action {
+                        raise_irq: Some(irq),
+                        ..Default::default()
+                    });
+                }
+                (val, action)
             }
             CbusSlotId::MPU98II => {
                 if !self.mpu98ii_enabled {

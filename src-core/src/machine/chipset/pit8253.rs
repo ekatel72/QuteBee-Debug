@@ -394,6 +394,7 @@ impl PitChannel {
                         self.fired = true;
                         self.waiting_trigger = true;
                         self.emit(true, tick_offset_ms(k), out.as_deref_mut());
+                        irq_fired = true;
                     }
                     self.counter = next.rem_euclid(0x1_0000) as i32;
                 } else {
@@ -409,13 +410,14 @@ impl PitChannel {
                         if self.mode == PitMode::HardwareStrobe {
                             self.waiting_trigger = true;
                         }
-                        if out.is_some() {
-                            self.emit(false, tick_offset_ms(k), out.as_deref_mut());
+                        self.emit(false, tick_offset_ms(k), out.as_deref_mut());
+                        if next < 0 {
                             self.emit(true, tick_offset_ms(k + 1), out.as_deref_mut());
-                        } else {
-                            self.output = false;
                         }
                         irq_fired = true;
+                    } else if !self.output {
+                        // Complete the 1-clock LOW strobe pulse on the following PIT clock.
+                        self.emit(true, tick_offset_ms(0), out.as_deref_mut());
                     }
                     self.counter = next.rem_euclid(0x1_0000) as i32;
                 } else {
@@ -1180,6 +1182,22 @@ mod tests {
     }
 
     #[test]
+    fn test_mode1_one_shot_fires_irq0_on_channel0() {
+        let mut pit = make_pit();
+        setup_channel(&mut pit, 0, 1, 10);
+        let _ = pit.set_gate(0, false, 0);
+        let _ = pit.set_gate(0, true, 0);
+
+        let r1 = pit.tick(9);
+        assert!(r1.i8259_irq.is_none());
+        assert!(!pit.channels[0].output);
+
+        let r2 = pit.tick(10);
+        assert_eq!(r2.i8259_irq, Some(0));
+        assert!(pit.channels[0].output);
+    }
+
+    #[test]
     fn test_mode5_hardware_strobe_gate_trigger() {
         let mut pit = make_pit();
         setup_channel(&mut pit, 2, 5, 10);
@@ -1190,8 +1208,14 @@ mod tests {
         assert!(pit.channels[2].output);
         assert!(resp.i8259_irq.is_none());
 
-        let resp2 = pit.tick(15);
+        // Exact terminal count: 1-clock LOW strobe pulse
+        let resp_tc = pit.tick(10);
         assert!(!pit.channels[2].output);
+        assert!(resp_tc.i8259_irq.is_none());
+
+        // After strobe clock passes: OUT returns HIGH
+        let resp2 = pit.tick(15);
+        assert!(pit.channels[2].output);
         assert!(resp2.i8259_irq.is_none());
     }
 

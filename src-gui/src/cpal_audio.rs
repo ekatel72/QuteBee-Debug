@@ -52,7 +52,8 @@ impl AudioRingBuffer {
         let r = self.read_idx.load(Ordering::Acquire);
         let cap = self.data.len();
         let available = if w >= r { cap - (w - r) - 1 } else { r - w - 1 };
-        let to_write = samples.len().min(available);
+        // Always write whole stereo [L, R] frames so saturation never swaps channels.
+        let to_write = samples.len().min(available) & !1;
         if to_write > 0 {
             for (i, &sample) in samples.iter().enumerate().take(to_write) {
                 unsafe {
@@ -70,7 +71,8 @@ impl AudioRingBuffer {
         let w = self.write_idx.load(Ordering::Acquire);
         let cap = self.data.len();
         let available = if w >= r { w - r } else { cap - (r - w) };
-        let to_read = out.len().min(available);
+        // Always read whole stereo [L, R] frames so channel alignment is preserved.
+        let to_read = out.len().min(available) & !1;
         if to_read > 0 {
             for (i, dst) in out.iter_mut().enumerate().take(to_read) {
                 *dst = unsafe { *self.data[(r + i) % cap].get() };
@@ -134,13 +136,16 @@ fn select_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig> 
     let target_rate = SAMPLE_RATE as u32;
 
     if let Ok(ranges) = device.supported_output_configs() {
-        for range in ranges {
-            if range.channels() == 2
-                && range.min_sample_rate() <= target_rate
-                && range.max_sample_rate() >= target_rate
-                && range.sample_format() == SampleFormat::F32
-            {
-                return Ok(range.with_sample_rate(target_rate));
+        let ranges: Vec<_> = ranges.collect();
+        for preferred_fmt in [SampleFormat::F32, SampleFormat::I16, SampleFormat::U16] {
+            for range in &ranges {
+                if range.channels() == 2
+                    && range.min_sample_rate() <= target_rate
+                    && range.max_sample_rate() >= target_rate
+                    && range.sample_format() == preferred_fmt
+                {
+                    return Ok(range.with_sample_rate(target_rate));
+                }
             }
         }
     }
@@ -159,9 +164,20 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let out_rate = config.sample_rate as f64;
+    let needs_resample = config.sample_rate != SAMPLE_RATE as u32 && config.sample_rate > 0;
+    let step = if needs_resample {
+        SAMPLE_RATE / out_rate
+    } else {
+        1.0
+    };
     let mut scratch: Vec<f32> = Vec::with_capacity(RING_BUFFER_SIZE);
     let mut last_l: f32 = 0.0;
     let mut last_r: f32 = 0.0;
+    // Linear resampler state (used only when device rate != SAMPLE_RATE)
+    let mut rs_phase: f64 = 1.0; // >= 1.0 forces initial frame pull
+    let mut rs_prev = [0.0f32; 2];
+    let mut rs_curr = [0.0f32; 2];
 
     let stream = device
         .build_output_stream(
@@ -173,22 +189,33 @@ where
                     scratch.resize(stereo_samples, 0.0);
                 }
                 let buf = &mut scratch[..stereo_samples];
-                let read = ring.read(buf);
 
-                // Track last completed L/R samples so underrun hold preserves stereo separation.
-                if read >= 2 {
-                    let last_even = read & !1;
-                    last_l = buf[last_even - 2];
-                    last_r = buf[last_even - 1];
-                    if (read & 1) != 0 {
-                        last_l = buf[read - 1];
+                if !needs_resample {
+                    let read = ring.read(buf);
+                    if read >= 2 {
+                        last_l = buf[read - 2];
+                        last_r = buf[read - 1];
                     }
-                } else if read == 1 {
-                    last_l = buf[0];
-                }
-                if read < stereo_samples {
-                    for (idx, item) in buf.iter_mut().enumerate().skip(read) {
-                        *item = if (idx & 1) == 0 { last_l } else { last_r };
+                    if read < stereo_samples {
+                        for chunk in buf[read..].as_chunks_mut::<2>().0 {
+                            chunk[0] = last_l;
+                            chunk[1] = last_r;
+                        }
+                    }
+                } else {
+                    for frame_idx in 0..frames {
+                        while rs_phase >= 1.0 {
+                            rs_phase -= 1.0;
+                            rs_prev = rs_curr;
+                            let mut next = [0.0f32; 2];
+                            if ring.read(&mut next) == 2 {
+                                rs_curr = next;
+                            }
+                        }
+                        let t = rs_phase as f32;
+                        buf[frame_idx * 2] = rs_prev[0] + (rs_curr[0] - rs_prev[0]) * t;
+                        buf[frame_idx * 2 + 1] = rs_prev[1] + (rs_curr[1] - rs_prev[1]) * t;
+                        rs_phase += step;
                     }
                 }
 
@@ -231,24 +258,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_buffer_write_and_read_wraparound() {
-        let ring = AudioRingBuffer::new(5); // usable capacity = 4
+    fn ring_buffer_write_and_read_wraparound_stereo_aligned() {
+        let ring = AudioRingBuffer::new(6); // usable = 5 -> stereo-aligned usable = 4
         assert!(ring.is_empty());
 
-        assert_eq!(ring.write(&[1.0, 2.0, 3.0]), 3);
-        assert_eq!(ring.len(), 3);
+        // Odd input length is truncated to whole stereo pair (2 samples)
+        assert_eq!(ring.write(&[1.0, 2.0, 3.0]), 2);
+        assert_eq!(ring.len(), 2);
 
         let mut out = [0.0; 2];
         assert_eq!(ring.read(&mut out), 2);
         assert_eq!(out, [1.0, 2.0]);
-        assert_eq!(ring.len(), 1);
+        assert!(ring.is_empty());
 
-        assert_eq!(ring.write(&[4.0, 5.0, 6.0, 7.0]), 3);
+        // Saturation near capacity never splits an [L, R] frame
+        assert_eq!(ring.write(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]), 4);
         assert_eq!(ring.len(), 4);
 
         let mut all = [0.0; 4];
         assert_eq!(ring.read(&mut all), 4);
-        assert_eq!(all, [3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(all, [10.0, 20.0, 30.0, 40.0]);
         assert!(ring.is_empty());
     }
 }

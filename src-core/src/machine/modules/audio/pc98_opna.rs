@@ -2022,7 +2022,7 @@ impl Pc98Opna {
                         action.timer_b = OpnaTimerCmd::Stop;
                     }
 
-                    if (data & 0x03) == 0 || self.status == 0 {
+                    if (self.status & 0x03) == 0 {
                         action.clear_irq = true;
                     }
                 }

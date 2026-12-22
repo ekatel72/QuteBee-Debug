@@ -671,11 +671,6 @@ impl Pc98Pcm86 {
         if bufs < 0 {
             let delta = bufs & !3;
             self.virbuf = (self.virbuf + delta).max(0);
-            if self.reqirq && (self.fifo & 0x20) != 0 && self.virbuf <= self.fifosize {
-                self.reqirq = false;
-                self.irqflag = true;
-                action.raise_irq = true;
-            }
         } else {
             let excess = bufs - self.rescue;
             if excess > 0 {
@@ -683,6 +678,11 @@ impl Pc98Pcm86 {
                 self.realbuf -= drop_bytes;
                 self.readpos = (self.readpos + drop_bytes as usize) & PCM86_BUFMSK;
             }
+        }
+        if self.reqirq && (self.fifo & 0x20) != 0 && self.virbuf <= self.fifosize {
+            self.reqirq = false;
+            self.irqflag = true;
+            action.raise_irq = true;
         }
         action
     }

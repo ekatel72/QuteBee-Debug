@@ -347,8 +347,8 @@ fn load_pc98_hdds(
         Ok(Some(path))
     };
 
-    machine.pc98.hd0_path = resolve_and_validate("hd0 (SASI #0)", machine.pc98.hd0.as_ref())?;
-    machine.pc98.hd1_path = resolve_and_validate("hd1 (SASI #1)", machine.pc98.hd1.as_ref())?;
+    machine.pc98.hd0_path = resolve_and_validate("hd0 (#0)", machine.pc98.hd0.as_ref())?;
+    machine.pc98.hd1_path = resolve_and_validate("hd1 (#1)", machine.pc98.hd1.as_ref())?;
     machine.pc98.hdd_cow_overlay = opts.disk_readonly;
     Ok(())
 }

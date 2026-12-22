@@ -221,8 +221,8 @@ impl DiskCreatorDialog {
                         ui.label(tr.dc_after_creation);
                         ui.horizontal_wrapped(|ui| {
                             ui.radio_value(&mut self.mount_hdd, None, tr.dc_do_not_assign);
-                            ui.radio_value(&mut self.mount_hdd, Some(0), tr.dc_assign_hdd1_sasi);
-                            ui.radio_value(&mut self.mount_hdd, Some(1), tr.dc_assign_hdd2_sasi);
+                            ui.radio_value(&mut self.mount_hdd, Some(0), tr.dc_assign_hdd1);
+                            ui.radio_value(&mut self.mount_hdd, Some(1), tr.dc_assign_hdd2);
                         });
                         if is_running && self.mount_hdd.is_some() {
                             ui.colored_label(RESTART_REQUIRED_WARNING, tr.dc_hdd_restart_warn);

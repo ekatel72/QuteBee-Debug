@@ -65,6 +65,7 @@ pub struct SettingsUiState {
     create_disk_requested: bool,
     hdd_probe_cache: [Option<(PathBuf, std::result::Result<HddGeometry, String>)>; 2],
     sf2_probe_cache: Option<(PathBuf, std::result::Result<Sf2Metadata, String>)>,
+    base_keymap_cache: Option<(Option<PathBuf>, KeyMapConfig)>,
     pending_dialog: PendingFileDialog<SettingsDialogTarget>,
 }
 
@@ -80,6 +81,7 @@ impl Default for SettingsUiState {
             create_disk_requested: false,
             hdd_probe_cache: [None, None],
             sf2_probe_cache: None,
+            base_keymap_cache: None,
             pending_dialog: PendingFileDialog::new(),
         }
     }
@@ -92,6 +94,7 @@ impl SettingsUiState {
         self.create_disk_requested = false;
         self.hdd_probe_cache = [None, None];
         self.sf2_probe_cache = None;
+        self.base_keymap_cache = None;
         self.pending_dialog.clear();
     }
 
@@ -146,16 +149,19 @@ impl SettingsUiState {
             SettingsDialogTarget::Hd0 => {
                 cfg.machine.pc98.hd0 =
                     Some(ConfigStore::path_to_config_string(config_path, &picked));
+                self.hdd_probe_cache[0] = None;
             }
             SettingsDialogTarget::Hd1 => {
                 cfg.machine.pc98.hd1 =
                     Some(ConfigStore::path_to_config_string(config_path, &picked));
+                self.hdd_probe_cache[1] = None;
             }
             SettingsDialogTarget::LoadKeymap => match KeyMapConfig::load_from_file(&picked) {
-                Ok(_loaded) => {
+                Ok(loaded) => {
                     let rel = ConfigStore::path_to_config_string(config_path, &picked);
                     cfg.ui.keymap_file = Some(rel.clone());
                     cfg.ui.keymap.clear();
+                    self.base_keymap_cache = Some((Some(picked), loaded));
                     self.keymap_status = Some((false, fmt_keymap_loaded(lang, &rel)));
                 }
                 Err(err) => {
@@ -169,6 +175,7 @@ impl SettingsUiState {
                         let rel = ConfigStore::path_to_config_string(config_path, &picked);
                         cfg.ui.keymap_file = Some(rel.clone());
                         cfg.ui.keymap.clear();
+                        self.base_keymap_cache = Some((Some(picked), effective));
                         self.keymap_status = Some((false, fmt_keymap_saved(lang, &rel)));
                     }
                     Err(err) => {
@@ -302,5 +309,29 @@ impl SettingsUiState {
             }
         });
         ui.add_space(4.0);
+    }
+
+    pub(super) fn cached_base_keymap(
+        &mut self,
+        config_path: &Path,
+        cfg: &EditableConfig,
+    ) -> &KeyMapConfig {
+        let resolved = cfg
+            .ui
+            .keymap_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|entry| ConfigStore::resolve_entry_path(config_path, entry));
+        let needs_reload = self
+            .base_keymap_cache
+            .as_ref()
+            .map(|(cached_path, _)| *cached_path != resolved)
+            .unwrap_or(true);
+        if needs_reload {
+            let loaded = cfg.resolve_base_keymap(config_path);
+            self.base_keymap_cache = Some((resolved, loaded));
+        }
+        &self.base_keymap_cache.as_ref().unwrap().1
     }
 }

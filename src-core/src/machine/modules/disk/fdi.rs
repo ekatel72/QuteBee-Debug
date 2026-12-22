@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const D88_HEADER_MIN: usize = 0x2B0; // 32B header + 164 * 4B track table
+const D88_HEADER_MIN: usize = 0x2A0; // 32B header + 160 * 4B minimum track table (standard 164 = 0x2B0)
 const MAX_TRACKS: usize = 164;
 const D88_SEC_HEADER_SIZE: usize = 16;
 
@@ -812,11 +812,27 @@ impl FloppyDiskImage {
         }
 
         let mut track_offsets = [0usize; MAX_TRACKS];
+        let mut max_slots = MAX_TRACKS;
         for (i, slot) in track_offsets.iter_mut().enumerate() {
+            if i >= max_slots {
+                break;
+            }
             let off = 0x20 + i * 4;
+            if off + 4 > declared_size {
+                break;
+            }
             let ptr = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
-            if ptr != 0 && (ptr < 0x20 || ptr >= declared_size) {
-                return None;
+            if ptr != 0 {
+                if ptr < 0x20 || ptr >= declared_size {
+                    return None;
+                }
+                let limit_slots = ((ptr - 0x20) / 4).min(MAX_TRACKS);
+                if i >= limit_slots {
+                    return None;
+                }
+                if limit_slots < max_slots {
+                    max_slots = limit_slots;
+                }
             }
             *slot = ptr;
         }

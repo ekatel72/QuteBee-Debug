@@ -344,6 +344,21 @@ impl Pc98Sasi {
         true
     }
 
+    fn sasi_prepare_write_sector(&mut self) -> bool {
+        self.datpos = 0;
+        self.datsize = 0;
+        let Some(hdd) = self.drives.get(self.unit).and_then(|d| d.as_ref()) else {
+            return false;
+        };
+        let geom = hdd.geometry();
+        if geom.sector_size as usize != SASI_SECTOR_SIZE || self.sector >= geom.total_sectors {
+            return false;
+        }
+        self.dat.fill(0);
+        self.datsize = SASI_SECTOR_SIZE;
+        true
+    }
+
     fn sasi_flush_sector(&mut self) -> bool {
         self.datpos = 0;
         self.datsize = 0;
@@ -435,7 +450,7 @@ impl Pc98Sasi {
                     | (self.cmd[3] as u32);
                 self.blocks = self.cmd[4] as usize;
                 self.stat = 0x00;
-                if self.blocks != 0 && self.sasi_seek() {
+                if self.blocks != 0 && self.sasi_prepare_write_sector() {
                     self.phase = SasiPhase::Write;
                 } else {
                     self.set_stat(0x0F);
@@ -504,7 +519,7 @@ impl Pc98Sasi {
                 self.phase = SasiPhase::Stat;
             } else {
                 self.sector = self.sector.wrapping_add(1);
-                if !self.sasi_seek() {
+                if !self.sasi_prepare_write_sector() {
                     self.set_stat(0x0F);
                     self.phase = SasiPhase::Stat;
                 }

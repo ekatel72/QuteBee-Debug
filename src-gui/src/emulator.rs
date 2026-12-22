@@ -490,16 +490,31 @@ impl EmulatorRunner {
     }
 
     pub fn push_inputs(&mut self, events: Vec<EmuInputEvent>, end_ticks_ms: u64) {
+        self.push_inputs_inner(events, end_ticks_ms, false);
+    }
+
+    /// Immediately flushes input events without waiting for the next emulated frame.
+    /// Used when releasing transient keys on modal entry so releases are never stuck while modal is open.
+    pub fn push_inputs_immediate(&mut self, events: Vec<EmuInputEvent>, end_ticks_ms: u64) {
+        self.push_inputs_inner(events, end_ticks_ms, true);
+    }
+
+    fn push_inputs_inner(
+        &mut self,
+        events: Vec<EmuInputEvent>,
+        end_ticks_ms: u64,
+        force_immediate: bool,
+    ) {
         if events.iter().any(|e| e.kind == EmuInputKind::Quit) {
             self.running.store(false, Ordering::Relaxed);
         }
         self.pending_raw_events.extend(events);
 
         let produced = self.emulated_frames.load(Ordering::Acquire);
-        if produced <= self.last_input_frame {
+        if !force_immediate && produced <= self.last_input_frame {
             return;
         }
-        let skipped = produced - self.last_input_frame;
+        let skipped = produced.saturating_sub(self.last_input_frame);
         self.last_input_frame = produced;
 
         if skipped > 1 {

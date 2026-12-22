@@ -126,7 +126,7 @@ impl Pc98CgRom {
         }
         self.fontrom[0x81000 + (0xF2 * 16)] = 0;
         self.fontrom[0x81000 + (0xF2 * 16) + 1] = 0;
-        self.fontrom[0x82000 + (0xF2 * 8)] = 0;
+        self.fontrom[0x82000 + (0xF2 * 16) + 8] = 0;
     }
 
     #[inline]

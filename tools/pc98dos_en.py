@@ -518,10 +518,9 @@ class Volume:
                 continue  # "." / ".." dot entries
             if first == 0xE5 or raw[11] == ATTR_VFAT or raw[11] & ATTR_VOLUME:
                 continue
-            base = sjis_decode(raw[0:8]).rstrip("\x00 ")
+            raw_base = (b"\xe5" + raw[1:8]) if first == 0x05 else raw[0:8]
+            base = sjis_decode(raw_base).rstrip("\x00 ")
             ext = sjis_decode(raw[8:11]).rstrip("\x00 ")
-            if first == 0x05:
-                base = "\u00e5" + base[1:]
             name = f"{base}.{ext}" if ext else base
             cluster = raw[26] | (raw[27] << 8)
             size = struct.unpack_from("<I", raw, 28)[0]
@@ -654,7 +653,11 @@ class Volume:
 
     def _make_entry_bytes(self, name83: str, attr: int, first_cluster: int, size: int) -> bytes:
         base, _, ext = name83.partition(".")
-        raw = sjis_encode(base.upper())[:8].ljust(8) + sjis_encode(ext.upper())[:3].ljust(3)
+        raw = bytearray(
+            sjis_encode(base.upper())[:8].ljust(8) + sjis_encode(ext.upper())[:3].ljust(3)
+        )
+        if raw[0] == 0xE5:
+            raw[0] = 0x05
         now = datetime.datetime.now()
         d, t = dt_to_dos_time(now)
         entry = bytearray(DIR_ENTRY_SIZE)
@@ -694,53 +697,66 @@ class Volume:
                 return cand
         raise ToolError(f"Too many files with the same name to generate a unique rename: {name83}")
 
-    def mkdir(self, guest_path: str) -> DirEntry:
-        """Create a directory (including intermediate components).  Returns entry."""
-        if self.resolve(guest_path) is not None:
-            raise ToolError(f"Already exists: {guest_path}")
+    def ensure_subdir(self, parent_cluster: Optional[int], part: str) -> tuple[DirEntry, bool]:
+        """Ensure a single child directory exists under parent_cluster. Returns (entry, created)."""
+        entries = self.list_dir(parent_cluster)
+        sanitized = self.sanitize_name(part)
+        existing = self._find_component(entries, part) or self._find_component(entries, sanitized)
+        if existing:
+            if not existing.is_dir:
+                raise ToolError(f"Cannot create directory because a file with the same name exists: {part}")
+            return existing, False
+
+        name83 = self._unique_name(parent_cluster, sanitized)
+        clusters = self._alloc_clusters(1)
+        self._link_chain(clusters)
+        cluster_no = clusters[0]
+        parent_no = parent_cluster or 0
+        now = datetime.datetime.now()
+        d, t = dt_to_dos_time(now)
+        dot = bytearray(DIR_ENTRY_SIZE)
+        dot[0:11] = b".          "
+        dot[11] = ATTR_DIRECTORY
+        dot[26], dot[27] = cluster_no & 0xFF, cluster_no >> 8
+        struct.pack_into("<H", dot, 22, t)
+        struct.pack_into("<H", dot, 24, d)
+        dotdot = bytearray(DIR_ENTRY_SIZE)
+        dotdot[0:11] = b"..         "
+        dotdot[11] = ATTR_DIRECTORY
+        dotdot[26], dotdot[27] = parent_no & 0xFF, parent_no >> 8
+        struct.pack_into("<H", dotdot, 22, t)
+        struct.pack_into("<H", dotdot, 24, d)
+        csize = self.sectors_per_cluster * self.bytes_per_sector
+        block = bytes(dot) + bytes(dotdot) + b"\x00" * (csize - 2 * DIR_ENTRY_SIZE)
+        self._write_file_data(clusters, block)
+        # flush the FAT before writing the entry: an aborted run then
+        # leaves at most an orphaned cluster, never a dangling entry
+        self.flush_fat()
+        writer = self._free_dir_slot(parent_cluster)
+        writer(self._make_entry_bytes(name83, ATTR_DIRECTORY, cluster_no, 0))
+        created_entry = self._find_component(self.list_dir(parent_cluster), name83)
+        if created_entry is None:
+            raise ToolError(f"Failed to read back created directory entry: {name83}")
+        return created_entry, True
+
+    def mkdir(self, guest_path: str, exist_ok: bool = False) -> DirEntry:
+        """Create a directory (including intermediate components). Returns leaf DirEntry."""
         parts = [p for p in guest_path.replace("\\", "/").split("/") if p not in ("", ".")]
         if not parts:
             raise ToolError("Directory name is empty")
         parent_cluster: Optional[int] = None
+        last_entry: Optional[DirEntry] = None
+        created_any = False
         for part in parts:
-            entries = self.list_dir(parent_cluster)
-            existing = self._find_component(entries, part)
-            if existing:
-                if not existing.is_dir:
-                    raise ToolError(f"Cannot create directory because a file with the same name exists: {part}")
-                parent_cluster = existing.cluster
-                continue
-            name83 = self._unique_name(parent_cluster, self.sanitize_name(part))
-            clusters = self._alloc_clusters(1)
-            self._link_chain(clusters)
-            cluster_no = clusters[0]
-            parent_no = parent_cluster or 0
-            now = datetime.datetime.now()
-            d, t = dt_to_dos_time(now)
-            dot = bytearray(DIR_ENTRY_SIZE)
-            dot[0:11] = b".          "
-            dot[11] = ATTR_DIRECTORY
-            dot[26], dot[27] = cluster_no & 0xFF, cluster_no >> 8
-            struct.pack_into("<H", dot, 22, t)
-            struct.pack_into("<H", dot, 24, d)
-            dotdot = bytearray(DIR_ENTRY_SIZE)
-            dotdot[0:11] = b"..         "
-            dotdot[11] = ATTR_DIRECTORY
-            dotdot[26], dotdot[27] = parent_no & 0xFF, parent_no >> 8
-            struct.pack_into("<H", dotdot, 22, t)
-            struct.pack_into("<H", dotdot, 24, d)
-            csize = self.sectors_per_cluster * self.bytes_per_sector
-            block = bytes(dot) + bytes(dotdot) + b"\x00" * (csize - 2 * DIR_ENTRY_SIZE)
-            self._write_file_data(clusters, block)
-            # flush the FAT before writing the entry: an aborted run then
-            # leaves at most an orphaned cluster, never a dangling entry
-            self.flush_fat()
-            writer = self._free_dir_slot(parent_cluster)
-            writer(self._make_entry_bytes(name83, ATTR_DIRECTORY, cluster_no, 0))
-            parent_cluster = cluster_no
-        e = self.resolve(guest_path)
-        assert e is not None
-        return e
+            entry, created = self.ensure_subdir(parent_cluster, part)
+            parent_cluster = entry.cluster
+            last_entry = entry
+            created_any = created_any or created
+        if not created_any and not exist_ok:
+            raise ToolError(f"Already exists: {guest_path}")
+        assert last_entry is not None
+        return last_entry
+
 
     def put_file(self, dir_cluster: Optional[int], name83: str, data: bytes, force: bool = False) -> tuple[str, bool]:
         """Write a file into dir_cluster.  Returns (final name, overwritten)."""
@@ -752,9 +768,20 @@ class Volume:
                 f"A file with the same name already exists on the guest: {name83}  (use -f to overwrite, or -n to specify another name)"
             )
         csz = self.sectors_per_cluster * self.bytes_per_sector
+        need = (len(data) + csz - 1) // csz
+        reclaimable = (
+            sum(1 for _ in self.chain(existing.cluster))
+            if (existing and existing.cluster >= 2)
+            else 0
+        )
+        avail = self.free_clusters() + reclaimable
+        if need > avail:
+            raise ToolError(
+                f"Not enough free clusters (need {need}, free {avail} clusters / {fmt_size(avail * csz)})"
+            )
         if existing:
             self._free_chain(existing.cluster)
-        clusters = self._alloc_clusters((len(data) + csz - 1) // csz)
+        clusters = self._alloc_clusters(need)
         self._link_chain(clusters)
         self._write_file_data(clusters, data)
         # flush the FAT before touching the directory entry: an aborted run
@@ -1029,7 +1056,9 @@ def cmd_tree(args) -> int:
         root_entry = vol.resolve(args.path or "\\")
         if args.path and root_entry is None and not rootish:
             raise ToolError(f"Directory not found: {args.path}")
-        start_cluster = root_entry.cluster if (root_entry and root_entry.is_dir) else None
+        if root_entry is not None and not root_entry.is_dir:
+            raise ToolError(f"Not a directory: {args.path}")
+        start_cluster = root_entry.cluster if root_entry is not None else None
         root_name = (root_entry.name if root_entry else "") or ""
         label = vol.volume_label()
         header = f"{args.image}"
@@ -1133,12 +1162,6 @@ def _gather_files(host_path: str) -> list[tuple[str, str]]:
     return out
 
 
-def _join_guest_dir(base: str, component: str) -> str:
-    if not base or base in ("\\", "/"):
-        return "\\" + component
-    return base.rstrip("\\/") + "\\" + component
-
-
 def cmd_put(args) -> int:
     f, cont, vols, vol = _volume_for(args)
     try:
@@ -1158,52 +1181,66 @@ def cmd_put(args) -> int:
 
 
 def _put_impl(args, f, vol: Volume, dest_dir: str) -> int:
-    target = vol.resolve(dest_dir)
-    if target is None and dest_dir not in ("\\", "/", ""):
-        if args.dry_run:
-            print(f"(dry-run) mkdir: {dest_dir}")
-        else:
-            vol.mkdir(dest_dir)
-    elif target is not None and not target.is_dir:
-        raise ToolError(f"Guest destination is not a directory: {dest_dir}")
-
     if args.name and (
         len(args.paths) > 1 or any(os.path.isdir(p) for p in args.paths)
     ):
         raise ToolError("-n can only be used when transferring a single file")
 
+    dest_parts = [p for p in dest_dir.replace("\\", "/").split("/") if p not in ("", ".")]
+    walk_cluster0: Optional[int] = None
+    if dest_parts:
+        if args.dry_run:
+            cur_cluster: Optional[int] = None
+            missing = False
+            for part in dest_parts:
+                entries = vol.list_dir(cur_cluster)
+                e = vol._find_component(entries, part) or vol._find_component(
+                    entries, vol.sanitize_name(part)
+                )
+                if e is None:
+                    missing = True
+                    break
+                if not e.is_dir:
+                    raise ToolError(f"Guest destination is not a directory: {dest_dir}")
+                cur_cluster = e.cluster
+            if missing:
+                print(f"(dry-run) mkdir: {dest_dir}")
+            else:
+                walk_cluster0 = cur_cluster
+        else:
+            dest_entry = vol.mkdir(dest_dir, exist_ok=True)
+            walk_cluster0 = dest_entry.cluster
+
     count = 0
     total = 0
-    dest_entry = vol.resolve(dest_dir)
-    walk_cluster0 = dest_entry.cluster if dest_entry is not None else None
     for host_path in args.paths:
         for full, rel in _gather_files(host_path):
-            with open(full, "rb") as fh:
-                data = fh.read()
             if rel == "":
-                # empty source directory: create it on the guest side
+                # empty source directory: create it on the guest side BEFORE open()
                 dir_name = vol.sanitize_name(os.path.basename(full))
                 if args.dry_run:
                     print(f"(dry-run) mkdir: {dir_name}")
                 else:
-                    vol.mkdir(_join_guest_dir(dest_dir, dir_name))
+                    vol.ensure_subdir(walk_cluster0, dir_name)
                 count += 1
                 continue
+            with open(full, "rb") as fh:
+                data = fh.read()
             if args.dry_run:
-                name83 = vol.sanitize_name(args.name) if args.name else vol.sanitize_name(os.path.basename(rel))
+                name83 = (
+                    vol.sanitize_name(args.name)
+                    if args.name
+                    else vol.sanitize_name(os.path.basename(rel))
+                )
                 print(f"(dry-run) {full} → {dest_dir}\\{name83}  ({fmt_size(len(data))})")
                 count += 1
                 total += len(data)
                 continue
-            # walk/create intermediate directories
+            # walk/create intermediate directories directly by cluster
             walk_cluster = walk_cluster0
-            cur = dest_dir
             parts = rel.split("/")
             for comp in parts[:-1]:
-                cur = _join_guest_dir(cur, comp)
-                e = vol.resolve(cur)
-                if e is None:
-                    e = vol.mkdir(cur)
+                e, _ = vol.ensure_subdir(walk_cluster, comp)
                 walk_cluster = e.cluster
             if args.name:
                 name83 = vol.sanitize_name(args.name)

@@ -595,13 +595,7 @@ impl Pc98Egc {
         let pat = match self.fgbg & 0x6000 {
             0x2000 => quad_to_u16s(&self.bgc),
             0x4000 => quad_to_u16s(&self.fgc),
-            _ => {
-                if (self.ope & 0x0300) == 0x0100 {
-                    src
-                } else {
-                    quad_to_u16s(&self.patreg)
-                }
-            }
+            _ => quad_to_u16s(&self.patreg),
         };
 
         let mut out = [0u16; PC98_GRAM_PLANES];
@@ -1058,5 +1052,30 @@ mod tests {
         egc.write_u16(&mut gram, 0, 0x0300, 0);
         assert_eq!(gram[0][2][0x0300], 0xC3);
         assert_eq!(gram[0][2][0x0301], 0x3C);
+    }
+
+    #[test]
+    fn egc_eval_rop_uses_patreg_not_shifted_src_when_ope_0100() {
+        let mut egc = Pc98Egc::new();
+        let mut gram = [[[0u8; 0x8000]; PC98_GRAM_PLANES]; 2];
+        // Source VRAM at offset 0: plane 0 = 0xAA55
+        gram[0][0][0] = 0x55;
+        gram[0][0][1] = 0xAA;
+
+        // ope: 0x0800 (ROP mode) | 0x0400 (CPU data as src) | 0x0100 (load patreg on VRAM read)
+        // ROP 0xAA = P (pattern only: bits 7,5,3,1 => 0b1010_1010 = 0xAA)
+        egc.write_port_u16(0x04A4, 0x0800 | 0x0400 | 0x0100 | 0x00AA, true);
+        egc.write_port_u16(0x04A2, 0x0000, true); // fgbg: use patreg
+        egc.write_port_u16(0x04A0, 0xFFF0, true); // enable all 4 planes
+        egc.write_port_u16(0x04A8, 0xFFFF, true); // mask all bits
+        egc.write_port_u16(0x04AC, 0x0000, true); // no shift
+        egc.write_port_u16(0x04AE, 0x000F, true); // 16-bit length
+
+        // VRAM read loads patreg = 0xAA55 (plane 0)
+        let _ = egc.read_word_aligned(&gram, 0, 0, 0);
+        // Write with CPU data 0x1234 -> src = 0x1234, patreg = 0xAA55
+        // ROP 0xAA must output patreg (0xAA55), NOT src (0x1234).
+        egc.write_word_aligned(&mut gram, 0, 2, 0x1234);
+        assert_eq!(u16::from_le_bytes([gram[0][0][2], gram[0][0][3]]), 0xAA55);
     }
 }

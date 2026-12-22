@@ -444,9 +444,17 @@ impl Machine {
             if !self.cpu.hltstate() && self.cpu.trap_toggle() {
                 self.cpu.deliver_hardware_int(&mut self.data_bus, 1, false);
                 self.data_bus.update_timing(self.cpu.cycles());
+                let shutdown_reset = self.data_bus.take_cpu_shutdown_reset_occurred();
                 if let Some(id) = self.dispatch_bus_events(observer) {
                     return RunResult {
                         stop_reason: StopReason::ObserverBreak(id),
+                        executed_instructions,
+                        executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
+                    };
+                }
+                if shutdown_reset && options.stop_on_cpu_reset {
+                    return RunResult {
+                        stop_reason: StopReason::CpuReset,
                         executed_instructions,
                         executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
                     };
@@ -471,9 +479,17 @@ impl Machine {
             if !self.cpu.skip_intr() {
                 if let Some((irq, vector)) = self.check_interruption() {
                     self.data_bus.update_timing(self.cpu.cycles());
+                    let shutdown_reset = self.data_bus.take_cpu_shutdown_reset_occurred();
                     if let Some(id) = self.dispatch_bus_events(observer) {
                         return RunResult {
                             stop_reason: StopReason::ObserverBreak(id),
+                            executed_instructions,
+                            executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
+                        };
+                    }
+                    if shutdown_reset && options.stop_on_cpu_reset {
+                        return RunResult {
+                            stop_reason: StopReason::CpuReset,
                             executed_instructions,
                             executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
                         };
@@ -623,9 +639,19 @@ impl Machine {
                 }
             }
 
+            let shutdown_reset = self.data_bus.take_cpu_shutdown_reset_occurred();
+
             if let Some(id) = break_id {
                 return RunResult {
                     stop_reason: StopReason::ObserverBreak(id),
+                    executed_instructions,
+                    executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
+                };
+            }
+
+            if shutdown_reset && options.stop_on_cpu_reset {
+                return RunResult {
+                    stop_reason: StopReason::CpuReset,
                     executed_instructions,
                     executed_cycles: self.cpu.cycles().saturating_sub(start_cycles),
                 };

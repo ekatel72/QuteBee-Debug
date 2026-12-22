@@ -317,8 +317,8 @@ impl Cpu {
 
         for _ in 0..count {
             self.add_cycles(CYCLES_V30[TimingType::Bcd4sByte as usize]);
-            let src = databus.read_segment_u8(self.use_seg, si);
-            let dst = databus.read_segment_u8(self.seg_regs[REG_ES], di);
+            let src = self.mem_read8(databus, self.use_seg_id, si);
+            let dst = self.mem_read8(databus, REG_ES, di);
             let v1 = ((src >> 4) as u16) * 10 + ((src & 0x0F) as u16);
             let v2 = ((dst >> 4) as u16) * 10 + ((dst & 0x0F) as u16);
             let sum = v1 + v2 + (self.cf as u16);
@@ -346,8 +346,8 @@ impl Cpu {
 
         for _ in 0..count {
             self.add_cycles(CYCLES_V30[TimingType::Bcd4sByte as usize]);
-            let dst = databus.read_segment_u8(self.seg_regs[REG_ES], di);
-            let src = databus.read_segment_u8(self.use_seg, si);
+            let dst = self.mem_read8(databus, REG_ES, di);
+            let src = self.mem_read8(databus, self.use_seg_id, si);
             let v1 = ((dst >> 4) as i32) * 10 + ((dst & 0x0F) as i32);
             let v2 = ((src >> 4) as i32) * 10 + ((src & 0x0F) as i32) + (self.cf as i32);
             let diff = if v1 < v2 {
@@ -375,7 +375,7 @@ impl Cpu {
         let mask = (1u32 << len) - 1;
         let src_bits = (self.regs[REG_AX] as u32) & mask;
 
-        let mut w0 = databus.read_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI]) as u32;
+        let mut w0 = self.mem_read16(databus, REG_ES, self.regs[REG_DI]) as u32;
         let lo_mask = (mask << pos) & 0xFFFF;
         w0 = (w0 & !lo_mask) | ((src_bits << pos) & 0xFFFF);
         self.mem_write16(databus, REG_ES, self.regs[REG_DI], w0 as u16);
@@ -385,8 +385,7 @@ impl Cpu {
             let rem = (pos + len) - 16;
             if rem > 0 {
                 let hi_mask = (1u32 << rem) - 1;
-                let mut w1 =
-                    databus.read_segment_u16(self.seg_regs[REG_ES], self.regs[REG_DI]) as u32;
+                let mut w1 = self.mem_read16(databus, REG_ES, self.regs[REG_DI]) as u32;
                 w1 = (w1 & !hi_mask) | ((src_bits >> (16 - pos)) & hi_mask);
                 self.mem_write16(databus, REG_ES, self.regs[REG_DI], w1 as u16);
             }
@@ -399,11 +398,11 @@ impl Cpu {
         let pos = (self.reg8(pos_reg) & 0x0F) as u32;
         let mask = (1u32 << len) - 1;
 
-        let mut val = (databus.read_segment_u16(self.use_seg, self.regs[REG_SI]) as u32) >> pos;
+        let mut val = (self.mem_read16(databus, self.use_seg_id, self.regs[REG_SI]) as u32) >> pos;
         if pos + len > 15 {
             self.regs[REG_SI] = self.regs[REG_SI].wrapping_add(2);
             if pos + len > 16 {
-                let w1 = databus.read_segment_u16(self.use_seg, self.regs[REG_SI]) as u32;
+                let w1 = self.mem_read16(databus, self.use_seg_id, self.regs[REG_SI]) as u32;
                 val |= w1 << (16 - pos);
             }
         }

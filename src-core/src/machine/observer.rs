@@ -23,7 +23,7 @@ pub enum StopReason {
     ObserverBreak(u32),
     /// CPU is in `HLT` state (returned by `step_instruction`, or when `RunOptions::stop_on_halt` is set).
     CpuHalted,
-    /// CPU software/port reset (`OUT 0xF0`) occurred when `RunOptions::stop_on_cpu_reset` is set.
+    /// CPU software/port reset (`OUT 0xF0`) or triple fault occurred when `RunOptions::stop_on_cpu_reset` is set.
     CpuReset,
 }
 
@@ -50,7 +50,7 @@ impl Default for RunResult {
 pub struct RunOptions {
     /// Stop and return `StopReason::CpuHalted` when the CPU is in `HLT` instead of fast-forwarding cycles.
     pub stop_on_halt: bool,
-    /// Stop and return `StopReason::CpuReset` when `OUT 0xF0` (CPU reset request) executes.
+    /// Stop and return `StopReason::CpuReset` when `OUT 0xF0` (CPU reset request) or triple fault executes.
     /// Keep `false` during normal PC-98 80286 execution where BIOS/HIMEM uses `OUT 0xF0` to exit Protected Mode.
     pub stop_on_cpu_reset: bool,
 }

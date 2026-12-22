@@ -381,6 +381,10 @@ impl DualPic8259 {
                         return None;
                     }
                     if sir == 0 {
+                        if self.master.special_mask_mode {
+                            m_num = (m_num + 1) & 7;
+                            continue;
+                        }
                         return None;
                     }
                     let slave_cand = if self.slave.special_mask_mode {
@@ -393,6 +397,10 @@ impl DualPic8259 {
                         let s_bit = 1u8 << s_num;
                         if (slave_cand & s_bit) != 0 {
                             if (self.slave.isr & s_bit) != 0 {
+                                if self.slave.special_mask_mode {
+                                    s_num = (s_num + 1) & 7;
+                                    continue;
+                                }
                                 return None;
                             }
                             if (self.master.icw[4] & 0x02) == 0 {
@@ -411,9 +419,17 @@ impl DualPic8259 {
                         }
                         s_num = (s_num + 1) & 7;
                     }
+                    if self.master.special_mask_mode {
+                        m_num = (m_num + 1) & 7;
+                        continue;
+                    }
                     return None;
                 }
                 if (self.master.isr & bit) != 0 {
+                    if self.master.special_mask_mode {
+                        m_num = (m_num + 1) & 7;
+                        continue;
+                    }
                     return None;
                 }
                 if (self.master.icw[4] & 0x02) == 0 {

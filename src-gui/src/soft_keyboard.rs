@@ -471,8 +471,10 @@ impl SoftKeyboardState {
         // EmbeddedWindow mode never double-reads the main viewport's egui::Context.
         if is_native_viewport {
             let focused = ui.ctx().input(|i| i.viewport().focused);
-            if focused == Some(false) && !self.physical_pressed_scans.is_empty() {
-                events.extend(self.release_physical_keys(now_ms));
+            if focused == Some(false) {
+                if !self.physical_pressed_scans.is_empty() {
+                    events.extend(self.release_physical_keys(now_ms));
+                }
             } else if self.physical_input_mode {
                 let raw = collect_physical_key_events(ui.ctx(), keymap, now_ms, true);
                 if !raw.is_empty() {

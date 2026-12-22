@@ -84,6 +84,7 @@ pub struct DataBus {
     last_pit_cpu_cycles: u64,
     observe_mask: u8,
     observed_events: Vec<BusEvent>,
+    cpu_shutdown_reset_occurred: bool,
 }
 
 impl DataBus {
@@ -122,6 +123,7 @@ impl DataBus {
             last_pit_cpu_cycles: 0,
             observe_mask: 0,
             observed_events: Vec::new(),
+            cpu_shutdown_reset_occurred: false,
         }
     }
 
@@ -136,6 +138,11 @@ impl DataBus {
     pub fn trigger_cpu_shutdown_reset(&mut self) {
         self.pc98_sys.cpu_ctrl.disable_a20();
         self.mem_map.set_a20_enabled(false);
+        self.cpu_shutdown_reset_occurred = true;
+    }
+
+    pub fn take_cpu_shutdown_reset_occurred(&mut self) -> bool {
+        std::mem::take(&mut self.cpu_shutdown_reset_occurred)
     }
 
     pub fn a20_enabled(&self) -> bool {
@@ -388,6 +395,7 @@ impl DataBus {
             .set_initial_mem_hole_15m(config.pc98.mem_hole_15m);
         self.mem_map.set_ext_ram_size((ext_kb as usize) * 1024);
         self.mem_map.set_a20_enabled(false);
+        self.cpu_shutdown_reset_occurred = false;
         self.i8237
             .set_1mb_boundary(self.pc98_sys.necio.dma_1mb_boundary());
         self.pc98_kbd.reset();
@@ -425,7 +433,7 @@ impl DataBus {
             } else {
                 self.cbus.sasi_mut().mount_file(0, hd0)
             };
-            res.expect("Failed to mount PC-98 hd0 (SASI #0) image");
+            res.expect("Failed to mount PC-98 hd0 (#0) image");
         }
         if let Some(ref hd1) = config.pc98.hd1_path {
             let res = if config.pc98.hdd_cow_overlay {
@@ -433,7 +441,7 @@ impl DataBus {
             } else {
                 self.cbus.sasi_mut().mount_file(1, hd1)
             };
-            res.expect("Failed to mount PC-98 hd1 (SASI #1) image");
+            res.expect("Failed to mount PC-98 hd1 (#1) image");
         }
         if self.cbus.sasi().has_extended_or_ide_drive() {
             if config.pc98.sasi_rom_data.is_some() {
@@ -722,9 +730,19 @@ impl DataBus {
         let cpu_cycles = self.timing.cycles();
         let cpu_freq = self.timing.freq();
         let mut out = if self.cbus.sound86_enabled() {
-            self.cbus
-                .sound86_mut()
-                .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples)
+            let mixed =
+                self.cbus
+                    .sound86_mut()
+                    .drain_mixed_samples(cpu_cycles, cpu_freq, beep_samples);
+            if let Some(irq) = self.cbus.sound86_mut().take_pending_irq() {
+                self.apply_pc98_sound86_action(
+                    crate::machine::modules::audio::pc98_sound86::Sound86Action {
+                        raise_irq: Some(irq),
+                        ..Default::default()
+                    },
+                );
+            }
+            mixed
         } else {
             beep_samples
         };

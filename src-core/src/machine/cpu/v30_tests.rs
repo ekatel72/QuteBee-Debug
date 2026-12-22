@@ -326,7 +326,7 @@ fn v30_0f_ins_and_ext_bitfield_across_word_boundary() {
     assert_eq!(cpu.reg8(REG_CL), 4); // (12 + 8) & 15 == 4
 
     // Extract back via EXT CL, 7 from DS=ES:[0000]
-    cpu.use_seg = cpu.seg_regs[REG_ES];
+    cpu.set_use_seg_id(REG_ES);
     cpu.regs[REG_SI] = 0x0000;
     cpu.regs[REG_AX] = 0xFFFF;
     cpu.set_reg8(REG_CL, 12);

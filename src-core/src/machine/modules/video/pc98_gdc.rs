@@ -341,7 +341,8 @@ impl GdcUnit {
             if (entry & 0x0100) != 0 {
                 self.cmd = data;
                 self.paracb = false;
-                if (data & 0x60) == 0x20 {
+                if (data & 0xE0) == 0x20 {
+                    // WDAT (0x20..=0x3F): Write Data
                     self.para[GDC_WRITE] = data;
                     self.rcv = match data & 0x18 {
                         0x00 => {
@@ -356,6 +357,19 @@ impl GdcUnit {
                     };
                     self.ptr = GDC_CODE;
                     self.snd = 0;
+                    continue;
+                }
+                if (data & 0xE0) == 0xA0 {
+                    // RDAT (0xA0..=0xBF): Read Data (takes 0 input params, returns 1 or 2 bytes)
+                    self.rcv = 0;
+                    self.ptr = GDC_CODE;
+                    self.para[GDC_CODE] = 0;
+                    self.para[GDC_CODE + 1] = 0;
+                    self.snd = match data & 0x18 {
+                        0x00 => 2,
+                        0x10 | 0x18 => 1,
+                        _ => 0,
+                    };
                     continue;
                 }
 

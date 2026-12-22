@@ -115,14 +115,8 @@ impl Cpu {
             return 0;
         }
         let sp = self.regs[REG_SP];
-        if self.cpu_model == CpuModel::V30 {
-            let temp_val =
-                data_bus.read16(((self.seg_regs[REG_SS] as u32) << 4).wrapping_add(sp as u32));
-            self.regs[REG_SP] = sp.wrapping_add(2);
-            return temp_val;
-        }
         let val = self.mem_read16(data_bus, REG_SS, sp);
-        if !self.faulted {
+        if self.cpu_model == CpuModel::V30 || !self.faulted {
             self.regs[REG_SP] = sp.wrapping_add(2);
         }
         val

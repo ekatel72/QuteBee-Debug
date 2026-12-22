@@ -322,9 +322,8 @@ impl Cpu {
 
     fn store_dtr(&mut self, databus: &mut DataBus, off: u16, dtr: DescriptorTableReg) {
         let seg = self.use_seg_id;
-        // Check 6-byte span up front so partial writes do not occur on limit fault.
-        if off > 0xFFFA {
-            self.mem_write16(databus, seg, 0xFFFF, 0);
+        // Validate full 6-byte span (limit, expand-down, writable, present) before writing any word.
+        if self.translate_write(databus, seg, off, 6).is_none() {
             return;
         }
         let w0 = dtr.limit;
@@ -338,10 +337,7 @@ impl Cpu {
 
     fn load_dtr(&mut self, databus: &mut DataBus, off: u16) -> Option<DescriptorTableReg> {
         let seg = self.use_seg_id;
-        if off > 0xFFFA {
-            let _ = self.mem_read16(databus, seg, 0xFFFF);
-            return None;
-        }
+        self.translate_read(databus, seg, off, 6)?;
         let w0 = self.mem_read16(databus, seg, off);
         let w1 = self.mem_read16(databus, seg, off.wrapping_add(2));
         let w2 = self.mem_read16(databus, seg, off.wrapping_add(4));

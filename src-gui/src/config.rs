@@ -1154,8 +1154,8 @@ mouse_sensitivity = 0.75
 
         let summary = modified.change_summary(&base);
         assert!(summary.contains(&"ROM Paths"));
-        assert!(summary.contains(&"HDD1 (SASI #0) Image"));
-        assert!(summary.contains(&"HDD2 (SASI #1) Image"));
+        assert!(summary.contains(&"HDD1 (#0) Image"));
+        assert!(summary.contains(&"HDD2 (#1) Image"));
         assert!(modified.requires_restart_vs(&base));
 
         let tmp =

@@ -40,9 +40,10 @@ impl SettingsUiState {
         ui.add_space(6.0);
         ui.separator();
 
-        let base_map = cfg.resolve_base_keymap(config_path);
+        let base_map = self.cached_base_keymap(config_path, cfg).clone();
         let default_map = KeyMapConfig::default_pc98();
-        let mut effective = cfg.effective_keymap(config_path);
+        let mut effective = base_map.clone();
+        effective.apply_overrides(&cfg.ui.keymap);
         let mut effective_changed = false;
 
         ui.horizontal_wrapped(|ui| {

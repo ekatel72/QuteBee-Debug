@@ -82,6 +82,8 @@ pub struct Pc98Ide {
     buf_len: usize,
     cur_lba: u32,
     sectors_remaining: u32,
+    transfer_block_sectors: u32,
+    block_sectors_left: u32,
     irq_pending: bool,
 }
 
@@ -109,6 +111,8 @@ impl Pc98Ide {
             buf_len: 0,
             cur_lba: 0,
             sectors_remaining: 0,
+            transfer_block_sectors: 1,
+            block_sectors_left: 0,
             irq_pending: false,
         }
     }
@@ -124,6 +128,8 @@ impl Pc98Ide {
         self.buf_len = 0;
         self.cur_lba = 0;
         self.sectors_remaining = 0;
+        self.transfer_block_sectors = 1;
+        self.block_sectors_left = 0;
         self.irq_pending = false;
     }
 
@@ -188,7 +194,7 @@ impl Pc98Ide {
         }
     }
 
-    fn build_identify_block(geom: HddGeometry) -> [u8; IDE_SECTOR_SIZE] {
+    fn build_identify_block(geom: HddGeometry, multiple_sectors: u8) -> [u8; IDE_SECTOR_SIZE] {
         let mut id = [0u8; IDE_SECTOR_SIZE];
         let set_word = |buf: &mut [u8; IDE_SECTOR_SIZE], word_idx: usize, val: u16| {
             let off = word_idx * 2;
@@ -229,12 +235,13 @@ impl Pc98Ide {
         let cur_cap = geom.total_sectors;
         set_word(&mut id, 57, (cur_cap & 0xFFFF) as u16);
         set_word(&mut id, 58, (cur_cap >> 16) as u16);
+        set_word(&mut id, 59, 0x0100 | (multiple_sectors.max(1) as u16));
         set_word(&mut id, 60, (cur_cap & 0xFFFF) as u16);
         set_word(&mut id, 61, (cur_cap >> 16) as u16);
         id
     }
 
-    fn start_read_sector(&mut self, sasi: &mut Pc98Sasi) -> bool {
+    fn start_read_sector(&mut self, sasi: &mut Pc98Sasi, raise_irq: bool) -> bool {
         let drv = self.selected_drive;
         let Some(geom) = sasi.drive_geometry(drv) else {
             return false;
@@ -251,7 +258,9 @@ impl Pc98Ide {
         self.phase = IdePhase::ReadPio;
         self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
         self.regs[drv].error = 0;
-        self.raise_irq();
+        if raise_irq {
+            self.raise_irq();
+        }
         true
     }
 
@@ -305,10 +314,12 @@ impl Pc98Ide {
             }
             // Identify Device
             0xEC => {
-                self.buf = Self::build_identify_block(geom);
+                self.buf = Self::build_identify_block(geom, self.regs[drv].multiple_sectors);
                 self.buf_pos = 0;
                 self.buf_len = IDE_SECTOR_SIZE;
                 self.sectors_remaining = 1;
+                self.transfer_block_sectors = 1;
+                self.block_sectors_left = 1;
                 self.phase = IdePhase::ReadPio;
                 self.regs[drv].error = 0;
                 self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
@@ -327,9 +338,16 @@ impl Pc98Ide {
                 } else {
                     self.regs[drv].sector_count as u32
                 };
+                let block_sz = if cmd == 0xC4 {
+                    self.regs[drv].multiple_sectors.max(1) as u32
+                } else {
+                    1
+                };
                 self.cur_lba = lba;
                 self.sectors_remaining = count;
-                if !self.start_read_sector(sasi) {
+                self.transfer_block_sectors = block_sz;
+                self.block_sectors_left = count.min(block_sz);
+                if !self.start_read_sector(sasi, true) {
                     self.regs[drv].error = IDEERR_IDNF;
                     self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
                     self.raise_irq();
@@ -348,8 +366,15 @@ impl Pc98Ide {
                 } else {
                     self.regs[drv].sector_count as u32
                 };
+                let block_sz = if cmd == 0xC5 {
+                    self.regs[drv].multiple_sectors.max(1) as u32
+                } else {
+                    1
+                };
                 self.cur_lba = lba;
                 self.sectors_remaining = count;
+                self.transfer_block_sectors = block_sz;
+                self.block_sectors_left = count.min(block_sz);
                 self.buf_pos = 0;
                 self.buf_len = geom.sector_size as usize;
                 self.phase = IdePhase::WritePio;
@@ -398,12 +423,21 @@ impl Pc98Ide {
         if self.buf_pos >= self.buf_len {
             let drv = self.selected_drive;
             self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
+            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
             if self.sectors_remaining == 0 {
                 self.phase = IdePhase::Idle;
                 self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
             } else {
                 self.cur_lba = self.cur_lba.wrapping_add(1);
-                if !self.start_read_sector(sasi) {
+                let raise_irq = if self.block_sectors_left == 0 {
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
+                    true
+                } else {
+                    false
+                };
+                if !self.start_read_sector(sasi, raise_irq) {
                     self.phase = IdePhase::Idle;
                     self.regs[drv].error = IDEERR_IDNF;
                     self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
@@ -438,15 +472,22 @@ impl Pc98Ide {
                 return;
             }
             self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
+            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
             if self.sectors_remaining == 0 {
                 self.phase = IdePhase::Idle;
                 self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
+                self.raise_irq();
             } else {
                 self.cur_lba = self.cur_lba.wrapping_add(1);
                 self.buf_pos = 0;
                 self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
+                if self.block_sectors_left == 0 {
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
+                    self.raise_irq();
+                }
             }
-            self.raise_irq();
         }
     }
 
@@ -533,6 +574,8 @@ impl Pc98Ide {
                     // Software reset release
                     self.regs = [IdeDriveRegs::default(), IdeDriveRegs::default()];
                     self.phase = IdePhase::Idle;
+                    self.transfer_block_sectors = 1;
+                    self.block_sectors_left = 0;
                     self.irq_pending = false;
                 }
             }
