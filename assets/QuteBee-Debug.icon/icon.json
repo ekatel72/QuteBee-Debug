@@ -1,12 +1,11 @@
 {
   "fill" : {
-    "solid" : "srgb:1.00000,0.90326,0.54842,1.00000"
+    "automatic-gradient" : "extended-srgb:0.00000,0.53333,1.00000,1.00000"
   },
   "groups" : [
     {
       "layers" : [
         {
-          "blend-mode" : "normal",
           "fill" : "automatic",
           "image-name" : "icon.svg",
           "name" : "icon",
