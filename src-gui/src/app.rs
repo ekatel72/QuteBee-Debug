@@ -10,7 +10,9 @@ use crate::config::{
 use crate::diagnostic::{DiagnosticFormat, DiagnosticReport, DIAGNOSTIC_PROFILE_FRAMES};
 use crate::disk_creator::{CreatedDiskOutcome, DiskCreatorDialog, PostCreateMount};
 use crate::egui_console::{EguiConsole, MenuAction};
-use crate::emulator::{EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate, RunnerStartOptions};
+use crate::emulator::{
+    EmuStatusSnapshot, EmulatorRunner, LiveSettingsUpdate, RunnerControlMode, RunnerStartOptions,
+};
 use crate::i18n::{
     apply_ui_fonts, fmt_about_version, fmt_autostart_failed, fmt_diag_cancelled,
     fmt_diag_export_failed, fmt_diag_exported, fmt_exit_target_file, fmt_failed_read_path,
@@ -344,7 +346,12 @@ impl QuteBeeApp {
 
     fn sync_runtime_status(&mut self, status: &EmuStatusSnapshot) {
         for drive in 0..2 {
-            if status.fdd[drive].path != self.last_synced_fdd_paths[drive] {
+            let preserve_readonly_path = self.cli.disk_readonly
+                && status.fdd[drive].inserted
+                && status.fdd[drive].path.is_none();
+            if !preserve_readonly_path
+                && status.fdd[drive].path != self.last_synced_fdd_paths[drive]
+            {
                 self.last_synced_fdd_paths[drive] = status.fdd[drive].path.clone();
                 let entry = status.fdd[drive]
                     .path
@@ -1220,7 +1227,13 @@ impl eframe::App for QuteBeeApp {
                     if let Some(fb) = runner.poll_latest_frame(ticks_ms) {
                         self.console.update_framebuffer(&ctx, fb);
                     }
-                    if !ui_modal_active {
+                    status = runner.status_snapshot();
+                    let is_freerun = status.control_mode == RunnerControlMode::FreeRun;
+                    if !is_freerun {
+                        self.console.release_grab(&ctx);
+                        self.pending_soft_events.clear();
+                        runner.discard_pending_inputs();
+                    } else if !ui_modal_active {
                         let mut events = self.console.collect_events(&ctx);
                         events.append(&mut self.pending_soft_events);
                         runner.push_inputs(events, ticks_ms);
@@ -1229,7 +1242,6 @@ impl eframe::App for QuteBeeApp {
                         runner.push_inputs_immediate(events, ticks_ms);
                     }
                     emu_quit = runner.quit_requested();
-                    status = runner.status_snapshot();
                 }
 
                 self.sync_runtime_status(&status);

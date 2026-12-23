@@ -493,6 +493,12 @@ impl EmulatorRunner {
         self.push_inputs_inner(events, end_ticks_ms, false);
     }
 
+    /// Discards queued raw input events accumulated on the UI thread (e.g. while paused).
+    pub fn discard_pending_inputs(&mut self) {
+        self.pending_raw_events.clear();
+        self.last_input_frame = self.emulated_frames.load(Ordering::Acquire);
+    }
+
     /// Immediately flushes input events without waiting for the next emulated frame.
     /// Used when releasing transient keys on modal entry so releases are never stuck while modal is open.
     pub fn push_inputs_immediate(&mut self, events: Vec<EmuInputEvent>, end_ticks_ms: u64) {
@@ -789,6 +795,29 @@ impl EmuThreadState {
         self.last_hdd_act = [DiskActivityKind::Idle; 2];
     }
 
+    fn poll_pending_diagnostic(&mut self) {
+        if self.pending_diag_reply.is_some() {
+            if let Some(capture) = self.session.core_mut().take_diagnostic_capture() {
+                if let Some(tx) = self.pending_diag_reply.take() {
+                    let _ = tx.send(capture);
+                    self.shared.egui_ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn flush_pending_diagnostic_on_pause(&mut self) {
+        if let Some(tx) = self.pending_diag_reply.take() {
+            let capture = self
+                .session
+                .core_mut()
+                .take_diagnostic_capture()
+                .unwrap_or_else(|| self.session.core().capture_instant_diagnostic());
+            let _ = tx.send(capture);
+            self.shared.egui_ctx.request_repaint();
+        }
+    }
+
     /// Processes a single `EmuCommand`. Returns `false` when `EmuCommand::Shutdown` is received.
     fn handle_command(&mut self, cmd: EmuCommand, fx: &mut CommandEffects) -> bool {
         match cmd {
@@ -898,7 +927,7 @@ impl EmuThreadState {
                 fx.status_changed = true;
             }
             EmuCommand::CaptureDiagnostic { frames, reply_tx } => {
-                if frames == 0 {
+                if frames == 0 || self.control_mode != RunnerControlMode::FreeRun {
                     let _ = reply_tx.send(self.session.core().capture_instant_diagnostic());
                     self.shared.egui_ctx.request_repaint();
                 } else {
@@ -908,6 +937,7 @@ impl EmuThreadState {
             }
             EmuCommand::Pause => {
                 self.control_mode = RunnerControlMode::Paused;
+                self.flush_pending_diagnostic_on_pause();
                 self.publish_control_state();
             }
             EmuCommand::Resume => {
@@ -924,6 +954,7 @@ impl EmuThreadState {
                     *lock_unpoisoned(&self.shared.latest_frame) = Some(out.framebuffer.clone());
                     self.shared.emulated_frames.fetch_add(1, Ordering::Release);
                 }
+                self.flush_pending_diagnostic_on_pause();
                 self.publish_control_state();
                 fx.status_changed = true;
             }
@@ -931,6 +962,7 @@ impl EmuThreadState {
                 self.control_mode = RunnerControlMode::Paused;
                 let res = self.session.step_instruction();
                 self.last_stop = stop_reason_to_wire(res.stop_reason);
+                self.flush_pending_diagnostic_on_pause();
                 self.publish_control_state();
                 fx.status_changed = true;
             }
@@ -951,6 +983,7 @@ impl EmuThreadState {
         match frame.opcode {
             OP_PAUSE => {
                 self.control_mode = RunnerControlMode::Paused;
+                self.flush_pending_diagnostic_on_pause();
                 IpcFrame::ok(OP_PAUSE, self.publish_control_state().encode())
             }
             OP_RESUME => {
@@ -1003,10 +1036,16 @@ impl EmuThreadState {
                         self.last_stop = stop;
                     }
                     self.control_mode = RunnerControlMode::Paused;
+                    self.flush_pending_diagnostic_on_pause();
                 } else if resp.status == IPC_OK
                     && matches!(frame.opcode, OP_RESET | OP_RELOAD_CLEAN)
                 {
                     self.clear_volatile_runtime_state();
+                    if self.control_mode == RunnerControlMode::Paused {
+                        let fb = self.session.core_mut().render_screen();
+                        *lock_unpoisoned(&self.shared.latest_frame) = Some(fb);
+                        self.shared.egui_ctx.request_repaint();
+                    }
                 }
                 self.publish_control_state();
                 fx.status_changed = true;
@@ -1048,19 +1087,13 @@ impl EmuThreadState {
             .run_frame_with_events(&mut self.local_events, FrameCaptureOptions::default())
             .clone();
 
-        if self.pending_diag_reply.is_some() {
-            if let Some(capture) = self.session.core_mut().take_diagnostic_capture() {
-                if let Some(tx) = self.pending_diag_reply.take() {
-                    let _ = tx.send(capture);
-                    self.shared.egui_ctx.request_repaint();
-                }
-            }
-        }
+        self.poll_pending_diagnostic();
 
         // Auto-pause on breakpoint / watchpoint hit during FreeRun.
         if frame_out.run_result.stop_reason != StopReason::FrameComplete {
             self.last_stop = stop_reason_to_wire(frame_out.run_result.stop_reason);
             self.control_mode = RunnerControlMode::Paused;
+            self.flush_pending_diagnostic_on_pause();
             self.publish_control_state();
         }
 

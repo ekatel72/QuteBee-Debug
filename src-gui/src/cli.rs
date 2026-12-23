@@ -236,13 +236,10 @@ fn parse_rtc_datetime(value: &str) -> Result<RtcDateTime> {
     let hour: u32 = t[0].parse()?;
     let minute: u32 = t[1].parse()?;
     let second: u32 = t[2].parse()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        bail!("Out-of-range --deterministic-rtc value: {value}");
+    let valid_dt = chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|date| date.and_hms_opt(hour, minute, second));
+    if valid_dt.is_none() {
+        bail!("Invalid calendar date/time for --deterministic-rtc: {value}");
     }
     Ok(RtcDateTime {
         year,
@@ -371,5 +368,36 @@ mod tests {
         assert!(CliOptions::wants_help(&args(&["-h"])));
         assert!(CliOptions::wants_help(&args(&["--help"])));
         assert!(!CliOptions::wants_help(&args(&["-c", "x.toml"])));
+    }
+
+    #[test]
+    fn deterministic_rtc_validates_calendar_dates() {
+        // Valid leap day
+        let ok = CliOptions::parse(&args(&["--deterministic-rtc", "2024-02-29T23:59:59"]))
+            .expect("2024-02-29 must be accepted");
+        assert_eq!(
+            ok.deterministic_rtc,
+            Some(RtcDateTime {
+                year: 2024,
+                month: 2,
+                day: 29,
+                hour: 23,
+                minute: 59,
+                second: 59,
+            })
+        );
+
+        // Invalid calendar dates must be rejected
+        for bad in [
+            "2024-02-31T00:00:00",
+            "2023-02-29T00:00:00",
+            "2024-04-31T12:00:00",
+            "2024-01-01T24:00:00",
+        ] {
+            assert!(
+                CliOptions::parse(&args(&["--deterministic-rtc", bad])).is_err(),
+                "Expected error for invalid RTC datetime: {bad}"
+            );
+        }
     }
 }

@@ -4,11 +4,11 @@ use crate::breakpoints::{
     BreakpointTable, DebugEngineState, DebugObserver, ObserverTier, INTERNAL_STEP_OVER_BP_ID,
 };
 use crate::config_loader::{load_machine_config, HeadlessLoadOptions};
-use crate::disasm::{decode_one, disassemble_from_core, DisasmInstruction};
+use crate::disasm::{decode_one, disassemble_from_core, peek_code_bytes, DisasmInstruction};
 use crate::frame_archive::FrameArchive;
 use crate::memory_search::{search_memory_phys, search_memory_seg_off};
 use crate::trace::TraceRecorder;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use qutebee_core::emu_api::{
     CpuRegPatch, EmuCore, ExecutionObserver, FrameCaptureOptions, FrameOutput, ResetKind,
     RtcClockSource, RunOptions, RunResult, StopReason, SystemSnapshot, CPU_PATCH_CS, CPU_PATCH_IP,
@@ -328,11 +328,28 @@ impl DebugSession {
                 fast_capture
             };
 
-            let out = self.run_one_frame_internal(cap);
+            let mut out = self.run_one_frame_internal(cap);
             total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
             total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
             last_reason = out.run_result.stop_reason;
             let stopped_early = last_reason != StopReason::FrameComplete;
+            if stopped_early {
+                if !final_capture.skip_render && out.framebuffer.pixels.is_empty() {
+                    out.framebuffer = self.core.render_screen();
+                }
+                if final_capture.include_tvram && out.tvram.is_none() {
+                    out.tvram = Some(self.core.read_tvram().to_vec());
+                }
+                if final_capture.include_palette && out.palette.is_none() {
+                    out.palette = Some(self.core.read_palette());
+                }
+                if final_capture.include_snapshot && out.snapshot.is_none() {
+                    out.snapshot = Some(self.core.snapshot());
+                }
+                if final_capture.include_text_utf8 && out.text_utf8.is_none() {
+                    out.text_utf8 = Some(self.core.read_text_screen_utf8());
+                }
+            }
             let frame_ref = self.record_frame(out);
             if let Some((_, ref mut on_preview)) = preview {
                 if want_preview || is_last || stopped_early {
@@ -468,8 +485,8 @@ impl DebugSession {
             snap.cpu.ip
         };
         let mut buf = [0u8; 16];
-        self.core.peek_seg_off(cs, cur_ip, &mut buf);
-        let instr = decode_one(&buf, cs, cur_ip, self.core.cpu_model());
+        let n = peek_code_bytes(&self.core, &snap.cpu, cs, cur_ip, &mut buf);
+        let instr = decode_one(&buf[..n], cs, cur_ip, self.core.cpu_model());
 
         if !instr.is_step_over_target || instr.is_empty() {
             return self.step_instruction();
@@ -572,7 +589,7 @@ impl DebugSession {
             .map(|m| m.permissions().readonly())
             .unwrap_or(false);
         let data = fs::read(path)
-            .map_err(|e| anyhow!("Failed to read floppy image {}: {e}", path.display()))?;
+            .with_context(|| format!("Failed to read floppy image {}", path.display()))?;
         let effective_wp = write_protected || (!self.disk_readonly && host_readonly);
         self.insert_floppy_bytes(drive, &data, Some(path.to_path_buf()), effective_wp)
     }

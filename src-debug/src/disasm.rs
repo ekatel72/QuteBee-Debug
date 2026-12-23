@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter};
-use qutebee_core::emu_api::{CpuModel, EmuCore};
+use qutebee_core::emu_api::{CpuModel, CpuSnapshot, EmuCore};
 
 const REG8_NAMES: [&str; 8] = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
 const REG16_NAMES: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
@@ -61,6 +61,46 @@ pub fn format_disasm_tsv(lines: &[DisasmInstruction]) -> String {
     text
 }
 
+/// Reads up to `dst.len()` instruction bytes at `seg:off`, respecting 80286 Protected Mode
+/// segment descriptor caches (`seg_cache`: `[ES, CS, SS, DS]`) when `cpu.protected_mode != 0`.
+/// Returns the number of readable bytes written into `dst`.
+pub(crate) fn peek_code_bytes(
+    core: &EmuCore,
+    cpu: &CpuSnapshot,
+    seg: u16,
+    off: u16,
+    dst: &mut [u8],
+) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    if cpu.protected_mode != 0 {
+        // Prefer CS cache first (index 1), then ES/SS/DS if `seg` matches a loaded selector.
+        let cached = [
+            (cpu.cs, cpu.seg_cache[1]),
+            (cpu.ds, cpu.seg_cache[3]),
+            (cpu.es, cpu.seg_cache[0]),
+            (cpu.ss, cpu.seg_cache[2]),
+        ]
+        .into_iter()
+        .find_map(|(sel, cache)| (sel == seg && cache.valid != 0).then_some(cache));
+
+        if let Some(cache) = cached {
+            if off > cache.limit {
+                return 0;
+            }
+            let avail = ((cache.limit - off) as usize)
+                .saturating_add(1)
+                .min(dst.len());
+            let phys = cache.base.wrapping_add(off as u32) & 0xFF_FFFF;
+            core.peek_phys(phys, &mut dst[..avail]);
+            return avail;
+        }
+    }
+    core.peek_seg_off(seg, off, dst);
+    dst.len()
+}
+
 /// Disassembles up to `count.min(MAX_DISASM_COUNT)` consecutive 16-bit instructions starting at `seg:off`.
 pub fn disassemble_from_core(
     core: &EmuCore,
@@ -70,14 +110,15 @@ pub fn disassemble_from_core(
 ) -> Vec<DisasmInstruction> {
     let clamped = count.min(MAX_DISASM_COUNT);
     let model = core.cpu_model();
+    let cpu_snap = core.snapshot().cpu;
     let mut formatter = make_intel_formatter();
     let mut out = Vec::with_capacity(clamped.min(4096));
     let mut cur_off = off;
     let mut buf = [0u8; 16];
 
     for _ in 0..clamped {
-        core.peek_seg_off(seg, cur_off, &mut buf);
-        let instr = decode_one_with_formatter(&buf, seg, cur_off, model, &mut formatter);
+        let n = peek_code_bytes(core, &cpu_snap, seg, cur_off, &mut buf);
+        let instr = decode_one_with_formatter(&buf[..n], seg, cur_off, model, &mut formatter);
         let step = instr.bytes.len().max(1) as u16;
         out.push(instr);
         cur_off = cur_off.wrapping_add(step);

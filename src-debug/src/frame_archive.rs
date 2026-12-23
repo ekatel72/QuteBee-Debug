@@ -138,7 +138,8 @@ impl FrameArchive {
                 && frame.framebuffer.height > 0
             {
                 let rel = format!("frames/frame_{:08}.png", frame.frame_number);
-                let png_bytes = encode_framebuffer_png_rgb24(&frame.framebuffer);
+                let png_bytes = encode_framebuffer_png_rgb24(&frame.framebuffer)
+                    .with_context(|| format!("Failed to encode {rel}"))?;
                 fs::write(dir.join(&rel), png_bytes)
                     .with_context(|| format!("Failed to write {rel}"))?;
                 png_files_written += 1;
@@ -302,10 +303,23 @@ fn encode_wav_stereo_i16(samples: &[f32], sample_rate_hz: u32) -> Vec<u8> {
 
 /// Encodes a `FrameBuffer` (`0xAARRGGBB` `u32` pixels) as a valid uncompressed 24-bit RGB PNG
 /// (DEFLATE stored blocks + CRC-32 + Adler-32, zero external crate dependencies).
-fn encode_framebuffer_png_rgb24(fb: &FrameBuffer) -> Vec<u8> {
+fn encode_framebuffer_png_rgb24(fb: &FrameBuffer) -> Result<Vec<u8>> {
     let width = fb.width as usize;
     let height = fb.height as usize;
+    if width == 0 || height == 0 {
+        anyhow::bail!("Cannot encode empty framebuffer ({width}x{height}) as PNG");
+    }
     let stride_words = (fb.stride / 4).max(width);
+    let required_words = stride_words
+        .checked_mul(height)
+        .ok_or_else(|| anyhow::anyhow!("Framebuffer size overflow ({stride_words}x{height})"))?;
+    if fb.pixels.len() < required_words {
+        anyhow::bail!(
+            "Truncated framebuffer: pixels.len()={} < required {} ({width}x{height}, stride_words={stride_words})",
+            fb.pixels.len(),
+            required_words
+        );
+    }
 
     // Raw PNG scanlines: filter byte (0 = None) + width * 3 RGB bytes per row.
     let mut raw = Vec::with_capacity(height * (1 + width * 3));
@@ -355,7 +369,7 @@ fn encode_framebuffer_png_rgb24(fb: &FrameBuffer) -> Vec<u8> {
     write_png_chunk(&mut png, b"IHDR", &ihdr);
     write_png_chunk(&mut png, b"IDAT", &zlib);
     write_png_chunk(&mut png, b"IEND", &[]);
-    png
+    Ok(png)
 }
 
 fn write_png_chunk(dst: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
@@ -387,4 +401,20 @@ fn crc32_two(a: &[u8], b: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_png_rejects_truncated_framebuffer_without_panicking() {
+        let fb = FrameBuffer {
+            pixels: vec![0u32; 16],
+            stride: 640 * 4,
+            width: 640,
+            height: 400,
+        };
+        assert!(encode_framebuffer_png_rgb24(&fb).is_err());
+    }
 }

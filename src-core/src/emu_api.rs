@@ -199,14 +199,7 @@ impl EmuCore {
         let fdd_activity = self.take_fdd_activity();
         let hdd_activity = self.take_hdd_activity();
         let tvram = capture.include_tvram.then(|| self.read_tvram().to_vec());
-        let palette = capture.include_palette.then(|| {
-            let (analog_16color, degpal, anapal_grb) = self.inner.data_bus.palette_raw();
-            FramePalette {
-                analog_16color,
-                degpal,
-                anapal_grb,
-            }
-        });
+        let palette = capture.include_palette.then(|| self.read_palette());
         let snapshot = capture.include_snapshot.then(|| self.snapshot());
         let text_utf8 = capture
             .include_text_utf8
@@ -254,6 +247,15 @@ impl EmuCore {
 
     pub fn read_tvram(&self) -> [u8; 0x4000] {
         self.inner.read_tvram()
+    }
+
+    pub fn read_palette(&self) -> FramePalette {
+        let (analog_16color, degpal, anapal_grb) = self.inner.data_bus.palette_raw();
+        FramePalette {
+            analog_16color,
+            degpal,
+            anapal_grb,
+        }
     }
 
     pub fn read_gram_plane(&self, bank: usize, plane: usize) -> Option<[u8; PC98_GRAM_PLANE_SIZE]> {

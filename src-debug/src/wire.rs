@@ -56,11 +56,14 @@ pub const IO_TARGET_CBUS_ANY: u8 = 2;
 pub const IO_TARGET_CBUS_SLOT: u8 = 3;
 pub const IO_TARGET_UNMAPPED: u8 = 4;
 
+pub const ACCESS_KNOWN_MASK: u8 = ACCESS_READ | ACCESS_WRITE;
 pub const INT_FILTER_AH: u8 = 1 << 0;
 pub const INT_FILTER_AX: u8 = 1 << 1;
+pub const INT_FILTER_KNOWN_MASK: u8 = INT_FILTER_AH | INT_FILTER_AX;
 
 pub const IRQ_TRIGGER_RAISED: u8 = 1 << 0;
 pub const IRQ_TRIGGER_DELIVERED: u8 = 1 << 1;
+pub const IRQ_TRIGGER_KNOWN_MASK: u8 = IRQ_TRIGGER_RAISED | IRQ_TRIGGER_DELIVERED;
 
 /// Converts `StopReason` into the wire `(stop_reason_u32, break_id_u32)` pair.
 pub const fn stop_reason_to_wire(reason: StopReason) -> (u32, u32) {
@@ -144,11 +147,25 @@ impl WireBreakpointFields {
     /// Validates wire fields and converts them into a `BreakpointKind`.
     pub fn to_debug_kind(self) -> Result<BreakpointKind, String> {
         match self.kind {
-            BP_KIND_EXEC_CS_IP => Ok(BreakpointKind::ExecCsIp {
-                cs: self.seg_or_port_start,
-                ip: self.off_or_port_end,
-            }),
+            BP_KIND_EXEC_CS_IP => {
+                if self.access_mask != 0 || self.flags != 0 {
+                    return Err(format!(
+                        "ExecCsIp breakpoint does not accept access_mask/flags (access_mask=0x{:02X}, flags=0x{:02X})",
+                        self.access_mask, self.flags
+                    ));
+                }
+                Ok(BreakpointKind::ExecCsIp {
+                    cs: self.seg_or_port_start,
+                    ip: self.off_or_port_end,
+                })
+            }
             BP_KIND_EXEC_PHYS => {
+                if self.access_mask != 0 || self.flags != 0 {
+                    return Err(format!(
+                        "ExecPhys breakpoint does not accept access_mask/flags (access_mask=0x{:02X}, flags=0x{:02X})",
+                        self.access_mask, self.flags
+                    ));
+                }
                 if self.addr_start >= MAX_PHYS_ADDR_END {
                     return Err(format!(
                         "phys_pc out of 24-bit range: 0x{:08X}",
@@ -166,11 +183,23 @@ impl WireBreakpointFields {
                         self.addr_start, self.addr_end
                     ));
                 }
-                let mask = self.access_mask & (ACCESS_READ | ACCESS_WRITE);
+                let unknown_access = self.access_mask & !ACCESS_KNOWN_MASK;
+                if unknown_access != 0 {
+                    return Err(format!(
+                        "Unknown memory watchpoint access_mask bits set: 0x{unknown_access:02X}"
+                    ));
+                }
+                let mask = self.access_mask & ACCESS_KNOWN_MASK;
                 if mask == 0 {
                     return Err(
                         "Memory watchpoint access_mask must include READ or WRITE".to_string()
                     );
+                }
+                if self.flags > 1 {
+                    return Err(format!(
+                        "Invalid memory watchpoint flags: 0x{:02X} (expected 0 or 1)",
+                        self.flags
+                    ));
                 }
                 Ok(BreakpointKind::Memory {
                     start_phys: self.addr_start,
@@ -186,7 +215,13 @@ impl WireBreakpointFields {
                         self.seg_or_port_start, self.off_or_port_end
                     ));
                 }
-                let mask = self.access_mask & (ACCESS_READ | ACCESS_WRITE);
+                let unknown_access = self.access_mask & !ACCESS_KNOWN_MASK;
+                if unknown_access != 0 {
+                    return Err(format!(
+                        "Unknown I/O breakpoint access_mask bits set: 0x{unknown_access:02X}"
+                    ));
+                }
+                let mask = self.access_mask & ACCESS_KNOWN_MASK;
                 if mask == 0 {
                     return Err("I/O breakpoint access_mask must include READ or WRITE".to_string());
                 }
@@ -213,16 +248,42 @@ impl WireBreakpointFields {
                     target,
                 })
             }
-            BP_KIND_SOFT_INT => Ok(BreakpointKind::SoftInt {
-                int_num: self.int_or_irq,
-                ah: ((self.flags & INT_FILTER_AH) != 0).then_some(self.int_ah_or_slot),
-                ax: ((self.flags & INT_FILTER_AX) != 0).then_some(self.int_ax),
-            }),
+            BP_KIND_SOFT_INT => {
+                if self.access_mask != 0 {
+                    return Err(format!(
+                        "SoftInt breakpoint does not accept access_mask: 0x{:02X}",
+                        self.access_mask
+                    ));
+                }
+                let unknown_flags = self.flags & !INT_FILTER_KNOWN_MASK;
+                if unknown_flags != 0 {
+                    return Err(format!(
+                        "Unknown SoftInt filter flags bits set: 0x{unknown_flags:02X}"
+                    ));
+                }
+                Ok(BreakpointKind::SoftInt {
+                    int_num: self.int_or_irq,
+                    ah: ((self.flags & INT_FILTER_AH) != 0).then_some(self.int_ah_or_slot),
+                    ax: ((self.flags & INT_FILTER_AX) != 0).then_some(self.int_ax),
+                })
+            }
             BP_KIND_IRQ => {
+                if self.access_mask != 0 {
+                    return Err(format!(
+                        "IRQ breakpoint does not accept access_mask: 0x{:02X}",
+                        self.access_mask
+                    ));
+                }
                 if self.int_or_irq > 15 && self.int_or_irq != 0xFF {
                     return Err(format!(
                         "Invalid IRQ number: {} (expected 0..=15 or 0xFF)",
                         self.int_or_irq
+                    ));
+                }
+                let unknown_flags = self.flags & !IRQ_TRIGGER_KNOWN_MASK;
+                if unknown_flags != 0 {
+                    return Err(format!(
+                        "Unknown IRQ trigger flags bits set: 0x{unknown_flags:02X}"
                     ));
                 }
                 let trig = if self.flags == 0 {
@@ -319,5 +380,77 @@ impl WireBreakpointFields {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_breakpoint_rejects_unknown_flags_and_access_mask_bits() {
+        // IRQ: unknown bit 0x04 must error instead of creating a dead breakpoint
+        let bad_irq = WireBreakpointFields {
+            kind: BP_KIND_IRQ,
+            int_or_irq: 1,
+            flags: 0x04,
+            ..Default::default()
+        };
+        assert!(bad_irq.to_debug_kind().is_err());
+
+        // IRQ: default flags=0 maps to delivered=true
+        let ok_irq = WireBreakpointFields {
+            kind: BP_KIND_IRQ,
+            int_or_irq: 1,
+            flags: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            ok_irq.to_debug_kind().unwrap(),
+            BreakpointKind::Irq {
+                irq: 1,
+                on_raised: false,
+                on_delivered: true,
+            }
+        );
+
+        // SoftInt: unknown bit 0x04 must error
+        let bad_int = WireBreakpointFields {
+            kind: BP_KIND_SOFT_INT,
+            int_or_irq: 0x21,
+            flags: 0x04,
+            ..Default::default()
+        };
+        assert!(bad_int.to_debug_kind().is_err());
+
+        // Memory: unknown access_mask bit 0x04 or flags > 1 must error
+        let bad_mem_access = WireBreakpointFields {
+            kind: BP_KIND_MEMORY,
+            addr_start: 0x1000,
+            addr_end: 0x1001,
+            access_mask: ACCESS_WRITE | 0x04,
+            ..Default::default()
+        };
+        assert!(bad_mem_access.to_debug_kind().is_err());
+
+        let bad_mem_flags = WireBreakpointFields {
+            kind: BP_KIND_MEMORY,
+            addr_start: 0x1000,
+            addr_end: 0x1001,
+            access_mask: ACCESS_READ,
+            flags: 2,
+            ..Default::default()
+        };
+        assert!(bad_mem_flags.to_debug_kind().is_err());
+
+        // IO: unknown access_mask bit 0x80 must error
+        let bad_io = WireBreakpointFields {
+            kind: BP_KIND_IO,
+            seg_or_port_start: 0x60,
+            off_or_port_end: 0x60,
+            access_mask: ACCESS_READ | 0x80,
+            ..Default::default()
+        };
+        assert!(bad_io.to_debug_kind().is_err());
     }
 }

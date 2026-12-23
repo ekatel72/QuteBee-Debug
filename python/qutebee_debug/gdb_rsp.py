@@ -648,6 +648,9 @@ class GdbRspServer:
                 if sub == "del" and len(parts) >= 3:
                     bp_id = int(parts[2])
                     self._session.breakpoints.remove(bp_id)
+                    for key in [k for k, v in self._gdb_bps.items() if v == bp_id]:
+                        del self._gdb_bps[key]
+                    self._bp_id_meta.pop(bp_id, None)
                     return f"Removed BP #{bp_id}"
                 if sub == "clear":
                     self._session.breakpoints.clear()

@@ -248,3 +248,82 @@ fn d1_from_machine_config_enforces_disk_readonly_invariant() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_early_break_mid_frame_populates_requested_final_capture() {
+    let dir = make_temp_dir("d01_early_break");
+    let bios_path = dir.join("bios.rom");
+    let itf_path = dir.join("itf.rom");
+    let cfg_path = dir.join("config.toml");
+
+    let bios = vec![0x90u8; PC98_BIOS_ROM_SIZE];
+    let mut itf = vec![0x90u8; PC98_ITF_ROM_SIZE];
+    itf[0x7FF0..0x7FF5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF8]);
+    itf[0..3].copy_from_slice(&[0x90, 0xEB, 0xFD]);
+    fs::write(&bios_path, &bios).unwrap();
+    fs::write(&itf_path, &itf).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"
+[machine]
+clock_mhz = 10.0
+
+[machine.pc98]
+bios_rom = "./bios.rom"
+itf_rom = "./itf.rom"
+cpu = "v30"
+enable_sound86 = false
+"#,
+    )
+    .unwrap();
+
+    // archive_capacity = 0 forces fast_capture (skip_render = true) on non-final frames.
+    let opts = DebugSessionOptions {
+        load: HeadlessLoadOptions {
+            disk_readonly: true,
+            ..HeadlessLoadOptions::default()
+        },
+        archive_capacity: 0,
+    };
+    let mut session = DebugSession::from_config(&cfg_path, opts).expect("from_config");
+    let bp_id = session.breakpoints_mut().add(
+        qutebee_debug::BreakpointKind::ExecCsIp {
+            cs: 0xF800,
+            ip: 0x0000,
+        },
+        true,
+        false,
+        0,
+    );
+
+    let capture = FrameCaptureOptions {
+        skip_render: false,
+        include_tvram: true,
+        include_palette: true,
+        include_snapshot: true,
+        include_text_utf8: true,
+    };
+    let mut preview_non_empty = false;
+    let res = session.run_until_break_with_preview(10, capture, 0, |frame| {
+        if !frame.framebuffer.pixels.is_empty() {
+            preview_non_empty = true;
+        }
+    });
+
+    assert_eq!(res.stop_reason, StopReason::ObserverBreak(bp_id));
+    assert!(
+        preview_non_empty,
+        "preview callback must receive rendered framebuffer"
+    );
+    assert!(
+        session.capture_rgba_frame().is_some(),
+        "capture_rgba_frame() must succeed after early mid-frame break"
+    );
+    let last = session.last_frame().expect("last_frame");
+    assert!(last.tvram.is_some());
+    assert!(last.palette.is_some());
+    assert!(last.snapshot.is_some());
+    assert!(last.text_utf8.is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}

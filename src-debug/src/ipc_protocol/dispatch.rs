@@ -167,11 +167,28 @@ fn dispatch_inner(
         OP_INSERT_FLOPPY_FILE => {
             let drive = r.read_u32()? as usize;
             let wp = r.read_bool()?;
+            if drive >= 2 {
+                return Err((
+                    IPC_ERR_INVALID_ARG,
+                    format!("Invalid floppy drive index: {drive} (expected 0 or 1)"),
+                ));
+            }
             let path_str = std::str::from_utf8(r.rest())
                 .map_err(|e| (IPC_ERR_UTF8, format!("Invalid UTF-8 path: {e}")))?;
+            if path_str.trim().is_empty() {
+                return Err((
+                    IPC_ERR_INVALID_ARG,
+                    "Floppy image path must not be empty".to_string(),
+                ));
+            }
             session
                 .insert_floppy_file(drive, Path::new(path_str), wp)
-                .map_err(|e| (IPC_ERR_IO, format!("{e:#}")))?;
+                .map_err(|e| {
+                    (
+                        classify_ipc_error(&e, IPC_ERR_INVALID_ARG),
+                        format!("{e:#}"),
+                    )
+                })?;
             Ok(Vec::new())
         }
         OP_EJECT_FLOPPY => {
@@ -458,19 +475,27 @@ fn dispatch_inner(
         }
         OP_TRACE_STATS => Ok(encode_trace_stats(session.trace().stats())),
         OP_DRAIN_TRACE_EXEC => {
-            let items = session.trace_mut().drain_exec(r.read_u32()? as usize);
+            const MAX_ITEMS: usize = (IPC_MAX_PAYLOAD_BYTES - 4) / 24;
+            let max_items = (r.read_u32()? as usize).min(MAX_ITEMS);
+            let items = session.trace_mut().drain_exec(max_items);
             Ok(encode_trace_exec(&items))
         }
         OP_DRAIN_TRACE_IO => {
-            let items = session.trace_mut().drain_io(r.read_u32()? as usize);
+            const MAX_ITEMS: usize = (IPC_MAX_PAYLOAD_BYTES - 4) / 16;
+            let max_items = (r.read_u32()? as usize).min(MAX_ITEMS);
+            let items = session.trace_mut().drain_io(max_items);
             Ok(encode_trace_io(&items))
         }
         OP_DRAIN_TRACE_INT => {
-            let items = session.trace_mut().drain_int(r.read_u32()? as usize);
+            const MAX_ITEMS: usize = (IPC_MAX_PAYLOAD_BYTES - 4) / 16;
+            let max_items = (r.read_u32()? as usize).min(MAX_ITEMS);
+            let items = session.trace_mut().drain_int(max_items);
             Ok(encode_trace_int(&items))
         }
         OP_DRAIN_TRACE_DMA => {
-            let items = session.trace_mut().drain_dma(r.read_u32()? as usize);
+            const MAX_ITEMS: usize = (IPC_MAX_PAYLOAD_BYTES - 4) / 16;
+            let max_items = (r.read_u32()? as usize).min(MAX_ITEMS);
+            let items = session.trace_mut().drain_dma(max_items);
             Ok(encode_trace_dma(&items))
         }
 
@@ -501,4 +526,17 @@ fn archive_frame<'a>(
             ),
         )
     })
+}
+
+fn classify_ipc_error(err: &anyhow::Error, fallback: i32) -> i32 {
+    for cause in err.chain() {
+        if cause.is::<std::io::Error>() {
+            return IPC_ERR_IO;
+        }
+    }
+    let text = format!("{err:#}");
+    if text.contains("not found") || text.contains("No such file") {
+        return IPC_ERR_IO;
+    }
+    fallback
 }

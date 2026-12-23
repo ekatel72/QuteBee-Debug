@@ -15,6 +15,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,17 +90,21 @@ def watch_memory_writers(
 
             snap = emu.snapshot()
             regs_dict = emu.regs.as_dict()
-            exec_entries = emu.trace.drain_exec(4096)
+            keep = max(1, int(recent_trace_count))
+            recent_buf = deque(maxlen=keep)
+            while True:
+                batch = emu.trace.drain_exec(4096)
+                if not batch:
+                    break
+                recent_buf.extend(batch)
+            exec_entries = list(recent_buf)
 
             # Because memory events are evaluated at instruction completion, the last EXEC trace
             # entry identifies the exact instruction that wrote to memory.
             if exec_entries:
                 writer = exec_entries[-1]
                 w_cs, w_ip, w_phys = writer.cs, writer.ip, writer.phys_pc
-                recent = [
-                    (e.cs, e.ip, e.opcode)
-                    for e in exec_entries[-max(1, int(recent_trace_count)) :]
-                ]
+                recent = [(e.cs, e.ip, e.opcode) for e in exec_entries]
             else:
                 w_cs, w_ip, w_phys = regs_dict["cs"], regs_dict["ip"], regs_dict["phys_pc"]
                 recent = []
