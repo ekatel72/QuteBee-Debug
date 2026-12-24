@@ -183,7 +183,6 @@ pub struct Cpu {
     pub(super) hlt_state: bool,
     pub(super) seg_regs: [u16; 4usize],
     pub(super) ip: u16,
-    pub(super) use_seg: u16,
     pub(super) use_seg_id: usize,
     pub(super) cf: u8,
     pub(super) pf: u8,
@@ -233,7 +232,6 @@ impl Cpu {
             hlt_state: false,
             seg_regs: [0; 4usize],
             ip: 0,
-            use_seg: 0,
             use_seg_id: REG_DS,
             cf: 0,
             pf: 0,
@@ -358,10 +356,6 @@ impl Cpu {
 
     pub fn set_seg_override(&mut self, value: bool) {
         self.seg_override = value;
-    }
-
-    pub fn set_use_seg(&mut self, value: u16) {
-        self.use_seg = value;
     }
 
     pub fn set_first_ip(&mut self, value: u16) {
@@ -521,7 +515,6 @@ impl Cpu {
         }
         self.first_ip = self.ip;
         self.use_seg_id = REG_DS;
-        self.use_seg = 0x0000;
     }
 
     pub fn hard_reset(&mut self) {
@@ -568,7 +561,6 @@ impl Cpu {
 
     pub(crate) fn set_use_seg_id(&mut self, seg_id: usize) {
         self.use_seg_id = seg_id;
-        self.use_seg = self.seg_regs[seg_id];
     }
 
     /// Initializes per-instruction transient state before prefix/opcode fetch.
@@ -580,7 +572,6 @@ impl Cpu {
         self.rep_type = REP_NONE;
         self.seg_override = false;
         self.use_seg_id = REG_DS;
-        self.use_seg = self.seg_regs[REG_DS];
         self.first_ip = self.ip;
     }
 
@@ -592,7 +583,6 @@ impl Cpu {
         self.rep_type = resume.rep_type;
         self.seg_override = resume.seg_override;
         self.use_seg_id = resume.use_seg_id;
-        self.use_seg = self.seg_regs[resume.use_seg_id];
         self.first_ip = resume.first_ip;
         self.ip = resume.next_ip;
         self.current_opcode = resume.opcode;

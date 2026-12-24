@@ -237,19 +237,18 @@ fn parse_rtc_datetime(value: &str) -> Result<RtcDateTime> {
     let hour: u32 = t[0].parse()?;
     let minute: u32 = t[1].parse()?;
     let second: u32 = t[2].parse()?;
-    let valid_dt = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|date| date.and_hms_opt(hour, minute, second));
-    if valid_dt.is_none() {
-        bail!("Invalid calendar date/time for --deterministic-rtc: {value}");
-    }
-    Ok(RtcDateTime {
+    let rtc = RtcDateTime {
         year,
         month,
         day,
         hour,
         minute,
         second,
-    })
+    };
+    if !rtc.is_valid() {
+        bail!("Invalid calendar date/time for --deterministic-rtc: {value}");
+    }
+    Ok(rtc)
 }
 
 #[cfg(test)]

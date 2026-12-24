@@ -10,7 +10,7 @@ use super::{
     },
     i286_types::CpuFault,
 };
-use crate::machine::data_bus::DataBus;
+use crate::machine::{data_bus::DataBus, CpuModel};
 
 #[allow(non_snake_case)]
 impl Cpu {
@@ -572,11 +572,17 @@ impl Cpu {
             self.add_rep_zero_cycles(TimingType::RepIns8Base);
             return;
         }
-        let z = databus.read_port_u8(self.regs[REG_DX]);
-        self.mem_write8(databus, REG_ES, self.regs[REG_DI], z);
-        if self.faulted {
+        let Some(phys) = self.translate_write(databus, REG_ES, self.regs[REG_DI], 1) else {
             return;
-        }
+        };
+        let z = databus.read_port_u8(self.regs[REG_DX]);
+        self.refill_prefetch(databus);
+        let addr = if self.cpu_model == CpuModel::V30 {
+            phys & 0x0F_FFFF
+        } else {
+            phys
+        };
+        databus.write8(addr, z);
         if self.df != 0 {
             self.regs[REG_DI] = self.regs[REG_DI].wrapping_sub(1);
         } else {
@@ -592,6 +598,13 @@ impl Cpu {
         }
         if self.rep_type != REP_NONE && self.regs[REG_CX] == 0 {
             self.add_rep_zero_cycles(TimingType::RepIns16Base);
+            return;
+        }
+        if self.is_i286()
+            && self
+                .translate_write(databus, REG_ES, self.regs[REG_DI], 2)
+                .is_none()
+        {
             return;
         }
         let z = databus.read_port_u16(self.regs[REG_DX]);

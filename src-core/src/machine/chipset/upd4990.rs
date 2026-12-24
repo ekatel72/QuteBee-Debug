@@ -21,6 +21,14 @@ pub struct RtcDateTime {
 }
 
 impl RtcDateTime {
+    /// Returns `true` if this date/time is a valid Gregorian calendar timestamp in `1..=9999`.
+    pub fn is_valid(self) -> bool {
+        (1..=9999).contains(&self.year)
+            && NaiveDate::from_ymd_opt(self.year, self.month, self.day)
+                .and_then(|d| d.and_hms_opt(self.hour, self.minute, self.second))
+                .is_some()
+    }
+
     pub fn to_naive(self) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(self.year, self.month.clamp(1, 12), self.day.clamp(1, 31))
             .and_then(|d| {

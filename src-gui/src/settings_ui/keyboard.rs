@@ -254,9 +254,9 @@ impl SettingsUiState {
                     if is_capturing {
                         ui.colored_label(CAPTURE_PROMPT_AMBER, tr.kbd_press_any_key);
                     } else if has_binding {
-                        ui.small(&bound_text);
-                    } else {
                         ui.monospace(&bound_text);
+                    } else {
+                        ui.small(&bound_text);
                     }
 
                     ui.horizontal(|ui| {

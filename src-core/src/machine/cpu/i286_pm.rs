@@ -207,6 +207,19 @@ impl Cpu {
         self.deliver_exception_chain(databus, fault, false);
     }
 
+    fn raise_task_switch_fault(&mut self, databus: &mut DataBus, err: TaskSwitchError) {
+        if err.in_new_task {
+            if self.faulted {
+                return;
+            }
+            self.faulted = true;
+            self.rep_resume = None;
+            self.deliver_exception_chain(databus, err.fault, false);
+        } else {
+            self.raise_fault(databus, err.fault);
+        }
+    }
+
     /// Delivers a hardware IRQ from PIC (or single-step trap `INT 1`).
     pub(crate) fn deliver_hardware_int(
         &mut self,
@@ -633,8 +646,8 @@ impl Cpu {
                     self.raise_fault(databus, CpuFault::np(err_sel));
                     return;
                 }
-                if let Err(f) = self.task_switch(databus, new_cs, TaskSwitchKind::Jmp) {
-                    self.raise_fault(databus, f);
+                if let Err(err) = self.task_switch(databus, new_cs, TaskSwitchKind::Jmp) {
+                    self.raise_task_switch_fault(databus, err);
                 }
             }
             SYS_TYPE_TASK_GATE => {
@@ -643,8 +656,8 @@ impl Cpu {
                     return;
                 }
                 let tss_sel = desc.gate_selector();
-                if let Err(f) = self.task_switch(databus, tss_sel, TaskSwitchKind::Jmp) {
-                    self.raise_fault(databus, f);
+                if let Err(err) = self.task_switch(databus, tss_sel, TaskSwitchKind::Jmp) {
+                    self.raise_task_switch_fault(databus, err);
                 }
             }
             _ => {
@@ -853,8 +866,8 @@ impl Cpu {
                     self.raise_fault(databus, CpuFault::np(err_sel));
                     return;
                 }
-                if let Err(f) = self.task_switch(databus, new_cs, TaskSwitchKind::Call) {
-                    self.raise_fault(databus, f);
+                if let Err(err) = self.task_switch(databus, new_cs, TaskSwitchKind::Call) {
+                    self.raise_task_switch_fault(databus, err);
                 }
             }
             SYS_TYPE_TASK_GATE => {
@@ -863,8 +876,8 @@ impl Cpu {
                     return;
                 }
                 let tss_sel = desc.gate_selector();
-                if let Err(f) = self.task_switch(databus, tss_sel, TaskSwitchKind::Call) {
-                    self.raise_fault(databus, f);
+                if let Err(err) = self.task_switch(databus, tss_sel, TaskSwitchKind::Call) {
+                    self.raise_task_switch_fault(databus, err);
                 }
             }
             _ => {
@@ -1009,8 +1022,8 @@ impl Cpu {
                 return;
             }
             let back_link = Self::read_phys_u16(databus, self.tr_cache.base);
-            if let Err(f) = self.task_switch(databus, back_link, TaskSwitchKind::Iret) {
-                self.raise_fault(databus, f);
+            if let Err(err) = self.task_switch(databus, back_link, TaskSwitchKind::Iret) {
+                self.raise_task_switch_fault(databus, err);
             }
             return;
         }
@@ -1124,9 +1137,10 @@ impl Cpu {
             return;
         }
         self.add_cycles_type(TimingType::Exception);
-        if let Err(f) = self.deliver_vector(databus, vector, None, true, false) {
-            // Software INT failed (e.g. DPL check `#GP` or `#NP`): treat as fault at `first_ip`.
-            self.raise_fault(databus, f);
+        if let Err(err) = self.deliver_vector(databus, vector, None, true, false) {
+            // Software INT failed (e.g. DPL check `#GP`/`#NP` at `first_ip`,
+            // or post-switch fault inside a Task Gate target task).
+            self.raise_task_switch_fault(databus, err);
         }
     }
 
@@ -1135,26 +1149,29 @@ impl Cpu {
         databus: &mut DataBus,
         new_tr: u16,
         kind: TaskSwitchKind,
-    ) -> Result<(), CpuFault> {
+    ) -> Result<(), TaskSwitchError> {
+        let pre_err = TaskSwitchError::pre;
+        let post_err = TaskSwitchError::post;
+
         let err_sel = new_tr & 0xFFFC;
         if err_sel == 0 || (new_tr & 0x0004) != 0 {
-            return Err(CpuFault::ts(err_sel));
+            return Err(pre_err(CpuFault::ts(err_sel)));
         }
         let new_desc = self
             .read_descriptor(databus, new_tr)
-            .map_err(|_| CpuFault::ts(err_sel))?;
+            .map_err(|_| pre_err(CpuFault::ts(err_sel)))?;
         let expected_type = match kind {
             TaskSwitchKind::Iret => SYS_TYPE_TSS_BUSY,
             _ => SYS_TYPE_TSS_AVAIL,
         };
         if !new_desc.is_system() || new_desc.sys_type() != expected_type {
-            return Err(CpuFault::ts(err_sel));
+            return Err(pre_err(CpuFault::ts(err_sel)));
         }
         if !new_desc.is_present() {
-            return Err(CpuFault::np(err_sel));
+            return Err(pre_err(CpuFault::np(err_sel)));
         }
         if new_desc.limit < 0x2B {
-            return Err(CpuFault::ts(err_sel));
+            return Err(pre_err(CpuFault::ts(err_sel)));
         }
 
         // Save outgoing task state into current TSS (if valid)
@@ -1209,6 +1226,7 @@ impl Cpu {
 
         // Load incoming task registers from new TSS
         let new_ip = Self::read_phys_u16(databus, new_base.wrapping_add(0x0E));
+        self.ip = new_ip;
         let mut new_flags = Self::read_phys_u16(databus, new_base.wrapping_add(0x10));
         if matches!(kind, TaskSwitchKind::Call | TaskSwitchKind::Int(_)) {
             new_flags |= 0x4000; // Set NT
@@ -1234,16 +1252,16 @@ impl Cpu {
             self.ldtr_cache = SegmentCache::invalid();
         } else {
             if (new_ldt & 0x0004) != 0 {
-                return Err(CpuFault::ts(new_ldt & 0xFFFC));
+                return Err(post_err(CpuFault::ts(new_ldt & 0xFFFC)));
             }
             let ldt_desc = self
                 .read_descriptor(databus, new_ldt)
-                .map_err(|_| CpuFault::ts(new_ldt & 0xFFFC))?;
+                .map_err(|_| post_err(CpuFault::ts(new_ldt & 0xFFFC)))?;
             if !ldt_desc.is_system() || ldt_desc.sys_type() != SYS_TYPE_LDT {
-                return Err(CpuFault::ts(new_ldt & 0xFFFC));
+                return Err(post_err(CpuFault::ts(new_ldt & 0xFFFC)));
             }
             if !ldt_desc.is_present() {
-                return Err(CpuFault::ts(new_ldt & 0xFFFC));
+                return Err(post_err(CpuFault::ts(new_ldt & 0xFFFC)));
             }
             self.ldtr = new_ldt;
             self.ldtr_cache = ldt_desc.to_cache();
@@ -1252,36 +1270,37 @@ impl Cpu {
         self.parse_flags_word_pm(new_flags, 0, 3);
 
         if (new_cs & 0xFFFC) == 0 {
-            return Err(CpuFault::ts(0));
+            return Err(post_err(CpuFault::ts(0)));
         }
         let mut cs_desc = self
             .read_descriptor(databus, new_cs)
-            .map_err(|_| CpuFault::ts(new_cs & 0xFFFC))?;
+            .map_err(|_| post_err(CpuFault::ts(new_cs & 0xFFFC)))?;
         let cs_cache = cs_desc.to_cache();
         let new_cpl = (new_cs & 3) as u8;
         if !cs_cache.is_code() {
-            return Err(CpuFault::ts(new_cs & 0xFFFC));
+            return Err(post_err(CpuFault::ts(new_cs & 0xFFFC)));
         }
         if cs_cache.is_conforming() {
             if cs_cache.dpl() > new_cpl {
-                return Err(CpuFault::ts(new_cs & 0xFFFC));
+                return Err(post_err(CpuFault::ts(new_cs & 0xFFFC)));
             }
         } else if cs_cache.dpl() != new_cpl {
-            return Err(CpuFault::ts(new_cs & 0xFFFC));
+            return Err(post_err(CpuFault::ts(new_cs & 0xFFFC)));
         }
         if !cs_cache.is_present() {
-            return Err(CpuFault::np(new_cs & 0xFFFC));
+            return Err(post_err(CpuFault::np(new_cs & 0xFFFC)));
         }
         if new_ip > cs_cache.limit {
-            return Err(CpuFault::gp(0));
+            return Err(post_err(CpuFault::gp(0)));
         }
         Self::mark_descriptor_accessed(databus, &mut cs_desc);
         self.cpl = new_cpl;
         self.seg_regs[REG_CS] = new_cs;
         self.seg_cache[REG_CS] = cs_desc.to_cache();
-        self.ip = new_ip;
 
-        let mut ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
+        let mut ss_desc = self
+            .validate_inner_ss(databus, new_ss, new_cpl)
+            .map_err(post_err)?;
         Self::mark_descriptor_accessed(databus, &mut ss_desc);
         self.seg_regs[REG_SS] = new_ss;
         self.seg_cache[REG_SS] = ss_desc.to_cache();
@@ -1293,17 +1312,17 @@ impl Cpu {
             } else {
                 let mut d = self
                     .read_descriptor(databus, sel)
-                    .map_err(|_| CpuFault::ts(sel & 0xFFFC))?;
+                    .map_err(|_| post_err(CpuFault::ts(sel & 0xFFFC)))?;
                 let c = d.to_cache();
                 let rpl = (sel & 3) as u8;
                 if c.is_system()
                     || !c.is_readable()
                     || (!c.is_conforming() && new_cpl.max(rpl) > c.dpl())
                 {
-                    return Err(CpuFault::ts(sel & 0xFFFC));
+                    return Err(post_err(CpuFault::ts(sel & 0xFFFC)));
                 }
                 if !c.is_present() {
-                    return Err(CpuFault::np(sel & 0xFFFC));
+                    return Err(post_err(CpuFault::np(sel & 0xFFFC)));
                 }
                 Self::mark_descriptor_accessed(databus, &mut d);
                 self.seg_regs[seg_id] = sel;
@@ -1314,7 +1333,8 @@ impl Cpu {
         // If task switch was caused by an exception with an error code, push it on the new stack.
         if let TaskSwitchKind::Int(Some(ec)) = kind {
             let mut sp = self.regs[REG_SP];
-            Self::push_to_stack(databus, self.seg_cache[REG_SS], &mut sp, ec, 0)?;
+            Self::push_to_stack(databus, self.seg_cache[REG_SS], &mut sp, ec, 0)
+                .map_err(post_err)?;
             self.regs[REG_SP] = sp;
         }
 
@@ -1517,7 +1537,8 @@ impl Cpu {
                     self.exc_depth = 0;
                     return;
                 }
-                Err(second) => {
+                Err(err) => {
+                    let second = err.fault;
                     if self.exc_depth == 0 {
                         if fault.is_contributory() && second.is_contributory() {
                             self.exc_depth = 1;
@@ -1551,33 +1572,36 @@ impl Cpu {
         error_code: Option<u16>,
         is_software: bool,
         external: bool,
-    ) -> Result<(), CpuFault> {
+    ) -> Result<(), TaskSwitchError> {
         if !self.is_protected_mode() {
             // 80286 Real Mode: uses IDTR (default base=0, limit=0x03FF), no error code pushed.
-            let idt_off = (vector as u32) * 4;
-            if idt_off + 3 > self.idtr.limit as u32 {
-                return Err(CpuFault::gp(0));
-            }
-            let flags = self.build_flags_word();
-            let old_cs = self.seg_regs[REG_CS];
-            let old_ip = self.ip;
-            let mut sp = self.regs[REG_SP];
-            let ss_cache = self.seg_cache[REG_SS];
-            Self::push_to_stack(databus, ss_cache, &mut sp, flags, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
-            self.regs[REG_SP] = sp;
+            return (|| -> Result<(), CpuFault> {
+                let idt_off = (vector as u32) * 4;
+                if idt_off + 3 > self.idtr.limit as u32 {
+                    return Err(CpuFault::gp(0));
+                }
+                let flags = self.build_flags_word();
+                let old_cs = self.seg_regs[REG_CS];
+                let old_ip = self.ip;
+                let mut sp = self.regs[REG_SP];
+                let ss_cache = self.seg_cache[REG_SS];
+                Self::push_to_stack(databus, ss_cache, &mut sp, flags, 0)?;
+                Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
+                Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
+                self.regs[REG_SP] = sp;
 
-            let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
-            let new_ip = Self::read_phys_u16(databus, phys);
-            let new_cs = Self::read_phys_u16(databus, phys.wrapping_add(2));
-            self.seg_regs[REG_CS] = new_cs;
-            self.seg_cache[REG_CS] = SegmentCache::real_mode(new_cs);
-            self.ip = new_ip;
-            self.ifl = 0;
-            self.tf = 0;
-            self.flush_prefetch();
-            return Ok(());
+                let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
+                let new_ip = Self::read_phys_u16(databus, phys);
+                let new_cs = Self::read_phys_u16(databus, phys.wrapping_add(2));
+                self.seg_regs[REG_CS] = new_cs;
+                self.seg_cache[REG_CS] = SegmentCache::real_mode(new_cs);
+                self.ip = new_ip;
+                self.ifl = 0;
+                self.tf = 0;
+                self.flush_prefetch();
+                Ok(())
+            })()
+            .map_err(TaskSwitchError::pre);
         }
 
         // Protected Mode IDT gate lookup
@@ -1585,26 +1609,28 @@ impl Cpu {
         let idt_err = ((vector as u16) << 3) | 2 | ext_bit;
         let idt_off = (vector as u32) * 8;
         if idt_off + 7 > self.idtr.limit as u32 {
-            return Err(CpuFault::gp(idt_err));
+            return Err(TaskSwitchError::pre(CpuFault::gp(idt_err)));
         }
 
         let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
         let gate = RawDescriptor::from_bytes(Self::read_phys_bytes8(databus, phys), phys);
         if !gate.is_system() {
-            return Err(CpuFault::gp(idt_err));
+            return Err(TaskSwitchError::pre(CpuFault::gp(idt_err)));
         }
         let gtype = gate.sys_type();
         if !matches!(
             gtype,
             SYS_TYPE_TASK_GATE | SYS_TYPE_INT_GATE | SYS_TYPE_TRAP_GATE
         ) {
-            return Err(CpuFault::gp(idt_err));
+            return Err(TaskSwitchError::pre(CpuFault::gp(idt_err)));
         }
         if is_software && self.cpl > gate.dpl() {
-            return Err(CpuFault::gp(((vector as u16) << 3) | 2));
+            return Err(TaskSwitchError::pre(CpuFault::gp(
+                ((vector as u16) << 3) | 2,
+            )));
         }
         if !gate.is_present() {
-            return Err(CpuFault::np(idt_err));
+            return Err(TaskSwitchError::pre(CpuFault::np(idt_err)));
         }
 
         if gtype == SYS_TYPE_TASK_GATE {
@@ -1613,79 +1639,82 @@ impl Cpu {
         }
 
         // Interrupt Gate (0x06) or Trap Gate (0x07)
-        let target_sel = gate.gate_selector();
-        let target_off = gate.gate_offset();
-        let t_err = (target_sel & 0xFFFC) | ext_bit;
-        if (target_sel & 0xFFFC) == 0 {
-            return Err(CpuFault::gp(ext_bit));
-        }
-        let mut t_desc = self
-            .read_descriptor(databus, target_sel)
-            .map_err(|_| CpuFault::gp(t_err))?;
-        let t_cache = t_desc.to_cache();
-        if !t_cache.is_code() || t_cache.dpl() > self.cpl {
-            return Err(CpuFault::gp(t_err));
-        }
-        if !t_cache.is_present() {
-            return Err(CpuFault::np(t_err));
-        }
-        if target_off > t_cache.limit {
-            return Err(CpuFault::gp(0));
-        }
-
-        let new_cpl = if t_cache.is_conforming() {
-            self.cpl
-        } else {
-            t_cache.dpl()
-        };
-        let old_flags = self.build_flags_word();
-        let old_cs = self.seg_regs[REG_CS];
-        let old_ip = self.ip;
-
-        if new_cpl < self.cpl {
-            // Privilege transition: switch stack via TSS
-            let (mut new_sp, new_ss) = self.read_tss_ring_stack(databus, new_cpl)?;
-            let mut new_ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
-            let new_ss_cache = new_ss_desc.to_cache();
-
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.seg_regs[REG_SS], 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.regs[REG_SP], 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_flags, 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_cs, 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_ip, 0)?;
-            if let Some(ec) = error_code {
-                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec, 0)?;
+        (|| -> Result<(), CpuFault> {
+            let target_sel = gate.gate_selector();
+            let target_off = gate.gate_offset();
+            let t_err = (target_sel & 0xFFFC) | ext_bit;
+            if (target_sel & 0xFFFC) == 0 {
+                return Err(CpuFault::gp(ext_bit));
+            }
+            let mut t_desc = self
+                .read_descriptor(databus, target_sel)
+                .map_err(|_| CpuFault::gp(t_err))?;
+            let t_cache = t_desc.to_cache();
+            if !t_cache.is_code() || t_cache.dpl() > self.cpl {
+                return Err(CpuFault::gp(t_err));
+            }
+            if !t_cache.is_present() {
+                return Err(CpuFault::np(t_err));
+            }
+            if target_off > t_cache.limit {
+                return Err(CpuFault::gp(0));
             }
 
-            Self::mark_descriptor_accessed(databus, &mut new_ss_desc);
-            self.cpl = new_cpl;
-            self.seg_regs[REG_SS] = new_ss;
-            self.seg_cache[REG_SS] = new_ss_desc.to_cache();
-            self.regs[REG_SP] = new_sp;
-        } else {
-            // Same privilege level
-            let mut sp = self.regs[REG_SP];
-            let ss_cache = self.seg_cache[REG_SS];
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_flags, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
-            if let Some(ec) = error_code {
-                Self::push_to_stack(databus, ss_cache, &mut sp, ec, 0)?;
-            }
-            self.regs[REG_SP] = sp;
-        }
+            let new_cpl = if t_cache.is_conforming() {
+                self.cpl
+            } else {
+                t_cache.dpl()
+            };
+            let old_flags = self.build_flags_word();
+            let old_cs = self.seg_regs[REG_CS];
+            let old_ip = self.ip;
 
-        Self::mark_descriptor_accessed(databus, &mut t_desc);
-        self.seg_regs[REG_CS] = (target_sel & !3) | (self.cpl as u16);
-        self.seg_cache[REG_CS] = t_desc.to_cache();
-        self.ip = target_off;
-        if gtype == SYS_TYPE_INT_GATE {
-            self.ifl = 0;
-        }
-        self.tf = 0;
-        self.nt = 0;
-        self.flush_prefetch();
-        Ok(())
+            if new_cpl < self.cpl {
+                // Privilege transition: switch stack via TSS
+                let (mut new_sp, new_ss) = self.read_tss_ring_stack(databus, new_cpl)?;
+                let mut new_ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
+                let new_ss_cache = new_ss_desc.to_cache();
+
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.seg_regs[REG_SS], 0)?;
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.regs[REG_SP], 0)?;
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_flags, 0)?;
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_cs, 0)?;
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_ip, 0)?;
+                if let Some(ec) = error_code {
+                    Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec, 0)?;
+                }
+
+                Self::mark_descriptor_accessed(databus, &mut new_ss_desc);
+                self.cpl = new_cpl;
+                self.seg_regs[REG_SS] = new_ss;
+                self.seg_cache[REG_SS] = new_ss_desc.to_cache();
+                self.regs[REG_SP] = new_sp;
+            } else {
+                // Same privilege level
+                let mut sp = self.regs[REG_SP];
+                let ss_cache = self.seg_cache[REG_SS];
+                Self::push_to_stack(databus, ss_cache, &mut sp, old_flags, 0)?;
+                Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
+                Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
+                if let Some(ec) = error_code {
+                    Self::push_to_stack(databus, ss_cache, &mut sp, ec, 0)?;
+                }
+                self.regs[REG_SP] = sp;
+            }
+
+            Self::mark_descriptor_accessed(databus, &mut t_desc);
+            self.seg_regs[REG_CS] = (target_sel & !3) | (self.cpl as u16);
+            self.seg_cache[REG_CS] = t_desc.to_cache();
+            self.ip = target_off;
+            if gtype == SYS_TYPE_INT_GATE {
+                self.ifl = 0;
+            }
+            self.tf = 0;
+            self.nt = 0;
+            self.flush_prefetch();
+            Ok(())
+        })()
+        .map_err(TaskSwitchError::pre)
     }
 
     /// Validates a segment selector in 80286 Protected Mode without raising guest faults.
@@ -1763,4 +1792,28 @@ pub(super) enum TaskSwitchKind {
     Call,
     Iret,
     Int(Option<u16>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TaskSwitchError {
+    pub fault: CpuFault,
+    pub in_new_task: bool,
+}
+
+impl TaskSwitchError {
+    #[inline]
+    fn pre(fault: CpuFault) -> Self {
+        Self {
+            fault,
+            in_new_task: false,
+        }
+    }
+
+    #[inline]
+    fn post(fault: CpuFault) -> Self {
+        Self {
+            fault,
+            in_new_task: true,
+        }
+    }
 }

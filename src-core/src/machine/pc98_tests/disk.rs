@@ -351,8 +351,7 @@ fn pc98_sasi_bios_int1b_init_sense_read_write() {
 fn pc98_real_bios_detects_sasi_40mb_hdi_if_present() {
     let bios_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/bios_ux.rom");
     let itf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../roms98/mixed/itf_ux.rom");
-    let hdi_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin98/games/new33d_HDDs/new40.hdi");
+    let hdi_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin98/new33d_HDDs/new40.hdi");
     if !bios_path.exists() || !itf_path.exists() || !hdi_path.exists() {
         return;
     }

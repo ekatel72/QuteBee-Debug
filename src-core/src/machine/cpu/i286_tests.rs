@@ -3,9 +3,8 @@
 // Intel 80286 CPU verification tests:
 // - CPU identification differences vs V30 (PUSH SP, FLAGS F000h, shift & 0x1F, AAM/AAD, SALC, SMSW/SGDT)
 // - 6-byte Prefetch Instruction Queue (self-modifying code, REP STOSB probe, branch flush)
-// - Protected Mode (GDTR/IDTR/LDTR/TR/MSW, 24-bit base, limits, #UD/#NM/#GP/#NP/#SS/#DF/Triple Fault)
+// - Protected Mode (GDTR/IDTR/LDTR/TR/MSW, 24-bit base, limits, #UD/#NM/#GP)
 // - Call Gate privilege switch + parameter copy + RETF outer return
-// - TSS Task Switch (CALL + IRET nested task)
 // - LOADALL (0F 05) 24-bit Real Mode access
 // - PC-98 OUT 0xF0 + SHUT0 Protected -> Real Mode return
 
@@ -318,7 +317,7 @@ fn i286_ud_and_nm_exceptions_push_fault_ip() {
 }
 
 // 4. Protected Mode: 24-bit Addressing, System Instructions, Limit #GP,
-//    Call Gate Privilege Switch, Task Switch, Triple Fault
+//    Call Gate Privilege Switch, LOADALL, SHUT0 Return
 
 #[test]
 fn i286_protected_mode_24bit_access_and_system_instructions() {
@@ -346,8 +345,8 @@ fn i286_protected_mode_24bit_access_and_system_instructions() {
     // - Enable A20 (OUT 0xF2, AL)
     // - LGDT [0100h]
     // - MOV AX, 1; LMSW AX
-    // - JMP FAR 0008:0014
-    // - (at 0x0014) MOV AX, 0x18; MOV SS, AX
+    // - JMP FAR 0008:0012
+    // - (at 0x0012) MOV AX, 0x18; MOV SS, AX
     // - MOV AX, 0x10; MOV DS, AX
     // - Write 0xBEEF to DS:[0010h] (phys 0x110010!)
     // - MOV AX, 0x20; LLDT AX; SLDT CX
@@ -444,8 +443,6 @@ fn i286_call_gate_ring3_to_ring0_and_retf() {
     //   PUSH 0x1234; CALL FAR 0033:0000; MOV DX, AX; INT 3 -> Ring 0 INT 3 handler does HLT!
     let idt = 0x02400;
     write_gate(&mut m, idt, 3 * 8, 0x0008, 0x00A0, 0, 0xE6); // INT 3 286 Interrupt Gate DPL=3 -> 0008:00A0
-    write_phys(&mut m, 0x10108, &[0x3F, 0x00, 0x00, 0x24, 0x00, 0x00]); // IDTR at 0x10108
-                                                                        // Add LIDT [0108h] right after LGDT? Even simpler: set m.cpu.idtr directly after init!
     m.cpu.idtr.base = idt;
     m.cpu.idtr.limit = 0x3F;
 

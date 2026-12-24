@@ -261,8 +261,7 @@ fn p22_observer_irq_and_software_int_breakpoints() {
 #[test]
 fn p22_observer_dma_transfer_hook() {
     // Verify FDC DMA read emits DmaTransferEvent when OBS_DMA is active on DataBus
-    let mut bios = vec![0x90; PC98_BIOS_ROM_SIZE];
-    bios[0] = 0x90;
+    let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
 

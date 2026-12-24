@@ -241,17 +241,22 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<IpcFrame>> {
     let mut header = [0u8; IPC_HEADER_SIZE];
     let mut read_so_far = 0usize;
     while read_so_far < IPC_HEADER_SIZE {
-        let n = reader.read(&mut header[read_so_far..])?;
-        if n == 0 {
-            if read_so_far == 0 {
-                return Ok(None);
+        match reader.read(&mut header[read_so_far..]) {
+            Ok(0) => {
+                if read_so_far == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated IPC frame header",
+                ));
             }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Truncated IPC frame header",
-            ));
+            Ok(n) => {
+                read_so_far += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        read_so_far += n;
     }
 
     if header[0..4] != IPC_MAGIC {

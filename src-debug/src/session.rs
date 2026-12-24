@@ -25,7 +25,10 @@ macro_rules! dispatch_observer {
     ($self:expr, $skip_first:expr, $none_expr:expr, |$obs:ident| $with_obs:expr) => {{
         $self.debug_state.latest_cycles = $self.core.total_cycles();
         match $self.debug_state.observer_tier() {
-            ObserverTier::None => $none_expr,
+            ObserverTier::None => {
+                $self.debug_state.last_exec_break_pc = None;
+                $none_expr
+            }
             ObserverTier::ExecOnly => {
                 let mut $obs = DebugObserver::<false, false, false, false> {
                     state: &mut $self.debug_state,

@@ -61,7 +61,7 @@ pub(crate) unsafe fn c_str_non_empty<'a>(
             format!("{label} is not valid UTF-8: {e}"),
         )
     })?;
-    if s.is_empty() {
+    if s.trim().is_empty() {
         return Err((
             QbStatus::QB_ERR_INVALID_ARG,
             format!("{label} must not be empty"),

@@ -282,12 +282,15 @@ impl QbSessionOptions {
 
         let deterministic_rtc = if self.use_deterministic_rtc != 0 {
             let dt = self.rtc_datetime;
-            if !(1..=12).contains(&dt.month)
-                || !(1..=31).contains(&dt.day)
-                || dt.hour > 23
-                || dt.minute > 59
-                || dt.second > 59
-            {
+            let rtc = RtcDateTime {
+                year: dt.year,
+                month: dt.month,
+                day: dt.day,
+                hour: dt.hour,
+                minute: dt.minute,
+                second: dt.second,
+            };
+            if !rtc.is_valid() {
                 return Err((
                     QbStatus::QB_ERR_INVALID_ARG,
                     format!(
@@ -296,14 +299,7 @@ impl QbSessionOptions {
                     ),
                 ));
             }
-            Some(RtcDateTime {
-                year: dt.year,
-                month: dt.month,
-                day: dt.day,
-                hour: dt.hour,
-                minute: dt.minute,
-                second: dt.second,
-            })
+            Some(rtc)
         } else {
             None
         };
@@ -469,6 +465,15 @@ impl QbBreakpointSpec {
     }
 
     pub(crate) fn to_debug_kind(self) -> Result<BreakpointKind, (QbStatus, String)> {
+        if self._reserved != [0; 3] {
+            return Err((
+                QbStatus::QB_ERR_INVALID_ARG,
+                format!(
+                    "QbBreakpointSpec._reserved must be [0, 0, 0], got {:?}",
+                    self._reserved
+                ),
+            ));
+        }
         wire::WireBreakpointFields {
             kind: self.kind,
             access_mask: self.access_mask,

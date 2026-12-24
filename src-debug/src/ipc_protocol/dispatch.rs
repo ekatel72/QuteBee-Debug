@@ -284,6 +284,12 @@ fn dispatch_inner(
         OP_ARCHIVE_EXPORT_DIR => {
             let dir_str = std::str::from_utf8(p)
                 .map_err(|e| (IPC_ERR_UTF8, format!("Invalid UTF-8 directory path: {e}")))?;
+            if dir_str.trim().is_empty() {
+                return Err((
+                    IPC_ERR_INVALID_ARG,
+                    "archive export directory path must not be empty".to_string(),
+                ));
+            }
             let arch = session.archive().ok_or_else(|| {
                 (
                     IPC_ERR_INVALID_STATE,

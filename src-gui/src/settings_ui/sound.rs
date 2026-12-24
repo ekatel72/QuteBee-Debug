@@ -166,13 +166,20 @@ impl SettingsUiState {
                     .desired_width((ui.available_width() - 135.0).max(160.0)),
             );
             if resp.changed() {
+                *slot = if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text.clone())
+                };
+                self.sf2_probe_cache = None;
+            }
+            if resp.lost_focus() {
                 let trimmed = text.trim();
                 *slot = if trimmed.is_empty() {
                     None
                 } else {
                     Some(trimmed.to_string())
                 };
-                self.sf2_probe_cache = None;
             }
 
             if ui

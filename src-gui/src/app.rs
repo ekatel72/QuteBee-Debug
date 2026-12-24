@@ -547,6 +547,9 @@ impl QuteBeeApp {
             MenuAction::SetClockMhz(mhz) => {
                 let clamped = clamp_clock_mhz(mhz);
                 self.current_config.machine.clock_mhz = clamped;
+                if self.settings_open {
+                    self.settings_draft.machine.clock_mhz = clamped;
+                }
                 if let Some(runner) = self.runner.as_mut() {
                     runner.apply_live_settings(LiveSettingsUpdate {
                         clock_mhz: clamped,
@@ -569,8 +572,14 @@ impl QuteBeeApp {
             MenuAction::ToggleWriteProtect { drive, protected } => {
                 if drive == 0 {
                     self.current_config.machine.pc98.fd0_write_protect = protected;
+                    if self.settings_open {
+                        self.settings_draft.machine.pc98.fd0_write_protect = protected;
+                    }
                 } else if drive == 1 {
                     self.current_config.machine.pc98.fd1_write_protect = protected;
+                    if self.settings_open {
+                        self.settings_draft.machine.pc98.fd1_write_protect = protected;
+                    }
                 }
                 if drive < 2 {
                     self.last_synced_fdd_wp[drive] = protected;
@@ -971,9 +980,6 @@ impl QuteBeeApp {
         }
 
         self.settings_open = open;
-        if !self.settings_open {
-            self.settings_ui.reset_transient_state();
-        }
 
         if do_cancel {
             self.settings_open = false;
@@ -995,6 +1001,10 @@ impl QuteBeeApp {
                 }
                 Err(e) => self.settings_error = Some(e),
             }
+        }
+
+        if !self.settings_open {
+            self.settings_ui.reset_transient_state();
         }
     }
 
@@ -1293,6 +1303,7 @@ impl eframe::App for QuteBeeApp {
 
     fn on_exit(&mut self) {
         self.persist_window_geometry_on_exit();
+        self.settings_ui.reset_transient_state();
         self.pending_fdd_dialog.clear();
         self.disk_creator.clear_pending();
         self.pending_diag_dialog.clear();

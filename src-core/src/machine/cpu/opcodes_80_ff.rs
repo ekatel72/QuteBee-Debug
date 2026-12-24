@@ -953,9 +953,10 @@ impl Cpu {
             self.set_reg8(REG_AL, rem);
             self.flag_szp8(rem);
         } else {
+            let rem = al % 10;
             self.set_reg8(REG_AH, al / 10);
-            self.set_reg8(REG_AL, al % 10);
-            self.flag_szp16(self.regs[REG_AX]);
+            self.set_reg8(REG_AL, rem);
+            self.flag_szp8(rem);
         }
         self.add_cycles_type(TimingType::Aam);
     }

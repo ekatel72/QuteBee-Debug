@@ -376,10 +376,12 @@ impl Pc98Sasi {
                     }
                 }
                 SasiPhase::Cmd => {
-                    self.cmd[self.cmdpos] = value;
-                    self.cmdpos += 1;
-                    if self.cmdpos >= 6 {
-                        self.check_cmd();
+                    if self.cmdpos < self.cmd.len() {
+                        self.cmd[self.cmdpos] = value;
+                        self.cmdpos += 1;
+                        if self.cmdpos >= self.cmd.len() {
+                            self.check_cmd();
+                        }
                     }
                 }
                 SasiPhase::C2 => {
@@ -417,10 +419,10 @@ impl Pc98Sasi {
                     self.phase = SasiPhase::Free;
                     0x00
                 }
-                SasiPhase::Sense => {
+                SasiPhase::Sense if self.senspos < self.sens.len() => {
                     let ret = self.sens[self.senspos];
                     self.senspos += 1;
-                    if self.senspos >= 4 {
+                    if self.senspos >= self.sens.len() {
                         self.set_stat(0x00);
                     }
                     ret

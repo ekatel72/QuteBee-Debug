@@ -21,8 +21,6 @@ impl SettingsUiState {
         let lang = cfg.ui.language;
         let tr = texts(lang);
 
-        ui.add_space(12.0);
-        ui.separator();
         ui.horizontal(|ui| {
             ui.heading(tr.rd_fdd_heading);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -88,6 +86,8 @@ impl SettingsUiState {
             lang,
         );
 
+        ui.add_space(12.0);
+        ui.separator();
         ui.heading(tr.rd_rom_heading);
         if is_running {
             ui.colored_label(RESTART_REQUIRED_WARNING, tr.rd_rom_restart_warn);
