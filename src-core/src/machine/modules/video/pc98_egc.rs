@@ -56,26 +56,6 @@ const BYTEMASK_D1: [u8; 8] = [0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF];
 
 type PlaneQuad = [[u8; 2]; PC98_GRAM_PLANES];
 
-#[inline]
-fn quad_to_u16s(q: &PlaneQuad) -> [u16; PC98_GRAM_PLANES] {
-    [
-        u16::from_le_bytes(q[0]),
-        u16::from_le_bytes(q[1]),
-        u16::from_le_bytes(q[2]),
-        u16::from_le_bytes(q[3]),
-    ]
-}
-
-#[inline]
-fn u16s_to_quad(w: [u16; PC98_GRAM_PLANES]) -> PlaneQuad {
-    [
-        w[0].to_le_bytes(),
-        w[1].to_le_bytes(),
-        w[2].to_le_bytes(),
-        w[3].to_le_bytes(),
-    ]
-}
-
 #[derive(Debug, Clone)]
 pub struct Pc98Egc {
     access: u16,
@@ -106,12 +86,6 @@ pub struct Pc98Egc {
     sft8bitr: u8,
 
     buf: Box<[[u8; EGC_BUF_LEN]; PC98_GRAM_PLANES]>,
-}
-
-impl Default for Pc98Egc {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Egc {
@@ -190,16 +164,6 @@ impl Pc98Egc {
             _pad: 0,
             remain: self.remain as u32,
         }
-    }
-
-    #[inline]
-    fn set_fg_color(&mut self, color: u8) {
-        self.fgc = u16s_to_quad(MASK_WORD[(color & 0x0F) as usize]);
-    }
-
-    #[inline]
-    fn set_bg_color(&mut self, color: u8) {
-        self.bgc = u16s_to_quad(MASK_WORD[(color & 0x0F) as usize]);
     }
 
     /// 8-bit EGC register write (`0x04A0..=0x04AF`). Ignored unless EGC mode is enabled.
@@ -292,6 +256,170 @@ impl Pc98Egc {
             }
             _ => {}
         }
+    }
+
+    // --- CPU G-RAM Read / Write Interface ---
+
+    pub fn read_byte(&mut self, gram: &Pc98Gram, bank: usize, plane: usize, offset: usize) -> u8 {
+        let off = offset & 0x7FFF;
+        let ext = off & 1;
+        let planes = &gram[bank & 1];
+
+        for p in 0..PC98_GRAM_PLANES {
+            self.lastvram[p][ext] = planes[p][off];
+        }
+
+        if (self.ope & 0x0400) == 0 {
+            let bytes = [
+                self.lastvram[0][ext],
+                self.lastvram[1][ext],
+                self.lastvram[2][ext],
+                self.lastvram[3][ext],
+            ];
+            self.shift_input_byte(ext, bytes);
+        }
+
+        if (self.ope & 0x0300) == 0x0100 {
+            for p in 0..PC98_GRAM_PLANES {
+                self.patreg[p][ext] = planes[p][off];
+            }
+        }
+
+        if (self.ope & 0x2000) == 0 {
+            let pl = ((self.fgbg >> 8) & 3) as usize;
+            if (self.ope & 0x0400) == 0 {
+                self.src[pl][ext]
+            } else {
+                planes[pl][off]
+            }
+        } else {
+            planes[plane & 3][off]
+        }
+    }
+
+    pub fn write_byte(&mut self, gram: &mut Pc98Gram, bank: usize, offset: usize, value: u8) {
+        let off = offset & 0x7FFF;
+        let ext = off & 1;
+        let b = bank & 1;
+
+        if (self.ope & 0x0300) == 0x0200 {
+            for p in 0..PC98_GRAM_PLANES {
+                self.patreg[p][ext] = gram[b][p][off];
+            }
+        }
+
+        let data = self.compute_write_data_byte(gram, b, off, value);
+        let m = self.mask2[ext];
+        if m != 0 {
+            let inv_m = !m;
+            for p in 0..PC98_GRAM_PLANES {
+                if (self.access & (1u16 << p)) == 0 {
+                    gram[b][p][off] = (gram[b][p][off] & inv_m) | (data[p][ext] & m);
+                }
+            }
+        }
+    }
+
+    pub fn read_word_aligned(
+        &mut self,
+        gram: &Pc98Gram,
+        bank: usize,
+        plane: usize,
+        word_off: usize,
+    ) -> u16 {
+        let off = word_off & 0x7FFE;
+        let planes = &gram[bank & 1];
+
+        for p in 0..PC98_GRAM_PLANES {
+            self.lastvram[p] = [planes[p][off], planes[p][off + 1]];
+        }
+
+        if (self.ope & 0x0400) == 0 {
+            self.shift_input_word(self.lastvram);
+        }
+
+        if (self.ope & 0x0300) == 0x0100 {
+            self.patreg = self.lastvram;
+        }
+
+        if (self.ope & 0x2000) == 0 {
+            let pl = ((self.fgbg >> 8) & 3) as usize;
+            if (self.ope & 0x0400) == 0 {
+                u16::from_le_bytes(self.src[pl])
+            } else {
+                u16::from_le_bytes([planes[pl][off], planes[pl][off + 1]])
+            }
+        } else {
+            let p = plane & 3;
+            u16::from_le_bytes([planes[p][off], planes[p][off + 1]])
+        }
+    }
+
+    pub fn write_word_aligned(
+        &mut self,
+        gram: &mut Pc98Gram,
+        bank: usize,
+        word_off: usize,
+        value: u16,
+    ) {
+        let off = word_off & 0x7FFE;
+        let b = bank & 1;
+
+        if (self.ope & 0x0300) == 0x0200 {
+            for p in 0..PC98_GRAM_PLANES {
+                self.patreg[p] = [gram[b][p][off], gram[b][p][off + 1]];
+            }
+        }
+
+        let data = self.compute_write_data_word(gram, b, off, value);
+        let m_lo = self.mask2[0];
+        let m_hi = self.mask2[1];
+        if (m_lo | m_hi) != 0 {
+            let inv_lo = !m_lo;
+            let inv_hi = !m_hi;
+            for p in 0..PC98_GRAM_PLANES {
+                if (self.access & (1u16 << p)) == 0 {
+                    gram[b][p][off] = (gram[b][p][off] & inv_lo) | (data[p][0] & m_lo);
+                    gram[b][p][off + 1] = (gram[b][p][off + 1] & inv_hi) | (data[p][1] & m_hi);
+                }
+            }
+        }
+    }
+
+    pub fn read_u16(&mut self, gram: &Pc98Gram, bank: usize, plane: usize, offset: usize) -> u16 {
+        if (offset & 1) == 0 {
+            self.read_word_aligned(gram, bank, plane, offset)
+        } else if (self.sft & 0x1000) == 0 {
+            let lo = self.read_byte(gram, bank, plane, offset) as u16;
+            let hi = self.read_byte(gram, bank, plane, offset + 1) as u16;
+            lo | (hi << 8)
+        } else {
+            let hi = self.read_byte(gram, bank, plane, offset + 1) as u16;
+            let lo = self.read_byte(gram, bank, plane, offset) as u16;
+            lo | (hi << 8)
+        }
+    }
+
+    pub fn write_u16(&mut self, gram: &mut Pc98Gram, bank: usize, offset: usize, value: u16) {
+        if (offset & 1) == 0 {
+            self.write_word_aligned(gram, bank, offset, value);
+        } else if (self.sft & 0x1000) == 0 {
+            self.write_byte(gram, bank, offset, value as u8);
+            self.write_byte(gram, bank, offset + 1, (value >> 8) as u8);
+        } else {
+            self.write_byte(gram, bank, offset + 1, (value >> 8) as u8);
+            self.write_byte(gram, bank, offset, value as u8);
+        }
+    }
+
+    #[inline]
+    fn set_fg_color(&mut self, color: u8) {
+        self.fgc = u16s_to_quad(MASK_WORD[(color & 0x0F) as usize]);
+    }
+
+    #[inline]
+    fn set_bg_color(&mut self, color: u8) {
+        self.bgc = u16s_to_quad(MASK_WORD[(color & 0x0F) as usize]);
     }
 
     // --- Barrel Shifter (NP2 `memegc.c` / `memegc.x86`) ---
@@ -704,160 +832,32 @@ impl Pc98Egc {
             }
         }
     }
+}
 
-    // --- CPU G-RAM Read / Write Interface ---
-
-    pub fn read_byte(&mut self, gram: &Pc98Gram, bank: usize, plane: usize, offset: usize) -> u8 {
-        let off = offset & 0x7FFF;
-        let ext = off & 1;
-        let planes = &gram[bank & 1];
-
-        for p in 0..PC98_GRAM_PLANES {
-            self.lastvram[p][ext] = planes[p][off];
-        }
-
-        if (self.ope & 0x0400) == 0 {
-            let bytes = [
-                self.lastvram[0][ext],
-                self.lastvram[1][ext],
-                self.lastvram[2][ext],
-                self.lastvram[3][ext],
-            ];
-            self.shift_input_byte(ext, bytes);
-        }
-
-        if (self.ope & 0x0300) == 0x0100 {
-            for p in 0..PC98_GRAM_PLANES {
-                self.patreg[p][ext] = planes[p][off];
-            }
-        }
-
-        if (self.ope & 0x2000) == 0 {
-            let pl = ((self.fgbg >> 8) & 3) as usize;
-            if (self.ope & 0x0400) == 0 {
-                self.src[pl][ext]
-            } else {
-                planes[pl][off]
-            }
-        } else {
-            planes[plane & 3][off]
-        }
+impl Default for Pc98Egc {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    pub fn write_byte(&mut self, gram: &mut Pc98Gram, bank: usize, offset: usize, value: u8) {
-        let off = offset & 0x7FFF;
-        let ext = off & 1;
-        let b = bank & 1;
+#[inline]
+fn quad_to_u16s(q: &PlaneQuad) -> [u16; PC98_GRAM_PLANES] {
+    [
+        u16::from_le_bytes(q[0]),
+        u16::from_le_bytes(q[1]),
+        u16::from_le_bytes(q[2]),
+        u16::from_le_bytes(q[3]),
+    ]
+}
 
-        if (self.ope & 0x0300) == 0x0200 {
-            for p in 0..PC98_GRAM_PLANES {
-                self.patreg[p][ext] = gram[b][p][off];
-            }
-        }
-
-        let data = self.compute_write_data_byte(gram, b, off, value);
-        let m = self.mask2[ext];
-        if m != 0 {
-            let inv_m = !m;
-            for p in 0..PC98_GRAM_PLANES {
-                if (self.access & (1u16 << p)) == 0 {
-                    gram[b][p][off] = (gram[b][p][off] & inv_m) | (data[p][ext] & m);
-                }
-            }
-        }
-    }
-
-    pub fn read_word_aligned(
-        &mut self,
-        gram: &Pc98Gram,
-        bank: usize,
-        plane: usize,
-        word_off: usize,
-    ) -> u16 {
-        let off = word_off & 0x7FFE;
-        let planes = &gram[bank & 1];
-
-        for p in 0..PC98_GRAM_PLANES {
-            self.lastvram[p] = [planes[p][off], planes[p][off + 1]];
-        }
-
-        if (self.ope & 0x0400) == 0 {
-            self.shift_input_word(self.lastvram);
-        }
-
-        if (self.ope & 0x0300) == 0x0100 {
-            self.patreg = self.lastvram;
-        }
-
-        if (self.ope & 0x2000) == 0 {
-            let pl = ((self.fgbg >> 8) & 3) as usize;
-            if (self.ope & 0x0400) == 0 {
-                u16::from_le_bytes(self.src[pl])
-            } else {
-                u16::from_le_bytes([planes[pl][off], planes[pl][off + 1]])
-            }
-        } else {
-            let p = plane & 3;
-            u16::from_le_bytes([planes[p][off], planes[p][off + 1]])
-        }
-    }
-
-    pub fn write_word_aligned(
-        &mut self,
-        gram: &mut Pc98Gram,
-        bank: usize,
-        word_off: usize,
-        value: u16,
-    ) {
-        let off = word_off & 0x7FFE;
-        let b = bank & 1;
-
-        if (self.ope & 0x0300) == 0x0200 {
-            for p in 0..PC98_GRAM_PLANES {
-                self.patreg[p] = [gram[b][p][off], gram[b][p][off + 1]];
-            }
-        }
-
-        let data = self.compute_write_data_word(gram, b, off, value);
-        let m_lo = self.mask2[0];
-        let m_hi = self.mask2[1];
-        if (m_lo | m_hi) != 0 {
-            let inv_lo = !m_lo;
-            let inv_hi = !m_hi;
-            for p in 0..PC98_GRAM_PLANES {
-                if (self.access & (1u16 << p)) == 0 {
-                    gram[b][p][off] = (gram[b][p][off] & inv_lo) | (data[p][0] & m_lo);
-                    gram[b][p][off + 1] = (gram[b][p][off + 1] & inv_hi) | (data[p][1] & m_hi);
-                }
-            }
-        }
-    }
-
-    pub fn read_u16(&mut self, gram: &Pc98Gram, bank: usize, plane: usize, offset: usize) -> u16 {
-        if (offset & 1) == 0 {
-            self.read_word_aligned(gram, bank, plane, offset)
-        } else if (self.sft & 0x1000) == 0 {
-            let lo = self.read_byte(gram, bank, plane, offset) as u16;
-            let hi = self.read_byte(gram, bank, plane, offset + 1) as u16;
-            lo | (hi << 8)
-        } else {
-            let hi = self.read_byte(gram, bank, plane, offset + 1) as u16;
-            let lo = self.read_byte(gram, bank, plane, offset) as u16;
-            lo | (hi << 8)
-        }
-    }
-
-    pub fn write_u16(&mut self, gram: &mut Pc98Gram, bank: usize, offset: usize, value: u16) {
-        if (offset & 1) == 0 {
-            self.write_word_aligned(gram, bank, offset, value);
-        } else if (self.sft & 0x1000) == 0 {
-            self.write_byte(gram, bank, offset, value as u8);
-            self.write_byte(gram, bank, offset + 1, (value >> 8) as u8);
-        } else {
-            self.write_byte(gram, bank, offset + 1, (value >> 8) as u8);
-            self.write_byte(gram, bank, offset, value as u8);
-        }
-    }
+#[inline]
+fn u16s_to_quad(w: [u16; PC98_GRAM_PLANES]) -> PlaneQuad {
+    [
+        w[0].to_le_bytes(),
+        w[1].to_le_bytes(),
+        w[2].to_le_bytes(),
+        w[3].to_le_bytes(),
+    ]
 }
 
 #[cfg(test)]

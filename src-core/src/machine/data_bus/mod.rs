@@ -506,115 +506,6 @@ impl DataBus {
         self.set_audio_volumes(config.pc98.volume);
     }
 
-    fn register_onboard_ports(&mut self) {
-        self.ports.register_ports(
-            DualPic8259::PC98_PORTS,
-            Some(PortsCalleeId::Pc98PicRead),
-            Some(PortsCalleeId::Pc98PicWrite),
-        );
-        self.ports.register_ports(
-            Pit8253::PC98_PORTS,
-            Some(PortsCalleeId::Pc98PitRead),
-            Some(PortsCalleeId::Pc98PitWrite),
-        );
-        self.ports.register_ports(
-            I8237A::PC98_DMAC_PORTS,
-            Some(PortsCalleeId::Pc98DmacReadPort),
-            Some(PortsCalleeId::Pc98DmacWritePort),
-        );
-        self.ports.register_ports(
-            I8237A::PC98_PAGE_PORTS,
-            Some(PortsCalleeId::Pc98DmacReadPage),
-            Some(PortsCalleeId::Pc98DmacWritePage),
-        );
-        self.ports.register_port(
-            I8237A::PC98_BOUND_PORT,
-            None,
-            Some(PortsCalleeId::Pc98DmacWriteBound),
-        );
-        self.ports.register_ports(
-            Pc98SysPort8255::PC98_PORTS,
-            Some(PortsCalleeId::Pc98SysPortRead),
-            Some(PortsCalleeId::Pc98SysPortWrite),
-        );
-        self.ports.register_ports(
-            Pc98Printer8255::PC98_PORTS,
-            Some(PortsCalleeId::Pc98PrinterRead),
-            Some(PortsCalleeId::Pc98PrinterWrite),
-        );
-        self.ports
-            .register_port(Upd4990::PC98_PORT, None, Some(PortsCalleeId::Pc98RtcWrite));
-        self.ports
-            .register_ports(Pc98Nmi::PC98_PORTS, None, Some(PortsCalleeId::Pc98NmiWrite));
-        self.ports.register_ports(
-            Pc98CpuCtrl::PC98_PORTS,
-            Some(PortsCalleeId::Pc98CpuCtrlRead),
-            Some(PortsCalleeId::Pc98CpuCtrlWrite),
-        );
-        self.ports.register_ports(
-            Pc98NecIo::PC98_PORTS,
-            Some(PortsCalleeId::Pc98NecIoRead),
-            Some(PortsCalleeId::Pc98NecIoWrite),
-        );
-        self.ports.register_ports(
-            Pc98Artic::PC98_PORTS,
-            Some(PortsCalleeId::Pc98ArticRead),
-            Some(PortsCalleeId::Pc98ArticWrite),
-        );
-        self.ports.register_ports(
-            Pc98Gdc::PC98_PORTS,
-            Some(PortsCalleeId::Pc98GdcRead),
-            Some(PortsCalleeId::Pc98GdcWrite),
-        );
-        self.ports.register_ports(
-            Pc98Grcg::PC98_PORTS,
-            Some(PortsCalleeId::Pc98GrcgRead),
-            Some(PortsCalleeId::Pc98GrcgWrite),
-        );
-        self.ports
-            .register_ports(Pc98Egc::PC98_PORTS, None, Some(PortsCalleeId::Pc98EgcWrite));
-        self.ports.register_ports(
-            Pc98Crtc::PC98_PORTS,
-            None,
-            Some(PortsCalleeId::Pc98CrtcWrite),
-        );
-        self.ports.register_ports(
-            Pc98CgRom::PC98_PORTS,
-            Some(PortsCalleeId::Pc98CgRomRead),
-            Some(PortsCalleeId::Pc98CgRomWrite),
-        );
-        self.ports.register_ports(
-            Pc98Keyboard::PC98_PORTS,
-            Some(PortsCalleeId::Pc98KbdRead),
-            Some(PortsCalleeId::Pc98KbdWrite),
-        );
-        self.ports.register_ports(
-            Pc98Mouse::PC98_PORTS,
-            Some(PortsCalleeId::Pc98MouseRead),
-            Some(PortsCalleeId::Pc98MouseWrite),
-        );
-        self.ports.register_port(
-            Pc98Mouse::PC98_CTRL_PORT,
-            None,
-            Some(PortsCalleeId::Pc98MouseWrite),
-        );
-        self.ports.register_port(
-            Pc98Mouse::PC98_IRQRATE_PORT,
-            None,
-            Some(PortsCalleeId::Pc98MouseWrite),
-        );
-        self.ports.register_ports(
-            Pc98P3Stubs::RS232C_STUB_PORTS,
-            Some(PortsCalleeId::Pc98Rs232cStubRead),
-            Some(PortsCalleeId::Pc98Rs232cStubWrite),
-        );
-        self.ports.register_ports(
-            Pc98Fdc::PC98_PORTS,
-            Some(PortsCalleeId::Pc98FdcRead),
-            Some(PortsCalleeId::Pc98FdcWrite),
-        );
-    }
-
     /// System reset (ITF reboot) preserving mounted ROMs, font, rhythm WAVs, and FDD/HDD media.
     /// Flushes dirty disk writes before resetting hardware state.
     pub fn reset(&mut self, hard: bool) -> Result<()> {
@@ -793,35 +684,6 @@ impl DataBus {
 
     pub fn take_callees(&mut self) -> Vec<TimerCalleeId> {
         self.timing.take_callees()
-    }
-
-    #[inline]
-    fn read8_raw(&mut self, addr32: u32) -> u8 {
-        match self.mem_map.read(addr32) {
-            Ok((value, is_vram)) => {
-                if is_vram {
-                    let addr = addr32 & 0x0F_FFFF;
-                    if (0xA4000..0xA5000).contains(&addr) {
-                        return self.pc98_video.read_cg_window(addr32);
-                    }
-                    return self.pc98_video.read_gram_u8(addr32);
-                }
-                value
-            }
-            Err(_) => 0xFF,
-        }
-    }
-
-    #[inline]
-    fn write8_raw(&mut self, addr32: u32, value: u8) {
-        if let Ok(true) = self.mem_map.write(addr32, value) {
-            let addr = addr32 & 0x0F_FFFF;
-            if (0xA4000..0xA5000).contains(&addr) {
-                self.pc98_video.write_cg_window(addr32, value);
-            } else {
-                self.pc98_video.write_gram_u8(addr32, value);
-            }
-        }
     }
 
     /// Instruction-stream code/prefetch read (`is_fetch = true` when memory observation is active).
@@ -1047,6 +909,16 @@ impl DataBus {
         self.timing.frame_rate_hz()
     }
 
+    /// Asserts `irq` on the PIC and emits `BusEvent::IrqRaised` when `OBS_INT` is active.
+    #[inline]
+    pub fn raise_irq(&mut self, irq: u8) {
+        self.pic_pc98.doirq(irq);
+        if (self.observe_mask & OBS_INT) != 0 {
+            self.observed_events
+                .push(BusEvent::IrqRaised(IrqEvent { irq }));
+        }
+    }
+
     #[inline]
     pub(crate) fn observe_mask(&self) -> u8 {
         self.observe_mask
@@ -1075,16 +947,6 @@ impl DataBus {
         buf.clear();
         if self.observed_events.capacity() < buf.capacity() {
             self.observed_events = buf;
-        }
-    }
-
-    /// Asserts `irq` on the PIC and emits `BusEvent::IrqRaised` when `OBS_INT` is active.
-    #[inline]
-    pub fn raise_irq(&mut self, irq: u8) {
-        self.pic_pc98.doirq(irq);
-        if (self.observe_mask & OBS_INT) != 0 {
-            self.observed_events
-                .push(BusEvent::IrqRaised(IrqEvent { irq }));
         }
     }
 
@@ -1184,6 +1046,144 @@ impl DataBus {
             1000,
             false,
         ));
+    }
+
+    fn register_onboard_ports(&mut self) {
+        self.ports.register_ports(
+            DualPic8259::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PicRead),
+            Some(PortsCalleeId::Pc98PicWrite),
+        );
+        self.ports.register_ports(
+            Pit8253::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PitRead),
+            Some(PortsCalleeId::Pc98PitWrite),
+        );
+        self.ports.register_ports(
+            I8237A::PC98_DMAC_PORTS,
+            Some(PortsCalleeId::Pc98DmacReadPort),
+            Some(PortsCalleeId::Pc98DmacWritePort),
+        );
+        self.ports.register_ports(
+            I8237A::PC98_PAGE_PORTS,
+            Some(PortsCalleeId::Pc98DmacReadPage),
+            Some(PortsCalleeId::Pc98DmacWritePage),
+        );
+        self.ports.register_port(
+            I8237A::PC98_BOUND_PORT,
+            None,
+            Some(PortsCalleeId::Pc98DmacWriteBound),
+        );
+        self.ports.register_ports(
+            Pc98SysPort8255::PC98_PORTS,
+            Some(PortsCalleeId::Pc98SysPortRead),
+            Some(PortsCalleeId::Pc98SysPortWrite),
+        );
+        self.ports.register_ports(
+            Pc98Printer8255::PC98_PORTS,
+            Some(PortsCalleeId::Pc98PrinterRead),
+            Some(PortsCalleeId::Pc98PrinterWrite),
+        );
+        self.ports
+            .register_port(Upd4990::PC98_PORT, None, Some(PortsCalleeId::Pc98RtcWrite));
+        self.ports
+            .register_ports(Pc98Nmi::PC98_PORTS, None, Some(PortsCalleeId::Pc98NmiWrite));
+        self.ports.register_ports(
+            Pc98CpuCtrl::PC98_PORTS,
+            Some(PortsCalleeId::Pc98CpuCtrlRead),
+            Some(PortsCalleeId::Pc98CpuCtrlWrite),
+        );
+        self.ports.register_ports(
+            Pc98NecIo::PC98_PORTS,
+            Some(PortsCalleeId::Pc98NecIoRead),
+            Some(PortsCalleeId::Pc98NecIoWrite),
+        );
+        self.ports.register_ports(
+            Pc98Artic::PC98_PORTS,
+            Some(PortsCalleeId::Pc98ArticRead),
+            Some(PortsCalleeId::Pc98ArticWrite),
+        );
+        self.ports.register_ports(
+            Pc98Gdc::PC98_PORTS,
+            Some(PortsCalleeId::Pc98GdcRead),
+            Some(PortsCalleeId::Pc98GdcWrite),
+        );
+        self.ports.register_ports(
+            Pc98Grcg::PC98_PORTS,
+            Some(PortsCalleeId::Pc98GrcgRead),
+            Some(PortsCalleeId::Pc98GrcgWrite),
+        );
+        self.ports
+            .register_ports(Pc98Egc::PC98_PORTS, None, Some(PortsCalleeId::Pc98EgcWrite));
+        self.ports.register_ports(
+            Pc98Crtc::PC98_PORTS,
+            None,
+            Some(PortsCalleeId::Pc98CrtcWrite),
+        );
+        self.ports.register_ports(
+            Pc98CgRom::PC98_PORTS,
+            Some(PortsCalleeId::Pc98CgRomRead),
+            Some(PortsCalleeId::Pc98CgRomWrite),
+        );
+        self.ports.register_ports(
+            Pc98Keyboard::PC98_PORTS,
+            Some(PortsCalleeId::Pc98KbdRead),
+            Some(PortsCalleeId::Pc98KbdWrite),
+        );
+        self.ports.register_ports(
+            Pc98Mouse::PC98_PORTS,
+            Some(PortsCalleeId::Pc98MouseRead),
+            Some(PortsCalleeId::Pc98MouseWrite),
+        );
+        self.ports.register_port(
+            Pc98Mouse::PC98_CTRL_PORT,
+            None,
+            Some(PortsCalleeId::Pc98MouseWrite),
+        );
+        self.ports.register_port(
+            Pc98Mouse::PC98_IRQRATE_PORT,
+            None,
+            Some(PortsCalleeId::Pc98MouseWrite),
+        );
+        self.ports.register_ports(
+            Pc98P3Stubs::RS232C_STUB_PORTS,
+            Some(PortsCalleeId::Pc98Rs232cStubRead),
+            Some(PortsCalleeId::Pc98Rs232cStubWrite),
+        );
+        self.ports.register_ports(
+            Pc98Fdc::PC98_PORTS,
+            Some(PortsCalleeId::Pc98FdcRead),
+            Some(PortsCalleeId::Pc98FdcWrite),
+        );
+    }
+
+    #[inline]
+    fn read8_raw(&mut self, addr32: u32) -> u8 {
+        match self.mem_map.read(addr32) {
+            Ok((value, is_vram)) => {
+                if is_vram {
+                    let addr = addr32 & 0x0F_FFFF;
+                    if (0xA4000..0xA5000).contains(&addr) {
+                        return self.pc98_video.read_cg_window(addr32);
+                    }
+                    return self.pc98_video.read_gram_u8(addr32);
+                }
+                value
+            }
+            Err(_) => 0xFF,
+        }
+    }
+
+    #[inline]
+    fn write8_raw(&mut self, addr32: u32, value: u8) {
+        if let Ok(true) = self.mem_map.write(addr32, value) {
+            let addr = addr32 & 0x0F_FFFF;
+            if (0xA4000..0xA5000).contains(&addr) {
+                self.pc98_video.write_cg_window(addr32, value);
+            } else {
+                self.pc98_video.write_gram_u8(addr32, value);
+            }
+        }
     }
 
     fn segment_base(x: u16) -> u32 {

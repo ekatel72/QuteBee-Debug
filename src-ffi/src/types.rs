@@ -35,6 +35,7 @@ pub const QB_STOP_CPU_RESET: u32 = 5;
 pub const QB_DISK_ACTIVITY_IDLE: u8 = 0;
 pub const QB_DISK_ACTIVITY_READ: u8 = 1;
 pub const QB_DISK_ACTIVITY_WRITE: u8 = 2;
+
 // --- Snapshot constants mirrored for cbindgen (verified against qutebee-core at compile time) ---
 pub const SNAPSHOT_ABI_VERSION: u32 = 1;
 pub const SNAPSHOT_CBUS_MAX_SLOTS: usize = 8;
@@ -47,6 +48,77 @@ pub const CBUS_KIND_SASI: u8 = 2;
 pub const CBUS_KIND_IDE: u8 = 3;
 pub const CBUS_KIND_MPU98II: u8 = 4;
 pub const CBUS_KIND_CUSTOM: u8 = 5;
+
+// --- Framebuffer & audio constants (verified against qutebee-core at compile time) ---
+pub const QB_FB_WIDTH: u32 = 640;
+pub const QB_FB_HEIGHT: u32 = 400;
+pub const QB_AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const QB_AUDIO_CHANNELS: u32 = 2;
+
+// --- D4: CPU register patch constants (mirrored for cbindgen & verified at compile time) ---
+pub const CPU_PATCH_AX: u32 = 1 << 0;
+pub const CPU_PATCH_BX: u32 = 1 << 1;
+pub const CPU_PATCH_CX: u32 = 1 << 2;
+pub const CPU_PATCH_DX: u32 = 1 << 3;
+pub const CPU_PATCH_SP: u32 = 1 << 4;
+pub const CPU_PATCH_BP: u32 = 1 << 5;
+pub const CPU_PATCH_SI: u32 = 1 << 6;
+pub const CPU_PATCH_DI: u32 = 1 << 7;
+pub const CPU_PATCH_ES: u32 = 1 << 8;
+pub const CPU_PATCH_CS: u32 = 1 << 9;
+pub const CPU_PATCH_SS: u32 = 1 << 10;
+pub const CPU_PATCH_DS: u32 = 1 << 11;
+pub const CPU_PATCH_IP: u32 = 1 << 12;
+pub const CPU_PATCH_FLAGS: u32 = 1 << 13;
+
+// --- D4: VRAM size constants ---
+pub const QB_TVRAM_SIZE: usize = 0x4000;
+pub const QB_GRAM_PLANE_SIZE: usize = 0x8000;
+
+// --- D4: RunOptions bitmask flags ---
+pub const QB_RUN_NONE: u32 = 0;
+pub const QB_RUN_STOP_ON_HALT: u32 = 1 << 0;
+pub const QB_RUN_STOP_ON_CPU_RESET: u32 = 1 << 1;
+
+// --- D4: Breakpoint / watchpoint constants ---
+pub const QB_BP_KIND_EXEC_CS_IP: u32 = 1;
+pub const QB_BP_KIND_EXEC_PHYS: u32 = 2;
+pub const QB_BP_KIND_MEMORY: u32 = 3;
+pub const QB_BP_KIND_IO: u32 = 4;
+pub const QB_BP_KIND_SOFT_INT: u32 = 5;
+pub const QB_BP_KIND_IRQ: u32 = 6;
+
+pub const QB_ACCESS_READ: u8 = 1 << 0;
+pub const QB_ACCESS_WRITE: u8 = 1 << 1;
+pub const QB_ACCESS_READ_WRITE: u8 = QB_ACCESS_READ | QB_ACCESS_WRITE;
+
+pub const QB_IO_TARGET_ANY: u8 = 0;
+pub const QB_IO_TARGET_ONBOARD: u8 = 1;
+pub const QB_IO_TARGET_CBUS_ANY: u8 = 2;
+pub const QB_IO_TARGET_CBUS_SLOT: u8 = 3;
+pub const QB_IO_TARGET_UNMAPPED: u8 = 4;
+
+pub const QB_INT_FILTER_AH: u8 = 1 << 0;
+pub const QB_INT_FILTER_AX: u8 = 1 << 1;
+
+pub const QB_IRQ_TRIGGER_RAISED: u8 = 1 << 0;
+pub const QB_IRQ_TRIGGER_DELIVERED: u8 = 1 << 1;
+
+// --- D4: Trace constants ---
+pub const QB_TRACE_NONE: u32 = 0;
+pub const QB_TRACE_EXEC: u32 = 1 << 0;
+pub const QB_TRACE_IO: u32 = 1 << 1;
+pub const QB_TRACE_INT: u32 = 1 << 2;
+pub const QB_TRACE_DMA: u32 = 1 << 3;
+pub const QB_TRACE_ALL: u32 = QB_TRACE_EXEC | QB_TRACE_IO | QB_TRACE_INT | QB_TRACE_DMA;
+
+pub const QB_TRACE_INT_SOFTWARE: u8 = 0;
+pub const QB_TRACE_INT_IRQ_RAISED: u8 = 1;
+pub const QB_TRACE_INT_IRQ_DELIVERED: u8 = 2;
+
+pub const QB_TRACE_DMA_VERIFY: u8 = 0;
+pub const QB_TRACE_DMA_WRITE_TO_MEM: u8 = 1;
+pub const QB_TRACE_DMA_READ_FROM_MEM: u8 = 2;
 
 const _: () = {
     assert!(SNAPSHOT_ABI_VERSION == qutebee_core::emu_api::SNAPSHOT_ABI_VERSION);
@@ -100,16 +172,31 @@ const _: () = {
     assert!(QB_IRQ_TRIGGER_DELIVERED == wire::IRQ_TRIGGER_DELIVERED);
 };
 
-// --- Framebuffer & audio constants (verified against qutebee-core at compile time) ---
-pub const QB_FB_WIDTH: u32 = 640;
-pub const QB_FB_HEIGHT: u32 = 400;
-pub const QB_AUDIO_SAMPLE_RATE: u32 = 48_000;
-pub const QB_AUDIO_CHANNELS: u32 = 2;
-
 const _: () = {
     assert!(QB_FB_WIDTH == qutebee_core::types::PC98_FB_WIDTH);
     assert!(QB_FB_HEIGHT == qutebee_core::types::PC98_FB_HEIGHT);
     assert!(QB_AUDIO_SAMPLE_RATE == qutebee_core::types::SAMPLE_RATE as u32);
+};
+
+const _: () = {
+    assert!(CPU_PATCH_AX == qutebee_core::emu_api::CPU_PATCH_AX);
+    assert!(CPU_PATCH_BX == qutebee_core::emu_api::CPU_PATCH_BX);
+    assert!(CPU_PATCH_CX == qutebee_core::emu_api::CPU_PATCH_CX);
+    assert!(CPU_PATCH_DX == qutebee_core::emu_api::CPU_PATCH_DX);
+    assert!(CPU_PATCH_SP == qutebee_core::emu_api::CPU_PATCH_SP);
+    assert!(CPU_PATCH_BP == qutebee_core::emu_api::CPU_PATCH_BP);
+    assert!(CPU_PATCH_SI == qutebee_core::emu_api::CPU_PATCH_SI);
+    assert!(CPU_PATCH_DI == qutebee_core::emu_api::CPU_PATCH_DI);
+    assert!(CPU_PATCH_ES == qutebee_core::emu_api::CPU_PATCH_ES);
+    assert!(CPU_PATCH_CS == qutebee_core::emu_api::CPU_PATCH_CS);
+    assert!(CPU_PATCH_SS == qutebee_core::emu_api::CPU_PATCH_SS);
+    assert!(CPU_PATCH_DS == qutebee_core::emu_api::CPU_PATCH_DS);
+    assert!(CPU_PATCH_IP == qutebee_core::emu_api::CPU_PATCH_IP);
+    assert!(CPU_PATCH_FLAGS == qutebee_core::emu_api::CPU_PATCH_FLAGS);
+};
+
+const _: () = {
+    assert!(QB_GRAM_PLANE_SIZE == qutebee_core::emu_api::PC98_GRAM_PLANE_SIZE);
 };
 
 /// Status code returned by `qutebee-ffi` C ABI functions.
@@ -180,23 +267,6 @@ pub struct QbSessionOptions {
     pub archive_capacity: u32,
 }
 
-impl Default for QbSessionOptions {
-    fn default() -> Self {
-        let defaults = DebugSessionOptions::default();
-        Self {
-            struct_size: size_of::<Self>() as u32,
-            use_deterministic_rtc: 0,
-            disk_readonly: u8::from(defaults.load.disk_readonly),
-            fdd_force_write_protect: u8::from(defaults.load.fdd_force_write_protect),
-            skip_sf2: u8::from(defaults.load.skip_sf2),
-            disable_audio_synth: u8::from(defaults.load.disable_audio_synth),
-            _pad0: [0; 3],
-            rtc_datetime: QbRtcDateTime::default(),
-            archive_capacity: defaults.archive_capacity as u32,
-        }
-    }
-}
-
 impl QbSessionOptions {
     pub(crate) fn to_debug_options(self) -> Result<DebugSessionOptions, (QbStatus, String)> {
         let expected = size_of::<Self>() as u32;
@@ -251,6 +321,23 @@ impl QbSessionOptions {
     }
 }
 
+impl Default for QbSessionOptions {
+    fn default() -> Self {
+        let defaults = DebugSessionOptions::default();
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            use_deterministic_rtc: 0,
+            disk_readonly: u8::from(defaults.load.disk_readonly),
+            fdd_force_write_protect: u8::from(defaults.load.fdd_force_write_protect),
+            skip_sf2: u8::from(defaults.load.skip_sf2),
+            disable_audio_synth: u8::from(defaults.load.disable_audio_synth),
+            _pad0: [0; 3],
+            rtc_datetime: QbRtcDateTime::default(),
+            archive_capacity: defaults.archive_capacity as u32,
+        }
+    }
+}
+
 /// Summary metadata returned by `qb_step_frame` / `qb_step_frames` (`#[repr(C)]`, 56 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -294,114 +381,6 @@ impl QbFrameMeta {
         }
     }
 }
-
-pub(crate) fn stop_reason_to_c(reason: StopReason) -> (u32, u32) {
-    wire::stop_reason_to_wire(reason)
-}
-
-pub(crate) fn disk_activity_to_c(kind: DiskActivityKind) -> u8 {
-    wire::disk_activity_to_wire(kind)
-}
-
-pub(crate) fn capture_flags_to_options(
-    flags: u32,
-) -> Result<FrameCaptureOptions, (QbStatus, String)> {
-    wire::capture_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
-}
-
-pub(crate) fn reset_kind_from_c(kind: u32) -> Result<ResetKind, (QbStatus, String)> {
-    wire::reset_kind_from_wire(kind).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
-}
-
-pub(crate) fn run_flags_to_options(flags: u32) -> Result<RunOptions, (QbStatus, String)> {
-    wire::run_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
-}
-
-// --- D4: CPU register patch constants (mirrored for cbindgen & verified at compile time) ---
-pub const CPU_PATCH_AX: u32 = 1 << 0;
-pub const CPU_PATCH_BX: u32 = 1 << 1;
-pub const CPU_PATCH_CX: u32 = 1 << 2;
-pub const CPU_PATCH_DX: u32 = 1 << 3;
-pub const CPU_PATCH_SP: u32 = 1 << 4;
-pub const CPU_PATCH_BP: u32 = 1 << 5;
-pub const CPU_PATCH_SI: u32 = 1 << 6;
-pub const CPU_PATCH_DI: u32 = 1 << 7;
-pub const CPU_PATCH_ES: u32 = 1 << 8;
-pub const CPU_PATCH_CS: u32 = 1 << 9;
-pub const CPU_PATCH_SS: u32 = 1 << 10;
-pub const CPU_PATCH_DS: u32 = 1 << 11;
-pub const CPU_PATCH_IP: u32 = 1 << 12;
-pub const CPU_PATCH_FLAGS: u32 = 1 << 13;
-
-const _: () = {
-    assert!(CPU_PATCH_AX == qutebee_core::emu_api::CPU_PATCH_AX);
-    assert!(CPU_PATCH_BX == qutebee_core::emu_api::CPU_PATCH_BX);
-    assert!(CPU_PATCH_CX == qutebee_core::emu_api::CPU_PATCH_CX);
-    assert!(CPU_PATCH_DX == qutebee_core::emu_api::CPU_PATCH_DX);
-    assert!(CPU_PATCH_SP == qutebee_core::emu_api::CPU_PATCH_SP);
-    assert!(CPU_PATCH_BP == qutebee_core::emu_api::CPU_PATCH_BP);
-    assert!(CPU_PATCH_SI == qutebee_core::emu_api::CPU_PATCH_SI);
-    assert!(CPU_PATCH_DI == qutebee_core::emu_api::CPU_PATCH_DI);
-    assert!(CPU_PATCH_ES == qutebee_core::emu_api::CPU_PATCH_ES);
-    assert!(CPU_PATCH_CS == qutebee_core::emu_api::CPU_PATCH_CS);
-    assert!(CPU_PATCH_SS == qutebee_core::emu_api::CPU_PATCH_SS);
-    assert!(CPU_PATCH_DS == qutebee_core::emu_api::CPU_PATCH_DS);
-    assert!(CPU_PATCH_IP == qutebee_core::emu_api::CPU_PATCH_IP);
-    assert!(CPU_PATCH_FLAGS == qutebee_core::emu_api::CPU_PATCH_FLAGS);
-};
-
-// --- D4: VRAM size constants ---
-pub const QB_TVRAM_SIZE: usize = 0x4000;
-pub const QB_GRAM_PLANE_SIZE: usize = 0x8000;
-
-const _: () = {
-    assert!(QB_GRAM_PLANE_SIZE == qutebee_core::emu_api::PC98_GRAM_PLANE_SIZE);
-};
-
-// --- D4: RunOptions bitmask flags ---
-pub const QB_RUN_NONE: u32 = 0;
-pub const QB_RUN_STOP_ON_HALT: u32 = 1 << 0;
-pub const QB_RUN_STOP_ON_CPU_RESET: u32 = 1 << 1;
-
-// --- D4: Breakpoint / watchpoint constants ---
-pub const QB_BP_KIND_EXEC_CS_IP: u32 = 1;
-pub const QB_BP_KIND_EXEC_PHYS: u32 = 2;
-pub const QB_BP_KIND_MEMORY: u32 = 3;
-pub const QB_BP_KIND_IO: u32 = 4;
-pub const QB_BP_KIND_SOFT_INT: u32 = 5;
-pub const QB_BP_KIND_IRQ: u32 = 6;
-
-pub const QB_ACCESS_READ: u8 = 1 << 0;
-pub const QB_ACCESS_WRITE: u8 = 1 << 1;
-pub const QB_ACCESS_READ_WRITE: u8 = QB_ACCESS_READ | QB_ACCESS_WRITE;
-
-pub const QB_IO_TARGET_ANY: u8 = 0;
-pub const QB_IO_TARGET_ONBOARD: u8 = 1;
-pub const QB_IO_TARGET_CBUS_ANY: u8 = 2;
-pub const QB_IO_TARGET_CBUS_SLOT: u8 = 3;
-pub const QB_IO_TARGET_UNMAPPED: u8 = 4;
-
-pub const QB_INT_FILTER_AH: u8 = 1 << 0;
-pub const QB_INT_FILTER_AX: u8 = 1 << 1;
-
-pub const QB_IRQ_TRIGGER_RAISED: u8 = 1 << 0;
-pub const QB_IRQ_TRIGGER_DELIVERED: u8 = 1 << 1;
-
-// --- D4: Trace constants ---
-pub const QB_TRACE_NONE: u32 = 0;
-pub const QB_TRACE_EXEC: u32 = 1 << 0;
-pub const QB_TRACE_IO: u32 = 1 << 1;
-pub const QB_TRACE_INT: u32 = 1 << 2;
-pub const QB_TRACE_DMA: u32 = 1 << 3;
-pub const QB_TRACE_ALL: u32 = QB_TRACE_EXEC | QB_TRACE_IO | QB_TRACE_INT | QB_TRACE_DMA;
-
-pub const QB_TRACE_INT_SOFTWARE: u8 = 0;
-pub const QB_TRACE_INT_IRQ_RAISED: u8 = 1;
-pub const QB_TRACE_INT_IRQ_DELIVERED: u8 = 2;
-
-pub const QB_TRACE_DMA_VERIFY: u8 = 0;
-pub const QB_TRACE_DMA_WRITE_TO_MEM: u8 = 1;
-pub const QB_TRACE_DMA_READ_FROM_MEM: u8 = 2;
 
 /// Summary returned by fine-grained execution calls (`qb_step_instruction`, `qb_step_over`,
 /// `qb_run_cycles`, `qb_run_until_break`) (`#[repr(C)]`, 32 bytes).
@@ -469,26 +448,6 @@ pub struct QbBreakpointSpec {
 }
 
 impl QbBreakpointSpec {
-    pub(crate) fn to_debug_kind(self) -> Result<BreakpointKind, (QbStatus, String)> {
-        wire::WireBreakpointFields {
-            kind: self.kind,
-            access_mask: self.access_mask,
-            temporary: self.temporary != 0,
-            enabled: self.enabled != 0,
-            flags: self.flags,
-            ignore_count: self.ignore_count,
-            addr_start: self.addr_start,
-            addr_end: self.addr_end,
-            seg_or_port_start: self.seg_or_port_start,
-            off_or_port_end: self.off_or_port_end,
-            int_ax: self.int_ax,
-            int_or_irq: self.int_or_irq,
-            int_ah_or_slot: self.int_ah_or_slot,
-        }
-        .to_debug_kind()
-        .map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
-    }
-
     pub(crate) fn from_debug(bp: Breakpoint) -> Self {
         let f = wire::WireBreakpointFields::from_debug(bp);
         Self {
@@ -507,6 +466,26 @@ impl QbBreakpointSpec {
             int_ah_or_slot: f.int_ah_or_slot,
             _reserved: [0; 3],
         }
+    }
+
+    pub(crate) fn to_debug_kind(self) -> Result<BreakpointKind, (QbStatus, String)> {
+        wire::WireBreakpointFields {
+            kind: self.kind,
+            access_mask: self.access_mask,
+            temporary: self.temporary != 0,
+            enabled: self.enabled != 0,
+            flags: self.flags,
+            ignore_count: self.ignore_count,
+            addr_start: self.addr_start,
+            addr_end: self.addr_end,
+            seg_or_port_start: self.seg_or_port_start,
+            off_or_port_end: self.off_or_port_end,
+            int_ax: self.int_ax,
+            int_or_irq: self.int_or_irq,
+            int_ah_or_slot: self.int_ah_or_slot,
+        }
+        .to_debug_kind()
+        .map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
     }
 }
 
@@ -668,4 +647,26 @@ impl From<TraceStats> for QbTraceStats {
             dropped_dma: s.dropped_dma,
         }
     }
+}
+
+pub(crate) fn stop_reason_to_c(reason: StopReason) -> (u32, u32) {
+    wire::stop_reason_to_wire(reason)
+}
+
+pub(crate) fn disk_activity_to_c(kind: DiskActivityKind) -> u8 {
+    wire::disk_activity_to_wire(kind)
+}
+
+pub(crate) fn capture_flags_to_options(
+    flags: u32,
+) -> Result<FrameCaptureOptions, (QbStatus, String)> {
+    wire::capture_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
+}
+
+pub(crate) fn reset_kind_from_c(kind: u32) -> Result<ResetKind, (QbStatus, String)> {
+    wire::reset_kind_from_wire(kind).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
+}
+
+pub(crate) fn run_flags_to_options(flags: u32) -> Result<RunOptions, (QbStatus, String)> {
+    wire::run_flags_from_wire(flags).map_err(|msg| (QbStatus::QB_ERR_INVALID_ARG, msg))
 }

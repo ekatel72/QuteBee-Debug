@@ -20,19 +20,6 @@ pub struct RtcDateTime {
     pub second: u32, // 0..=59
 }
 
-impl Default for RtcDateTime {
-    fn default() -> Self {
-        Self {
-            year: 1992,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        }
-    }
-}
-
 impl RtcDateTime {
     pub fn to_naive(self) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(self.year, self.month.clamp(1, 12), self.day.clamp(1, 31))
@@ -45,6 +32,19 @@ impl RtcDateTime {
                     .and_hms_opt(0, 0, 0)
                     .unwrap()
             })
+    }
+}
+
+impl Default for RtcDateTime {
+    fn default() -> Self {
+        Self {
+            year: 1992,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        }
     }
 }
 
@@ -74,12 +74,6 @@ pub struct Upd4990 {
     /// Accumulated emulated seconds (used in `Deterministic` mode).
     virtual_elapsed_secs: f64,
     last_cpu_cycles: u64,
-}
-
-impl Default for Upd4990 {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Upd4990 {
@@ -184,6 +178,10 @@ impl Upd4990 {
         }
     }
 
+    pub fn current_datetime(&self) -> NaiveDateTime {
+        self.base_datetime_without_offset() + Duration::seconds(self.offset_secs)
+    }
+
     fn execute_command(&mut self, cmd: u8) {
         match cmd {
             // 0x00: Register Hold
@@ -227,10 +225,6 @@ impl Upd4990 {
                 base.to_naive() + Duration::seconds(secs)
             }
         }
-    }
-
-    pub fn current_datetime(&self) -> NaiveDateTime {
-        self.base_datetime_without_offset() + Duration::seconds(self.offset_secs)
     }
 
     fn current_time_bcd(&self) -> [u8; 6] {
@@ -280,6 +274,12 @@ impl Upd4990 {
         } else {
             None
         }
+    }
+}
+
+impl Default for Upd4990 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

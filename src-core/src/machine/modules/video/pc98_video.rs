@@ -34,12 +34,6 @@ pub struct Pc98Video {
     fb: Vec<u32>,
 }
 
-impl Default for Pc98Video {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Video {
     pub fn new() -> Self {
         let gram = vec![[[0u8; PC98_GRAM_PLANE_SIZE]; PC98_GRAM_PLANES]; PC98_GRAM_PAGES]
@@ -173,18 +167,6 @@ impl Pc98Video {
         self.flush_slave_fifo();
         self.egc
             .write_port_u16(portnum, value, self.gdc.is_egc_enabled());
-    }
-
-    #[inline]
-    fn decode_gram_addr(addr32: u32) -> Option<(usize, usize)> {
-        let addr = (addr32 & 0x0F_FFFF) as usize;
-        match addr {
-            0xA8000..=0xAFFFF => Some((0, addr - 0xA8000)), // B plane
-            0xB0000..=0xB7FFF => Some((1, addr - 0xB0000)), // R plane
-            0xB8000..=0xBFFFF => Some((2, addr - 0xB8000)), // G plane
-            0xE0000..=0xE7FFF => Some((3, addr - 0xE0000)), // E plane
-            _ => None,
-        }
     }
 
     pub fn read_gram_u8(&mut self, addr32: u32) -> u8 {
@@ -437,6 +419,18 @@ impl Pc98Video {
         self.fb.fill(BG_COLOR);
         self.render_graphics();
         self.render_text(tvram);
+    }
+
+    #[inline]
+    fn decode_gram_addr(addr32: u32) -> Option<(usize, usize)> {
+        let addr = (addr32 & 0x0F_FFFF) as usize;
+        match addr {
+            0xA8000..=0xAFFFF => Some((0, addr - 0xA8000)), // B plane
+            0xB0000..=0xB7FFF => Some((1, addr - 0xB0000)), // R plane
+            0xB8000..=0xBFFFF => Some((2, addr - 0xB8000)), // G plane
+            0xE0000..=0xE7FFF => Some((3, addr - 0xE0000)), // E plane
+            _ => None,
+        }
     }
 
     fn render_graphics(&mut self) {
@@ -790,6 +784,12 @@ impl Pc98Video {
                 }
             }
         }
+    }
+}
+
+impl Default for Pc98Video {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

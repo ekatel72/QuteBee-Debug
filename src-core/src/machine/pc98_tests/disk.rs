@@ -5,8 +5,16 @@ use super::{
     verify_pc98_bios_reads_ipl_from_image,
 };
 use crate::{
-    machine::{cpu::REG_CS, Machine, MachineConfig, Pc98Config, Pc98FddImage},
-    types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
+    machine::{
+        cpu::REG_CS,
+        modules::disk::hdd::{DiskActivityKind, HddImage, HddInterface, SASI_SPECS},
+        Machine, MachineConfig, Pc98Config, Pc98FddImage,
+    },
+    sync_state::{EmuInputEvent, EmuInputKind},
+    types::{
+        generate_temp_path_in, PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE,
+        PC98_SASI_INT_DELAY_CYCLES,
+    },
 };
 use std::collections::VecDeque;
 use std::path::Path;
@@ -68,7 +76,6 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
     }
 
     // 3. Exit MENU v2.41 via CTRL+C (CTRL=0x74, C=0x2B) to reach raw COMMAND.COM A> prompt
-    use crate::sync_state::{EmuInputEvent, EmuInputKind};
     let push_key = |q: &mut VecDeque<EmuInputEvent>, code: u8, pressed: bool| {
         q.push_back(EmuInputEvent {
             kind: EmuInputKind::Key,
@@ -133,8 +140,6 @@ fn pc98_p6_msdos33_boots_to_prompt_and_executes_command() {
 
 #[test]
 fn pc98_p12_dmac_fdc_write_sector_and_flush_on_eject() {
-    use crate::types::generate_temp_path_in;
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -224,9 +229,6 @@ fn pc98_p13_fdd_config_write_protect() {
 
 #[test]
 fn pc98_sasi_dma_ch0_read_write_and_irq9() {
-    use crate::machine::modules::disk::hdd::{HddImage, SASI_SPECS};
-    use crate::types::PC98_SASI_INT_DELAY_CYCLES;
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -283,8 +285,6 @@ fn pc98_sasi_dma_ch0_read_write_and_irq9() {
 
 #[test]
 fn pc98_sasi_bios_int1b_init_sense_read_write() {
-    use crate::machine::modules::disk::hdd::{HddImage, SASI_SPECS};
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -470,8 +470,6 @@ fn pc98_real_fdd_boots_msdos33_with_blank_sasi_40mb_hdd() {
 
 #[test]
 fn pc98_p16_ide_int1b_extended_sense_512b_rw_and_16bit_port_pio() {
-    use crate::machine::modules::disk::hdd::{DiskActivityKind, HddImage, HddInterface};
-
     let mut m = make_pc98_machine(
         vec![0x90; PC98_BIOS_ROM_SIZE],
         vec![0x90; PC98_ITF_ROM_SIZE],
@@ -676,7 +674,6 @@ fn pc98_p16_msdos_dir_detects_floppy_hotswap() {
     for _ in 0..60 {
         m.execute_frame(&mut events);
     }
-    use crate::sync_state::{EmuInputEvent, EmuInputKind};
     let push_key = |q: &mut VecDeque<EmuInputEvent>, code: u8, pressed: bool| {
         q.push_back(EmuInputEvent {
             kind: EmuInputKind::Key,

@@ -44,12 +44,6 @@ pub struct DiskCreatorDialog {
     pending_save: PendingFileDialog<(DiskImageKind, DiskInitFill, PostCreateMount)>,
 }
 
-impl Default for DiskCreatorDialog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DiskCreatorDialog {
     pub fn new() -> Self {
         Self {
@@ -77,41 +71,6 @@ impl DiskCreatorDialog {
 
     pub fn clear_pending(&mut self) {
         self.pending_save.clear();
-    }
-
-    fn current_kind(&self) -> DiskImageKind {
-        match self.category {
-            DiskMediaCategory::Floppy => self.selected_fdd,
-            DiskMediaCategory::SasiHdd => self.selected_hdd,
-            DiskMediaCategory::IdeHdd => self.selected_ide_hdd,
-        }
-    }
-
-    fn current_mount(&self) -> PostCreateMount {
-        match self.category {
-            DiskMediaCategory::Floppy => self
-                .mount_fdd
-                .map(PostCreateMount::Fdd)
-                .unwrap_or(PostCreateMount::None),
-            DiskMediaCategory::SasiHdd | DiskMediaCategory::IdeHdd => self
-                .mount_hdd
-                .map(PostCreateMount::Hdd)
-                .unwrap_or(PostCreateMount::None),
-        }
-    }
-
-    fn ensure_img_extension(path: PathBuf) -> PathBuf {
-        let has_img_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("img"));
-        if has_img_ext {
-            path
-        } else {
-            let mut os = path.into_os_string();
-            os.push(".img");
-            PathBuf::from(os)
-        }
     }
 
     /// Draws the disk creation window and returns `Some(CreatedDiskOutcome)` when a new
@@ -303,5 +262,46 @@ impl DiskCreatorDialog {
 
         self.open = window_open && !close_clicked;
         outcome
+    }
+
+    fn current_kind(&self) -> DiskImageKind {
+        match self.category {
+            DiskMediaCategory::Floppy => self.selected_fdd,
+            DiskMediaCategory::SasiHdd => self.selected_hdd,
+            DiskMediaCategory::IdeHdd => self.selected_ide_hdd,
+        }
+    }
+
+    fn current_mount(&self) -> PostCreateMount {
+        match self.category {
+            DiskMediaCategory::Floppy => self
+                .mount_fdd
+                .map(PostCreateMount::Fdd)
+                .unwrap_or(PostCreateMount::None),
+            DiskMediaCategory::SasiHdd | DiskMediaCategory::IdeHdd => self
+                .mount_hdd
+                .map(PostCreateMount::Hdd)
+                .unwrap_or(PostCreateMount::None),
+        }
+    }
+
+    fn ensure_img_extension(path: PathBuf) -> PathBuf {
+        let has_img_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("img"));
+        if has_img_ext {
+            path
+        } else {
+            let mut os = path.into_os_string();
+            os.push(".img");
+            PathBuf::from(os)
+        }
+    }
+}
+
+impl Default for DiskCreatorDialog {
+    fn default() -> Self {
+        Self::new()
     }
 }

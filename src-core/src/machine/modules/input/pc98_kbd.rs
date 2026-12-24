@@ -5,6 +5,12 @@
 
 use std::collections::VecDeque;
 
+pub const PC98_KEY_SHIFT: u8 = 0x70;
+pub const PC98_KEY_CAPS: u8 = 0x71;
+pub const PC98_KEY_KANA: u8 = 0x72;
+pub const PC98_KEY_GRPH: u8 = 0x73;
+pub const PC98_KEY_CTRL: u8 = 0x74;
+
 const KB_CTR_CAP: usize = 8;
 const KB_BUF_CAP: usize = 128;
 
@@ -16,12 +22,6 @@ const STAT_IDLE_MASK: u8 = 0x85; // DSR | TxE | TxRDY
 const CMD_TXEN: u8 = 0x01;
 const CMD_SBRK: u8 = 0x08;
 const CMD_ER: u8 = 0x10;
-
-pub const PC98_KEY_SHIFT: u8 = 0x70;
-pub const PC98_KEY_CAPS: u8 = 0x71;
-pub const PC98_KEY_KANA: u8 = 0x72;
-pub const PC98_KEY_GRPH: u8 = 0x73;
-pub const PC98_KEY_CTRL: u8 = 0x74;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pc98KbdAction {
@@ -68,12 +68,6 @@ pub struct Pc98Keyboard {
     caps_lock: bool,
     kana_lock: bool,
     pressed_keys: [bool; 0x80],
-}
-
-impl Default for Pc98Keyboard {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Keyboard {
@@ -323,6 +317,12 @@ impl Pc98Keyboard {
             self.status |= STAT_OE;
         }
         Pc98KbdAction::default()
+    }
+}
+
+impl Default for Pc98Keyboard {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -198,15 +198,6 @@ pub(crate) enum BusEvent {
     Dma(DmaTransferEvent),
 }
 
-/// Computes the `DataBus` observation bitmask from an `ExecutionObserver`'s compile-time flags.
-#[inline]
-pub(crate) const fn observer_bus_mask<O: ExecutionObserver + ?Sized>() -> u8 {
-    (if O::WANTS_MEMORY { OBS_MEM } else { 0 })
-        | (if O::WANTS_IO { OBS_IO } else { 0 })
-        | (if O::WANTS_INTERRUPT { OBS_INT } else { 0 })
-        | (if O::WANTS_DMA { OBS_DMA } else { 0 })
-}
-
 /// Static-dispatch observation and breakpoint hook trait.
 ///
 /// Implementors override only the capability constants (`WANTS_*`) and callbacks they need.
@@ -288,6 +279,15 @@ impl ExecutionObserver for NoopObserver {
     const WANTS_IO: bool = false;
     const WANTS_INTERRUPT: bool = false;
     const WANTS_DMA: bool = false;
+}
+
+/// Computes the `DataBus` observation bitmask from an `ExecutionObserver`'s compile-time flags.
+#[inline]
+pub(crate) const fn observer_bus_mask<O: ExecutionObserver + ?Sized>() -> u8 {
+    (if O::WANTS_MEMORY { OBS_MEM } else { 0 })
+        | (if O::WANTS_IO { OBS_IO } else { 0 })
+        | (if O::WANTS_INTERRUPT { OBS_INT } else { 0 })
+        | (if O::WANTS_DMA { OBS_DMA } else { 0 })
 }
 
 #[cfg(test)]

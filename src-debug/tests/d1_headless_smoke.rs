@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use qutebee_core::machine::{MachineConfig, Pc98Config, Pc98FddImage};
 use qutebee_core::types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE};
 use qutebee_debug::{
     CpuRegPatch, DebugSession, DebugSessionOptions, FrameCaptureOptions, HeadlessLoadOptions,
@@ -203,8 +204,6 @@ fn d1_real_config_toml_boot_60_frames_if_present() {
 
 #[test]
 fn d1_from_machine_config_enforces_disk_readonly_invariant() {
-    use qutebee_core::machine::{MachineConfig, Pc98Config, Pc98FddImage};
-
     let dir = make_temp_dir("readonly_invariant");
     let fdd_path = dir.join("disk0.hdm");
     let hdd_path = dir.join("disk0.hdi");

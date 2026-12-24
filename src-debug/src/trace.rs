@@ -84,61 +84,6 @@ pub struct TraceStats {
     pub dropped_dma: u64,
 }
 
-#[derive(Debug)]
-struct TraceRing<T> {
-    buf: VecDeque<T>,
-    dropped: u64,
-}
-
-impl<T> Default for TraceRing<T> {
-    fn default() -> Self {
-        Self {
-            buf: VecDeque::new(),
-            dropped: 0,
-        }
-    }
-}
-
-impl<T> TraceRing<T> {
-    #[inline]
-    fn push(&mut self, capacity: usize, item: T) {
-        if capacity == 0 {
-            return;
-        }
-        if self.buf.len() >= capacity {
-            self.buf.pop_front();
-            self.dropped = self.dropped.saturating_add(1);
-        }
-        self.buf.push_back(item);
-    }
-
-    fn trim(&mut self, capacity: usize) {
-        while self.buf.len() > capacity {
-            self.buf.pop_front();
-        }
-    }
-
-    fn clear(&mut self) {
-        self.buf.clear();
-        self.dropped = 0;
-    }
-
-    fn drain(&mut self, max_items: usize) -> Vec<T> {
-        let n = max_items.min(self.buf.len());
-        self.buf.drain(..n).collect()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[inline]
-    fn dropped(&self) -> u64 {
-        self.dropped
-    }
-}
-
 /// Fixed-capacity ring-buffer execution trace recorder for instructions, I/O, INT/IRQ, and DMA.
 #[derive(Debug, Default)]
 pub struct TraceRecorder {
@@ -355,5 +300,60 @@ impl TraceRecorder {
 
     pub fn drain_dma(&mut self, max_items: usize) -> Vec<TraceDmaEntry> {
         self.dma.drain(max_items)
+    }
+}
+
+#[derive(Debug)]
+struct TraceRing<T> {
+    buf: VecDeque<T>,
+    dropped: u64,
+}
+
+impl<T> TraceRing<T> {
+    #[inline]
+    fn push(&mut self, capacity: usize, item: T) {
+        if capacity == 0 {
+            return;
+        }
+        if self.buf.len() >= capacity {
+            self.buf.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.buf.push_back(item);
+    }
+
+    fn trim(&mut self, capacity: usize) {
+        while self.buf.len() > capacity {
+            self.buf.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.dropped = 0;
+    }
+
+    fn drain(&mut self, max_items: usize) -> Vec<T> {
+        let n = max_items.min(self.buf.len());
+        self.buf.drain(..n).collect()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+impl<T> Default for TraceRing<T> {
+    fn default() -> Self {
+        Self {
+            buf: VecDeque::new(),
+            dropped: 0,
+        }
     }
 }

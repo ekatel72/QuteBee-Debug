@@ -19,7 +19,15 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+
 const IPC_THREAD_NAME: &str = "qutebee-ipc";
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
+const ACCEPT_ERROR_SLEEP: Duration = Duration::from_millis(50);
 
 pub struct IpcServerHandle {
     pub endpoint_url: String,
@@ -77,9 +85,6 @@ impl IpcServerHandle {
             ControlEndpoint::UnixSocket(path) => {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    use std::os::unix::net::UnixListener;
-
                     if path.exists() {
                         let _ = std::fs::remove_file(&path);
                     }
@@ -190,10 +195,6 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     out
 }
-
-const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(250);
-const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
-const ACCEPT_ERROR_SLEEP: Duration = Duration::from_millis(50);
 
 fn run_accept_loop<S, A>(
     label: &str,

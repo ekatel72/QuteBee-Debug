@@ -282,145 +282,249 @@ pub struct HddImage {
     dirty: bool,
 }
 
-fn match_sasi_media_type(
-    sector_size: u32,
-    sectors: u32,
-    surfaces: u32,
-    cylinders: u32,
-) -> Option<u8> {
-    if sector_size != SASI_SECTOR_SIZE as u32 {
-        return None;
+impl HddImage {
+    /// Inspects a host HDD file header (SASI or IDE, up to 2GB) without keeping the file open.
+    pub fn probe(path: &Path) -> Result<HddGeometry> {
+        let mut f = File::open(path)
+            .with_context(|| format!("Failed to open HDD image: {}", path.display()))?;
+        let file_len = f
+            .metadata()
+            .with_context(|| format!("Failed to stat HDD image: {}", path.display()))?
+            .len();
+        let mut hdr = vec![0u8; 512.min(file_len as usize)];
+        f.read_exact(&mut hdr)
+            .with_context(|| format!("Failed to read HDD header: {}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        parse_header_any(&hdr, file_len, ext.as_deref())
     }
-    SASI_SPECS
-        .iter()
-        .find(|spec| {
-            sectors == spec.sectors as u32
-                && surfaces == spec.surfaces as u32
-                && cylinders == spec.cylinders as u32
+
+    /// Compatibility alias for `probe` (returns SASI or IDE geometry).
+    pub fn probe_sasi(path: &Path) -> Result<HddGeometry> {
+        Self::probe(path)
+    }
+
+    /// Opens a host HDD image file (SASI or IDE) for random-access sector I/O.
+    pub fn open(path: &Path) -> Result<Self> {
+        let geometry = Self::probe(path)?;
+        let readonly_meta = std::fs::metadata(path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false);
+
+        let (file, write_protected) = if readonly_meta {
+            let f = File::open(path).with_context(|| {
+                format!("Failed to open read-only HDD image: {}", path.display())
+            })?;
+            (f, true)
+        } else {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(f) => (f, false),
+                Err(_) => {
+                    let f = File::open(path)
+                        .with_context(|| format!("Failed to open HDD image: {}", path.display()))?;
+                    (f, true)
+                }
+            }
+        };
+
+        Ok(Self {
+            storage: HddStorage::File(file),
+            path: Some(path.to_path_buf()),
+            geometry,
+            write_protected,
+            dirty: false,
         })
-        .map(|spec| spec.media_type)
-}
-
-fn validate_hdd_geometry(
-    format: HddImageFormat,
-    header_size: u64,
-    sector_size: u32,
-    sectors: u32,
-    surfaces: u32,
-    cylinders: u32,
-    file_len: u64,
-) -> Result<HddGeometry> {
-    if sector_size != SASI_SECTOR_SIZE as u32 && sector_size != IDE_SECTOR_SIZE as u32 {
-        bail!(
-            "Unsupported PC-98 HDD sector size {sector_size}B \
-             (supported: 256B for SASI/extended, 512B for IDE)."
-        );
-    }
-    if cylinders == 0 || cylinders > u16::MAX as u32 {
-        bail!("Invalid HDD cylinder count: {cylinders}");
-    }
-    if surfaces == 0 || surfaces > 16 {
-        bail!("Invalid HDD head/surface count: {surfaces} (expected 1..=16)");
-    }
-    if sectors == 0 || sectors > 255 {
-        bail!("Invalid HDD sectors-per-track: {sectors} (expected 1..=255)");
     }
 
-    let total_sectors = cylinders
-        .checked_mul(surfaces)
-        .and_then(|v| v.checked_mul(sectors))
-        .context("HDD geometry overflow")?;
-    let body_bytes = (total_sectors as u64)
-        .checked_mul(sector_size as u64)
-        .context("HDD size overflow")?;
-    if body_bytes > HDD_MAX_BYTES {
-        bail!(
-            "HDD image size ({:.1} MB) exceeds maximum supported 2GB limit.",
-            body_bytes as f64 / (1024.0 * 1024.0)
-        );
-    }
-    let required_len = header_size
-        .checked_add(body_bytes)
-        .context("HDD file length overflow")?;
-    if file_len < required_len {
-        bail!(
-            "Truncated {} HDD image: expected at least {required_len} bytes, got {file_len} bytes",
-            format.label()
-        );
+    pub fn open_sasi(path: &Path) -> Result<Self> {
+        Self::open(path)
     }
 
-    let sasi_media_type = match_sasi_media_type(sector_size, sectors, surfaces, cylinders);
-    let interface = if sasi_media_type.is_some() {
-        HddInterface::Sasi
-    } else {
-        HddInterface::Ide
-    };
-
-    Ok(HddGeometry {
-        format,
-        interface,
-        header_size,
-        sector_size: sector_size as u16,
-        sectors: sectors as u8,
-        surfaces: surfaces as u8,
-        cylinders: cylinders as u16,
-        total_sectors,
-        sasi_media_type,
-    })
-}
-
-fn infer_ide_raw_geometry(file_len: u64) -> Option<HddGeometry> {
-    if file_len == 0 || file_len > HDD_MAX_BYTES || !file_len.is_multiple_of(IDE_SECTOR_SIZE as u64)
-    {
-        return None;
+    /// Opens a host HDD image file strictly read-only with an in-memory CoW write overlay.
+    /// Writes remain in memory and `flush()` never modifies the backing file on disk.
+    pub fn open_cow(path: &Path) -> Result<Self> {
+        let geometry = Self::probe(path)?;
+        let file = File::open(path).with_context(|| {
+            format!(
+                "Failed to open HDD image (CoW read-only): {}",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            storage: HddStorage::CowFile {
+                file,
+                overlay: HashMap::new(),
+            },
+            path: Some(path.to_path_buf()),
+            geometry,
+            write_protected: false,
+            dirty: false,
+        })
     }
-    for spec in IDE_RAW_SPECS {
-        if file_len == spec.body_bytes() {
-            return Some(HddGeometry {
-                format: HddImageFormat::RawImg,
-                interface: HddInterface::Ide,
-                header_size: 0,
-                sector_size: IDE_SECTOR_SIZE as u16,
-                sectors: spec.sectors,
-                surfaces: spec.surfaces,
-                cylinders: spec.cylinders,
-                total_sectors: spec.total_sectors(),
-                sasi_media_type: None,
-            });
+
+    /// Creates an in-memory HDD image from raw bytes (primarily for tests).
+    pub fn from_bytes(data: Vec<u8>, path: Option<PathBuf>) -> Result<Self> {
+        let ext = path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let hdr_len = data.len().min(512);
+        let geometry = parse_header_any(&data[..hdr_len], data.len() as u64, ext.as_deref())?;
+        Ok(Self {
+            storage: HddStorage::Memory(data),
+            path,
+            geometry,
+            write_protected: false,
+            dirty: false,
+        })
+    }
+
+    pub fn from_bytes_sasi(data: Vec<u8>, path: Option<PathBuf>) -> Result<Self> {
+        Self::from_bytes(data, path)
+    }
+
+    pub fn is_cow(&self) -> bool {
+        matches!(self.storage, HddStorage::CowFile { .. })
+    }
+
+    pub fn dirty_sector_count(&self) -> usize {
+        match &self.storage {
+            HddStorage::CowFile { overlay, .. } => overlay.len(),
+            _ => 0,
         }
     }
-    // Generic 512B/sector raw image fallback for >40MB images: try common PC-98 IDE (H, S) pairs.
-    if file_len <= SASI_MAX_BYTES {
-        return None;
+
+    pub fn geometry(&self) -> HddGeometry {
+        self.geometry
     }
-    let total_sectors = file_len / (IDE_SECTOR_SIZE as u64);
-    for &(h, s) in &[
-        (16u64, 32u64),
-        (16, 63),
-        (8, 32),
-        (8, 17),
-        (16, 17),
-        (8, 33),
-    ] {
-        let track_secs = h * s;
-        if total_sectors.is_multiple_of(track_secs) {
-            let cyls = total_sectors / track_secs;
-            if (1..=u16::MAX as u64).contains(&cyls) {
-                return Some(HddGeometry {
-                    format: HddImageFormat::RawImg,
-                    interface: HddInterface::Ide,
-                    header_size: 0,
-                    sector_size: IDE_SECTOR_SIZE as u16,
-                    sectors: s as u8,
-                    surfaces: h as u8,
-                    cylinders: cyls as u16,
-                    total_sectors: total_sectors as u32,
-                    sasi_media_type: None,
-                });
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn read_sector(&mut self, lba: u32, out: &mut [u8]) -> std::result::Result<(), HddError> {
+        let sec_len = self.geometry.sector_size as usize;
+        if out.len() < sec_len {
+            return Err(HddError::IoError);
+        }
+        let off = self.sector_byte_offset(lba)?;
+        match &mut self.storage {
+            HddStorage::File(file) => {
+                file.seek(SeekFrom::Start(off))
+                    .map_err(|_| HddError::IoError)?;
+                file.read_exact(&mut out[..sec_len])
+                    .map_err(|_| HddError::IoError)?;
+            }
+            HddStorage::CowFile { file, overlay } => {
+                if let Some(patched) = overlay.get(&lba) {
+                    out[..sec_len].copy_from_slice(&patched[..sec_len]);
+                } else {
+                    file.seek(SeekFrom::Start(off))
+                        .map_err(|_| HddError::IoError)?;
+                    file.read_exact(&mut out[..sec_len])
+                        .map_err(|_| HddError::IoError)?;
+                }
+            }
+            HddStorage::Memory(buf) => {
+                let start = off as usize;
+                let end = start + sec_len;
+                if end > buf.len() {
+                    return Err(HddError::IoError);
+                }
+                out[..sec_len].copy_from_slice(&buf[start..end]);
             }
         }
+        Ok(())
     }
-    None
+
+    pub fn write_sector(&mut self, lba: u32, src: &[u8]) -> std::result::Result<(), HddError> {
+        if self.write_protected {
+            return Err(HddError::WriteProtected);
+        }
+        let sec_len = self.geometry.sector_size as usize;
+        if src.len() < sec_len {
+            return Err(HddError::IoError);
+        }
+        let off = self.sector_byte_offset(lba)?;
+        match &mut self.storage {
+            HddStorage::File(file) => {
+                file.seek(SeekFrom::Start(off))
+                    .map_err(|_| HddError::IoError)?;
+                file.write_all(&src[..sec_len])
+                    .map_err(|_| HddError::IoError)?;
+            }
+            HddStorage::CowFile { overlay, .. } => {
+                overlay.insert(lba, src[..sec_len].to_vec());
+            }
+            HddStorage::Memory(buf) => {
+                let start = off as usize;
+                let end = start + sec_len;
+                if end > buf.len() {
+                    return Err(HddError::IoError);
+                }
+                buf[start..end].copy_from_slice(&src[..sec_len]);
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Formats one track starting at `lba` (`sectors` sectors filled with `0xE5`).
+    pub fn format_track(&mut self, lba: u32) -> std::result::Result<(), HddError> {
+        if self.write_protected {
+            return Err(HddError::WriteProtected);
+        }
+        if lba >= self.geometry.total_sectors {
+            return Err(HddError::OutOfRange);
+        }
+        let sec_len = self.geometry.sector_size as usize;
+        let fill = [0xE5u8; MAX_HDD_SECTOR_SIZE];
+        let count = self.geometry.sectors as u32;
+        for i in 0..count {
+            let target = lba.saturating_add(i);
+            if target >= self.geometry.total_sectors {
+                break;
+            }
+            self.write_sector(target, &fill[..sec_len])?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        match &mut self.storage {
+            HddStorage::File(file) => {
+                file.flush()
+                    .with_context(|| format!("Failed to flush HDD image: {:?}", self.path))?;
+                file.sync_data()
+                    .with_context(|| format!("Failed to sync HDD image: {:?}", self.path))?;
+                self.dirty = false;
+            }
+            // Non-destructive CoW / in-memory images never write back to the backing file.
+            HddStorage::CowFile { .. } | HddStorage::Memory(_) => {}
+        }
+        Ok(())
+    }
+
+    fn sector_byte_offset(&self, lba: u32) -> std::result::Result<u64, HddError> {
+        if lba >= self.geometry.total_sectors {
+            return Err(HddError::OutOfRange);
+        }
+        Ok(self.geometry.header_size + (lba as u64) * (self.geometry.sector_size as u64))
+    }
 }
 
 fn parse_header_any(header: &[u8], file_len: u64, ext_lower: Option<&str>) -> Result<HddGeometry> {
@@ -542,249 +646,145 @@ fn parse_header_any(header: &[u8], file_len: u64, ext_lower: Option<&str>) -> Re
     );
 }
 
-impl HddImage {
-    /// Inspects a host HDD file header (SASI or IDE, up to 2GB) without keeping the file open.
-    pub fn probe(path: &Path) -> Result<HddGeometry> {
-        let mut f = File::open(path)
-            .with_context(|| format!("Failed to open HDD image: {}", path.display()))?;
-        let file_len = f
-            .metadata()
-            .with_context(|| format!("Failed to stat HDD image: {}", path.display()))?
-            .len();
-        let mut hdr = vec![0u8; 512.min(file_len as usize)];
-        f.read_exact(&mut hdr)
-            .with_context(|| format!("Failed to read HDD header: {}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        parse_header_any(&hdr, file_len, ext.as_deref())
+fn validate_hdd_geometry(
+    format: HddImageFormat,
+    header_size: u64,
+    sector_size: u32,
+    sectors: u32,
+    surfaces: u32,
+    cylinders: u32,
+    file_len: u64,
+) -> Result<HddGeometry> {
+    if sector_size != SASI_SECTOR_SIZE as u32 && sector_size != IDE_SECTOR_SIZE as u32 {
+        bail!(
+            "Unsupported PC-98 HDD sector size {sector_size}B \
+             (supported: 256B for SASI/extended, 512B for IDE)."
+        );
+    }
+    if cylinders == 0 || cylinders > u16::MAX as u32 {
+        bail!("Invalid HDD cylinder count: {cylinders}");
+    }
+    if surfaces == 0 || surfaces > 16 {
+        bail!("Invalid HDD head/surface count: {surfaces} (expected 1..=16)");
+    }
+    if sectors == 0 || sectors > 255 {
+        bail!("Invalid HDD sectors-per-track: {sectors} (expected 1..=255)");
     }
 
-    /// Compatibility alias for `probe` (returns SASI or IDE geometry).
-    pub fn probe_sasi(path: &Path) -> Result<HddGeometry> {
-        Self::probe(path)
+    let total_sectors = cylinders
+        .checked_mul(surfaces)
+        .and_then(|v| v.checked_mul(sectors))
+        .context("HDD geometry overflow")?;
+    let body_bytes = (total_sectors as u64)
+        .checked_mul(sector_size as u64)
+        .context("HDD size overflow")?;
+    if body_bytes > HDD_MAX_BYTES {
+        bail!(
+            "HDD image size ({:.1} MB) exceeds maximum supported 2GB limit.",
+            body_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let required_len = header_size
+        .checked_add(body_bytes)
+        .context("HDD file length overflow")?;
+    if file_len < required_len {
+        bail!(
+            "Truncated {} HDD image: expected at least {required_len} bytes, got {file_len} bytes",
+            format.label()
+        );
     }
 
-    /// Opens a host HDD image file (SASI or IDE) for random-access sector I/O.
-    pub fn open(path: &Path) -> Result<Self> {
-        let geometry = Self::probe(path)?;
-        let readonly_meta = std::fs::metadata(path)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(false);
+    let sasi_media_type = match_sasi_media_type(sector_size, sectors, surfaces, cylinders);
+    let interface = if sasi_media_type.is_some() {
+        HddInterface::Sasi
+    } else {
+        HddInterface::Ide
+    };
 
-        let (file, write_protected) = if readonly_meta {
-            let f = File::open(path).with_context(|| {
-                format!("Failed to open read-only HDD image: {}", path.display())
-            })?;
-            (f, true)
-        } else {
-            match OpenOptions::new().read(true).write(true).open(path) {
-                Ok(f) => (f, false),
-                Err(_) => {
-                    let f = File::open(path)
-                        .with_context(|| format!("Failed to open HDD image: {}", path.display()))?;
-                    (f, true)
-                }
-            }
-        };
+    Ok(HddGeometry {
+        format,
+        interface,
+        header_size,
+        sector_size: sector_size as u16,
+        sectors: sectors as u8,
+        surfaces: surfaces as u8,
+        cylinders: cylinders as u16,
+        total_sectors,
+        sasi_media_type,
+    })
+}
 
-        Ok(Self {
-            storage: HddStorage::File(file),
-            path: Some(path.to_path_buf()),
-            geometry,
-            write_protected,
-            dirty: false,
+fn match_sasi_media_type(
+    sector_size: u32,
+    sectors: u32,
+    surfaces: u32,
+    cylinders: u32,
+) -> Option<u8> {
+    if sector_size != SASI_SECTOR_SIZE as u32 {
+        return None;
+    }
+    SASI_SPECS
+        .iter()
+        .find(|spec| {
+            sectors == spec.sectors as u32
+                && surfaces == spec.surfaces as u32
+                && cylinders == spec.cylinders as u32
         })
-    }
+        .map(|spec| spec.media_type)
+}
 
-    pub fn open_sasi(path: &Path) -> Result<Self> {
-        Self::open(path)
+fn infer_ide_raw_geometry(file_len: u64) -> Option<HddGeometry> {
+    if file_len == 0 || file_len > HDD_MAX_BYTES || !file_len.is_multiple_of(IDE_SECTOR_SIZE as u64)
+    {
+        return None;
     }
-
-    /// Creates an in-memory HDD image from raw bytes (primarily for tests).
-    pub fn from_bytes(data: Vec<u8>, path: Option<PathBuf>) -> Result<Self> {
-        let ext = path
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        let hdr_len = data.len().min(512);
-        let geometry = parse_header_any(&data[..hdr_len], data.len() as u64, ext.as_deref())?;
-        Ok(Self {
-            storage: HddStorage::Memory(data),
-            path,
-            geometry,
-            write_protected: false,
-            dirty: false,
-        })
-    }
-
-    /// Opens a host HDD image file strictly read-only with an in-memory CoW write overlay.
-    /// Writes remain in memory and `flush()` never modifies the backing file on disk.
-    pub fn open_cow(path: &Path) -> Result<Self> {
-        let geometry = Self::probe(path)?;
-        let file = File::open(path).with_context(|| {
-            format!(
-                "Failed to open HDD image (CoW read-only): {}",
-                path.display()
-            )
-        })?;
-        Ok(Self {
-            storage: HddStorage::CowFile {
-                file,
-                overlay: HashMap::new(),
-            },
-            path: Some(path.to_path_buf()),
-            geometry,
-            write_protected: false,
-            dirty: false,
-        })
-    }
-
-    pub fn is_cow(&self) -> bool {
-        matches!(self.storage, HddStorage::CowFile { .. })
-    }
-
-    pub fn dirty_sector_count(&self) -> usize {
-        match &self.storage {
-            HddStorage::CowFile { overlay, .. } => overlay.len(),
-            _ => 0,
+    for spec in IDE_RAW_SPECS {
+        if file_len == spec.body_bytes() {
+            return Some(HddGeometry {
+                format: HddImageFormat::RawImg,
+                interface: HddInterface::Ide,
+                header_size: 0,
+                sector_size: IDE_SECTOR_SIZE as u16,
+                sectors: spec.sectors,
+                surfaces: spec.surfaces,
+                cylinders: spec.cylinders,
+                total_sectors: spec.total_sectors(),
+                sasi_media_type: None,
+            });
         }
     }
-
-    pub fn from_bytes_sasi(data: Vec<u8>, path: Option<PathBuf>) -> Result<Self> {
-        Self::from_bytes(data, path)
+    // Generic 512B/sector raw image fallback for >40MB images: try common PC-98 IDE (H, S) pairs.
+    if file_len <= SASI_MAX_BYTES {
+        return None;
     }
-
-    pub fn geometry(&self) -> HddGeometry {
-        self.geometry
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    pub fn is_write_protected(&self) -> bool {
-        self.write_protected
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    fn sector_byte_offset(&self, lba: u32) -> std::result::Result<u64, HddError> {
-        if lba >= self.geometry.total_sectors {
-            return Err(HddError::OutOfRange);
-        }
-        Ok(self.geometry.header_size + (lba as u64) * (self.geometry.sector_size as u64))
-    }
-
-    pub fn read_sector(&mut self, lba: u32, out: &mut [u8]) -> std::result::Result<(), HddError> {
-        let sec_len = self.geometry.sector_size as usize;
-        if out.len() < sec_len {
-            return Err(HddError::IoError);
-        }
-        let off = self.sector_byte_offset(lba)?;
-        match &mut self.storage {
-            HddStorage::File(file) => {
-                file.seek(SeekFrom::Start(off))
-                    .map_err(|_| HddError::IoError)?;
-                file.read_exact(&mut out[..sec_len])
-                    .map_err(|_| HddError::IoError)?;
-            }
-            HddStorage::CowFile { file, overlay } => {
-                if let Some(patched) = overlay.get(&lba) {
-                    out[..sec_len].copy_from_slice(&patched[..sec_len]);
-                } else {
-                    file.seek(SeekFrom::Start(off))
-                        .map_err(|_| HddError::IoError)?;
-                    file.read_exact(&mut out[..sec_len])
-                        .map_err(|_| HddError::IoError)?;
-                }
-            }
-            HddStorage::Memory(buf) => {
-                let start = off as usize;
-                let end = start + sec_len;
-                if end > buf.len() {
-                    return Err(HddError::IoError);
-                }
-                out[..sec_len].copy_from_slice(&buf[start..end]);
+    let total_sectors = file_len / (IDE_SECTOR_SIZE as u64);
+    for &(h, s) in &[
+        (16u64, 32u64),
+        (16, 63),
+        (8, 32),
+        (8, 17),
+        (16, 17),
+        (8, 33),
+    ] {
+        let track_secs = h * s;
+        if total_sectors.is_multiple_of(track_secs) {
+            let cyls = total_sectors / track_secs;
+            if (1..=u16::MAX as u64).contains(&cyls) {
+                return Some(HddGeometry {
+                    format: HddImageFormat::RawImg,
+                    interface: HddInterface::Ide,
+                    header_size: 0,
+                    sector_size: IDE_SECTOR_SIZE as u16,
+                    sectors: s as u8,
+                    surfaces: h as u8,
+                    cylinders: cyls as u16,
+                    total_sectors: total_sectors as u32,
+                    sasi_media_type: None,
+                });
             }
         }
-        Ok(())
     }
-
-    pub fn write_sector(&mut self, lba: u32, src: &[u8]) -> std::result::Result<(), HddError> {
-        if self.write_protected {
-            return Err(HddError::WriteProtected);
-        }
-        let sec_len = self.geometry.sector_size as usize;
-        if src.len() < sec_len {
-            return Err(HddError::IoError);
-        }
-        let off = self.sector_byte_offset(lba)?;
-        match &mut self.storage {
-            HddStorage::File(file) => {
-                file.seek(SeekFrom::Start(off))
-                    .map_err(|_| HddError::IoError)?;
-                file.write_all(&src[..sec_len])
-                    .map_err(|_| HddError::IoError)?;
-            }
-            HddStorage::CowFile { overlay, .. } => {
-                overlay.insert(lba, src[..sec_len].to_vec());
-            }
-            HddStorage::Memory(buf) => {
-                let start = off as usize;
-                let end = start + sec_len;
-                if end > buf.len() {
-                    return Err(HddError::IoError);
-                }
-                buf[start..end].copy_from_slice(&src[..sec_len]);
-            }
-        }
-        self.dirty = true;
-        Ok(())
-    }
-
-    /// Formats one track starting at `lba` (`sectors` sectors filled with `0xE5`).
-    pub fn format_track(&mut self, lba: u32) -> std::result::Result<(), HddError> {
-        if self.write_protected {
-            return Err(HddError::WriteProtected);
-        }
-        if lba >= self.geometry.total_sectors {
-            return Err(HddError::OutOfRange);
-        }
-        let sec_len = self.geometry.sector_size as usize;
-        let fill = [0xE5u8; MAX_HDD_SECTOR_SIZE];
-        let count = self.geometry.sectors as u32;
-        for i in 0..count {
-            let target = lba.saturating_add(i);
-            if target >= self.geometry.total_sectors {
-                break;
-            }
-            self.write_sector(target, &fill[..sec_len])?;
-        }
-        Ok(())
-    }
-
-    pub fn flush(&mut self) -> Result<()> {
-        if !self.dirty {
-            return Ok(());
-        }
-        match &mut self.storage {
-            HddStorage::File(file) => {
-                file.flush()
-                    .with_context(|| format!("Failed to flush HDD image: {:?}", self.path))?;
-                file.sync_data()
-                    .with_context(|| format!("Failed to sync HDD image: {:?}", self.path))?;
-                self.dirty = false;
-            }
-            // Non-destructive CoW / in-memory images never write back to the backing file.
-            HddStorage::CowFile { .. } | HddStorage::Memory(_) => {}
-        }
-        Ok(())
-    }
+    None
 }
 
 #[cfg(test)]

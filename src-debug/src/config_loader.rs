@@ -104,12 +104,6 @@ pub fn load_machine_config_from_str(
     })
 }
 
-fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
-    opt.as_ref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// Normalizes bounds, trims optional path strings, and clears transient runtime buffers
 /// on `MachineConfig`. Shared by both headless (`src-debug`) and GUI (`src-gui`).
 pub fn normalize_machine_config(mut cfg: MachineConfig) -> MachineConfig {
@@ -173,6 +167,12 @@ pub fn materialize_machine_config(
     load_pc98_hdds(base_dir, &mut machine, opts)?;
     resolve_pc98_midi_sf2(base_dir, &mut machine, opts);
     Ok(machine)
+}
+
+fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
+    opt.as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn load_pc98_roms(

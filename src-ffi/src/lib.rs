@@ -4,11 +4,12 @@ pub mod archive;
 pub mod debug_ctrl;
 pub mod error;
 pub mod execution;
-pub(crate) mod ffi_util;
 pub mod io;
 pub mod lifecycle;
 pub mod state;
 pub mod types;
+
+pub(crate) mod ffi_util;
 
 pub use archive::{
     qb_archive_borrow_audio_f32, qb_archive_borrow_framebuffer, qb_archive_clear,

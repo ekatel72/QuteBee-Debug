@@ -79,12 +79,6 @@ pub struct Pc98Pcm86 {
     buffer: Box<[u8; PCM86_BUFSIZE]>,
 }
 
-impl Default for Pc98Pcm86 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Pcm86 {
     pub fn new() -> Self {
         let buffer: Box<[u8; PCM86_BUFSIZE]> = vec![0u8; PCM86_BUFSIZE]
@@ -190,38 +184,6 @@ impl Pc98Pcm86 {
             self.irqflag,
             self.realbuf,
         )
-    }
-
-    fn advance_virtual_clock(&mut self, cpu_cycles: u64) -> u64 {
-        let now_q6 = cpu_cycles << 6;
-        let mut past_q6 = now_q6.saturating_sub(self.lastclock_q6);
-        let step = self.stepclock_q6.max(1);
-        if past_q6 >= step {
-            let cnt = past_q6 / step;
-            self.lastclock_q6 = self.lastclock_q6.saturating_add(cnt * step);
-            past_q6 -= cnt * step;
-            if (self.fifo & 0x80) != 0 {
-                let dec = (cnt.min(0x10_0000) as i32) << self.stepbit;
-                self.virbuf -= dec;
-                if self.virbuf < 0 {
-                    self.virbuf &= self.stepmask;
-                }
-            }
-        }
-        past_q6
-    }
-
-    fn calc_next_irq_cycles(&self) -> Option<u64> {
-        if (self.fifo & 0x80) == 0 || (self.fifo & 0x20) == 0 || !self.reqirq {
-            return None;
-        }
-        let diff = self.virbuf - self.fifosize;
-        if diff <= 0 {
-            return Some(1);
-        }
-        let frames = ((diff + self.stepmask) >> self.stepbit).max(1) as u64;
-        let cycles = ((frames.saturating_mul(self.stepclock_q6)) >> 6).max(1);
-        Some(cycles)
     }
 
     pub fn intrq(&mut self, cpu_cycles: u64) -> bool {
@@ -384,6 +346,76 @@ impl Pc98Pcm86 {
             }
         }
         action
+    }
+
+    pub fn mix_pcm(&mut self, pcm: &mut [i32], frames: usize, cpu_cycles: u64) -> Pcm86Action {
+        let mut action = Pcm86Action::default();
+        if frames == 0 || (self.fifo & 0x80) == 0 || self.div == 0 {
+            return action;
+        }
+        match self.dactrl & 0x70 {
+            0x00 | 0x40 => {} // muted
+            0x10 => self.mix_mono16(pcm, frames, 1),
+            0x20 => self.mix_mono16(pcm, frames, 0),
+            0x30 => self.mix_stereo16(pcm, frames),
+            0x50 => self.mix_mono8(pcm, frames, 1),
+            0x60 => self.mix_mono8(pcm, frames, 0),
+            0x70 => self.mix_stereo8(pcm, frames),
+            _ => {}
+        }
+
+        // Sync virtual FIFO level and catch up rescue drift (NP2 pcm86gen_checkbuf)
+        self.advance_virtual_clock(cpu_cycles);
+        let bufs = self.realbuf - self.virbuf;
+        if bufs < 0 {
+            let delta = bufs & !3;
+            self.virbuf = (self.virbuf + delta).max(0);
+        } else {
+            let excess = bufs - self.rescue;
+            if excess > 0 {
+                let drop_bytes = excess & !3;
+                self.realbuf -= drop_bytes;
+                self.readpos = (self.readpos + drop_bytes as usize) & PCM86_BUFMSK;
+            }
+        }
+        if self.reqirq && (self.fifo & 0x20) != 0 && self.virbuf <= self.fifosize {
+            self.reqirq = false;
+            self.irqflag = true;
+            action.raise_irq = true;
+        }
+        action
+    }
+
+    fn advance_virtual_clock(&mut self, cpu_cycles: u64) -> u64 {
+        let now_q6 = cpu_cycles << 6;
+        let mut past_q6 = now_q6.saturating_sub(self.lastclock_q6);
+        let step = self.stepclock_q6.max(1);
+        if past_q6 >= step {
+            let cnt = past_q6 / step;
+            self.lastclock_q6 = self.lastclock_q6.saturating_add(cnt * step);
+            past_q6 -= cnt * step;
+            if (self.fifo & 0x80) != 0 {
+                let dec = (cnt.min(0x10_0000) as i32) << self.stepbit;
+                self.virbuf -= dec;
+                if self.virbuf < 0 {
+                    self.virbuf &= self.stepmask;
+                }
+            }
+        }
+        past_q6
+    }
+
+    fn calc_next_irq_cycles(&self) -> Option<u64> {
+        if (self.fifo & 0x80) == 0 || (self.fifo & 0x20) == 0 || !self.reqirq {
+            return None;
+        }
+        let diff = self.virbuf - self.fifosize;
+        if diff <= 0 {
+            return Some(1);
+        }
+        let frames = ((diff + self.stepmask) >> self.stepbit).max(1) as u64;
+        let cycles = ((frames.saturating_mul(self.stepclock_q6)) >> 6).max(1);
+        Some(cycles)
     }
 
     #[inline]
@@ -648,43 +680,11 @@ impl Pc98Pcm86 {
             }
         }
     }
+}
 
-    pub fn mix_pcm(&mut self, pcm: &mut [i32], frames: usize, cpu_cycles: u64) -> Pcm86Action {
-        let mut action = Pcm86Action::default();
-        if frames == 0 || (self.fifo & 0x80) == 0 || self.div == 0 {
-            return action;
-        }
-        match self.dactrl & 0x70 {
-            0x00 | 0x40 => {} // muted
-            0x10 => self.mix_mono16(pcm, frames, 1),
-            0x20 => self.mix_mono16(pcm, frames, 0),
-            0x30 => self.mix_stereo16(pcm, frames),
-            0x50 => self.mix_mono8(pcm, frames, 1),
-            0x60 => self.mix_mono8(pcm, frames, 0),
-            0x70 => self.mix_stereo8(pcm, frames),
-            _ => {}
-        }
-
-        // Sync virtual FIFO level and catch up rescue drift (NP2 pcm86gen_checkbuf)
-        self.advance_virtual_clock(cpu_cycles);
-        let bufs = self.realbuf - self.virbuf;
-        if bufs < 0 {
-            let delta = bufs & !3;
-            self.virbuf = (self.virbuf + delta).max(0);
-        } else {
-            let excess = bufs - self.rescue;
-            if excess > 0 {
-                let drop_bytes = excess & !3;
-                self.realbuf -= drop_bytes;
-                self.readpos = (self.readpos + drop_bytes as usize) & PCM86_BUFMSK;
-            }
-        }
-        if self.reqirq && (self.fifo & 0x20) != 0 && self.virbuf <= self.fifosize {
-            self.reqirq = false;
-            self.irqflag = true;
-            action.raise_irq = true;
-        }
-        action
+impl Default for Pc98Pcm86 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

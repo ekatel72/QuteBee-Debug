@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 use crate::machine::{modules::disk::hdd::DiskActivityKind, RunResult, SystemSnapshot};
 use std::sync::{Condvar, Mutex};
 
@@ -139,12 +141,6 @@ pub struct FrameSync {
     pub state: Mutex<FrameSyncState>,
 }
 
-impl Default for FrameSync {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FrameSync {
     pub fn new() -> Self {
         Self {
@@ -165,5 +161,11 @@ impl FrameSync {
         let mut st = self.state.lock().unwrap();
         st.main_done = true;
         self.cond.notify_one();
+    }
+}
+
+impl Default for FrameSync {
+    fn default() -> Self {
+        Self::new()
     }
 }

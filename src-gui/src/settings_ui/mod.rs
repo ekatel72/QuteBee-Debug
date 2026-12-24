@@ -69,24 +69,6 @@ pub struct SettingsUiState {
     pending_dialog: PendingFileDialog<SettingsDialogTarget>,
 }
 
-impl Default for SettingsUiState {
-    fn default() -> Self {
-        Self {
-            active_tab: SettingsTab::RomDisks,
-            capturing_pc98_id: None,
-            keymap_filter: String::new(),
-            keymap_category: None,
-            swap_on_conflict: true,
-            keymap_status: None,
-            create_disk_requested: false,
-            hdd_probe_cache: [None, None],
-            sf2_probe_cache: None,
-            base_keymap_cache: None,
-            pending_dialog: PendingFileDialog::new(),
-        }
-    }
-}
-
 impl SettingsUiState {
     pub fn reset_transient_state(&mut self) {
         self.capturing_pc98_id = None;
@@ -100,90 +82,6 @@ impl SettingsUiState {
 
     pub fn take_create_disk_request(&mut self) -> bool {
         std::mem::take(&mut self.create_disk_requested)
-    }
-
-    fn poll_pending_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        config_path: &Path,
-        cfg: &mut EditableConfig,
-        lang: UiLanguage,
-    ) {
-        let Some((target, Some(picked))) = self.pending_dialog.poll(ctx) else {
-            return;
-        };
-        match target {
-            SettingsDialogTarget::BiosRom => {
-                cfg.machine.pc98.bios_rom =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::ItfRom => {
-                cfg.machine.pc98.itf_rom =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::FontRom => {
-                cfg.machine.pc98.font_rom =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::SoundRom => {
-                cfg.machine.pc98.sound_rom =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::MidiSf2 => {
-                cfg.machine.pc98.midi_sf2 =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-                self.sf2_probe_cache = None;
-            }
-            SettingsDialogTarget::SasiRom => {
-                cfg.machine.pc98.sasi_rom =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::Fd0 => {
-                cfg.machine.pc98.fd0 =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::Fd1 => {
-                cfg.machine.pc98.fd1 =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-            }
-            SettingsDialogTarget::Hd0 => {
-                cfg.machine.pc98.hd0 =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-                self.hdd_probe_cache[0] = None;
-            }
-            SettingsDialogTarget::Hd1 => {
-                cfg.machine.pc98.hd1 =
-                    Some(ConfigStore::path_to_config_string(config_path, &picked));
-                self.hdd_probe_cache[1] = None;
-            }
-            SettingsDialogTarget::LoadKeymap => match KeyMapConfig::load_from_file(&picked) {
-                Ok(loaded) => {
-                    let rel = ConfigStore::path_to_config_string(config_path, &picked);
-                    cfg.ui.keymap_file = Some(rel.clone());
-                    cfg.ui.keymap.clear();
-                    self.base_keymap_cache = Some((Some(picked), loaded));
-                    self.keymap_status = Some((false, fmt_keymap_loaded(lang, &rel)));
-                }
-                Err(err) => {
-                    self.keymap_status = Some((true, fmt_keymap_load_failed(lang, &err)));
-                }
-            },
-            SettingsDialogTarget::SaveKeymap => {
-                let effective = cfg.effective_keymap(config_path);
-                match effective.save_to_file(&picked) {
-                    Ok(()) => {
-                        let rel = ConfigStore::path_to_config_string(config_path, &picked);
-                        cfg.ui.keymap_file = Some(rel.clone());
-                        cfg.ui.keymap.clear();
-                        self.base_keymap_cache = Some((Some(picked), effective));
-                        self.keymap_status = Some((false, fmt_keymap_saved(lang, &rel)));
-                    }
-                    Err(err) => {
-                        self.keymap_status = Some((true, fmt_keymap_save_failed(lang, &err)));
-                    }
-                }
-            }
-        }
     }
 
     pub fn show(
@@ -333,5 +231,107 @@ impl SettingsUiState {
             self.base_keymap_cache = Some((resolved, loaded));
         }
         &self.base_keymap_cache.as_ref().unwrap().1
+    }
+
+    fn poll_pending_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        config_path: &Path,
+        cfg: &mut EditableConfig,
+        lang: UiLanguage,
+    ) {
+        let Some((target, Some(picked))) = self.pending_dialog.poll(ctx) else {
+            return;
+        };
+        match target {
+            SettingsDialogTarget::BiosRom => {
+                cfg.machine.pc98.bios_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::ItfRom => {
+                cfg.machine.pc98.itf_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::FontRom => {
+                cfg.machine.pc98.font_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::SoundRom => {
+                cfg.machine.pc98.sound_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::MidiSf2 => {
+                cfg.machine.pc98.midi_sf2 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+                self.sf2_probe_cache = None;
+            }
+            SettingsDialogTarget::SasiRom => {
+                cfg.machine.pc98.sasi_rom =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Fd0 => {
+                cfg.machine.pc98.fd0 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Fd1 => {
+                cfg.machine.pc98.fd1 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+            }
+            SettingsDialogTarget::Hd0 => {
+                cfg.machine.pc98.hd0 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+                self.hdd_probe_cache[0] = None;
+            }
+            SettingsDialogTarget::Hd1 => {
+                cfg.machine.pc98.hd1 =
+                    Some(ConfigStore::path_to_config_string(config_path, &picked));
+                self.hdd_probe_cache[1] = None;
+            }
+            SettingsDialogTarget::LoadKeymap => match KeyMapConfig::load_from_file(&picked) {
+                Ok(loaded) => {
+                    let rel = ConfigStore::path_to_config_string(config_path, &picked);
+                    cfg.ui.keymap_file = Some(rel.clone());
+                    cfg.ui.keymap.clear();
+                    self.base_keymap_cache = Some((Some(picked), loaded));
+                    self.keymap_status = Some((false, fmt_keymap_loaded(lang, &rel)));
+                }
+                Err(err) => {
+                    self.keymap_status = Some((true, fmt_keymap_load_failed(lang, &err)));
+                }
+            },
+            SettingsDialogTarget::SaveKeymap => {
+                let effective = cfg.effective_keymap(config_path);
+                match effective.save_to_file(&picked) {
+                    Ok(()) => {
+                        let rel = ConfigStore::path_to_config_string(config_path, &picked);
+                        cfg.ui.keymap_file = Some(rel.clone());
+                        cfg.ui.keymap.clear();
+                        self.base_keymap_cache = Some((Some(picked), effective));
+                        self.keymap_status = Some((false, fmt_keymap_saved(lang, &rel)));
+                    }
+                    Err(err) => {
+                        self.keymap_status = Some((true, fmt_keymap_save_failed(lang, &err)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        Self {
+            active_tab: SettingsTab::RomDisks,
+            capturing_pc98_id: None,
+            keymap_filter: String::new(),
+            keymap_category: None,
+            swap_on_conflict: true,
+            keymap_status: None,
+            create_disk_requested: false,
+            hdd_probe_cache: [None, None],
+            sf2_probe_cache: None,
+            base_keymap_cache: None,
+            pending_dialog: PendingFileDialog::new(),
+        }
     }
 }

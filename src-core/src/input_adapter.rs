@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 use std::mem;
 
 use crate::{
@@ -22,12 +24,6 @@ pub struct InputProcessor {
     quit_requested: bool,
     debug1_pressed: bool,
     debug2_pressed: bool,
-}
-
-impl Default for InputProcessor {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl InputProcessor {
@@ -187,6 +183,12 @@ impl InputProcessor {
         let pressed = self.debug2_pressed;
         self.debug2_pressed = false;
         pressed
+    }
+}
+
+impl Default for InputProcessor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

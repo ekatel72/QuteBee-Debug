@@ -205,7 +205,7 @@ pub fn create_raw_disk_image(path: &Path, kind: DiskImageKind, fill: DiskInitFil
 mod tests {
     use super::*;
     use crate::machine::modules::disk::fdi::{DiskMediaType, FloppyDiskImage, SectorId};
-    use crate::machine::modules::disk::hdd::{HddImage, HddImageFormat};
+    use crate::machine::modules::disk::hdd::{HddImage, HddImageFormat, HddInterface};
 
     #[test]
     fn create_blank_floppy_and_load_back() {
@@ -253,8 +253,6 @@ mod tests {
 
     #[test]
     fn create_blank_ide_64mb_and_load_back() {
-        use crate::machine::modules::disk::hdd::HddInterface;
-
         let path =
             generate_temp_path_in(&std::env::temp_dir(), "create_ide_test").with_extension("img");
         create_raw_disk_image(&path, DiskImageKind::IdeHdd64Mb, DiskInitFill::Zero).unwrap();

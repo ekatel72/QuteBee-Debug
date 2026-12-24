@@ -58,175 +58,6 @@ impl UiLanguage {
     }
 }
 
-/// Validates that `bytes` starts with an SFNT (`.ttf`/`.otf`) or TrueType Collection (`.ttc`) header.
-fn is_supported_font_blob(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 {
-        return false;
-    }
-    matches!(
-        &bytes[..4],
-        b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"ttcf"
-    )
-}
-
-fn cjk_font_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    // 1. Explicit user/packager override via environment variable.
-    if let Some(env_path) = std::env::var_os(CJK_FONT_ENV_VAR) {
-        if !env_path.is_empty() {
-            candidates.push(PathBuf::from(env_path));
-        }
-    }
-
-    // 2. Optional bundled font next to the executable or working directory.
-    let bundled_names = [
-        "assets/fonts/NotoSansJP-Regular.ttf",
-        "assets/fonts/NotoSansJP-Regular.otf",
-        "assets/fonts/MPLUS1p-Regular.ttf",
-        "assets/fonts/ipagp.ttf",
-    ];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for rel in bundled_names {
-                candidates.push(dir.join(rel));
-            }
-        }
-    }
-    for rel in bundled_names {
-        candidates.push(PathBuf::from(rel));
-    }
-
-    // 3. OS standard Japanese / CJK system fonts.
-    #[cfg(target_os = "macos")]
-    {
-        for path in [
-            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-            "/System/Library/Fonts/ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
-            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
-            "/System/Library/Fonts/ヒラキ\u{3099}ノ角コ\u{3099}シック W4.ttc",
-            "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
-            "/System/Library/Fonts/ヒラキ\u{3099}ノ丸コ\u{3099} ProN W4.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/Library/Fonts/Arial Unicode.ttf",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        ] {
-            candidates.push(PathBuf::from(path));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let windir = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let fonts_dir = windir.join("Fonts");
-        for file in [
-            "YuGothM.ttc",
-            "YuGothR.ttc",
-            "meiryo.ttc",
-            "BIZ-UDGothicR.ttc",
-            "msgothic.ttc",
-        ] {
-            candidates.push(fonts_dir.join(file));
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        for path in [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf",
-            "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
-            "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
-            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-            "/usr/share/fonts/OTF/IPAexGothic.ttf",
-            "/usr/share/fonts/TTF/VL-PGothic-Regular.ttf",
-            "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
-        ] {
-            candidates.push(PathBuf::from(path));
-        }
-    }
-
-    candidates
-}
-
-fn load_cjk_font_once() -> Option<Arc<egui::FontData>> {
-    CACHED_CJK_FONT
-        .get_or_init(|| {
-            for path in cjk_font_candidates() {
-                if !path.is_file() {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                if !is_supported_font_blob(&bytes) {
-                    log::warn!(
-                        "Skipping unsupported font format for CJK font: {}",
-                        path.display()
-                    );
-                    continue;
-                }
-                log::info!("Loaded CJK UI font: {}", path.display());
-                return Some(Arc::new(egui::FontData::from_owned(bytes)));
-            }
-
-            log::warn!(
-                "No Japanese/CJK font found; set {CJK_FONT_ENV_VAR} to a .ttf/.otf/.ttc path \
-                 if Japanese characters appear as boxes."
-            );
-            None
-        })
-        .clone()
-}
-
-/// Builds `FontDefinitions` for `lang`.
-///
-/// - In `UiLanguage::Jpn`, places the CJK font first in `Proportional` so both ASCII/digits
-///   and Japanese glyphs are rendered from the same font face with a unified baseline on every OS
-///   (macOS, Windows, Linux) without font-specific magic vertical offsets.
-/// - In `UiLanguage::Eng`, keeps `egui`'s default Latin font first and appends the CJK font
-///   as a fallback so English typography is unchanged while Japanese labels (`カナ`, `日本語`)
-///   still render cleanly.
-/// - `Monospace` always keeps `egui`'s built-in monospace font first with CJK appended as fallback.
-fn build_font_definitions(
-    lang: UiLanguage,
-    cjk_font: Arc<egui::FontData>,
-) -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(CJK_FONT_KEY.to_owned(), cjk_font);
-
-    let prop = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    match lang {
-        UiLanguage::Jpn => prop.insert(0, CJK_FONT_KEY.to_owned()),
-        UiLanguage::Eng => prop.push(CJK_FONT_KEY.to_owned()),
-    }
-
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push(CJK_FONT_KEY.to_owned());
-
-    fonts
-}
-
-/// Applies language-appropriate CJK font configuration to `ctx` (cached after first load).
-/// Returns `true` if a usable CJK font is available.
-pub fn apply_ui_fonts(ctx: &egui::Context, lang: UiLanguage) -> bool {
-    let Some(cjk_font) = load_cjk_font_once() else {
-        return false;
-    };
-    ctx.set_fonts(build_font_definitions(lang, cjk_font));
-    true
-}
-
 /// Compile-time exhaustive static UI translation table.
 pub struct Texts {
     // --- Top Menu Bar ---
@@ -1178,6 +1009,16 @@ pub const TEXTS_JPN: Texts = Texts {
     sk_release_all: "全キー解放",
 };
 
+/// Applies language-appropriate CJK font configuration to `ctx` (cached after first load).
+/// Returns `true` if a usable CJK font is available.
+pub fn apply_ui_fonts(ctx: &egui::Context, lang: UiLanguage) -> bool {
+    let Some(cjk_font) = load_cjk_font_once() else {
+        return false;
+    };
+    ctx.set_fonts(build_font_definitions(lang, cjk_font));
+    true
+}
+
 pub const fn texts(lang: UiLanguage) -> &'static Texts {
     match lang {
         UiLanguage::Eng => &TEXTS_ENG,
@@ -1813,6 +1654,165 @@ pub const fn fmt_change_section(lang: UiLanguage, section: ConfigChangeSection) 
             ConfigChangeSection::KeyboardMapping => "キーボードマッピング",
         },
     }
+}
+
+fn load_cjk_font_once() -> Option<Arc<egui::FontData>> {
+    CACHED_CJK_FONT
+        .get_or_init(|| {
+            for path in cjk_font_candidates() {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if !is_supported_font_blob(&bytes) {
+                    log::warn!(
+                        "Skipping unsupported font format for CJK font: {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                log::info!("Loaded CJK UI font: {}", path.display());
+                return Some(Arc::new(egui::FontData::from_owned(bytes)));
+            }
+
+            log::warn!(
+                "No Japanese/CJK font found; set {CJK_FONT_ENV_VAR} to a .ttf/.otf/.ttc path \
+                 if Japanese characters appear as boxes."
+            );
+            None
+        })
+        .clone()
+}
+
+/// Builds `FontDefinitions` for `lang`.
+///
+/// - In `UiLanguage::Jpn`, places the CJK font first in `Proportional` so both ASCII/digits
+///   and Japanese glyphs are rendered from the same font face with a unified baseline on every OS
+///   (macOS, Windows, Linux) without font-specific magic vertical offsets.
+/// - In `UiLanguage::Eng`, keeps `egui`'s default Latin font first and appends the CJK font
+///   as a fallback so English typography is unchanged while Japanese labels (`カナ`, `日本語`)
+///   still render cleanly.
+/// - `Monospace` always keeps `egui`'s built-in monospace font first with CJK appended as fallback.
+fn build_font_definitions(
+    lang: UiLanguage,
+    cjk_font: Arc<egui::FontData>,
+) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(CJK_FONT_KEY.to_owned(), cjk_font);
+
+    let prop = fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default();
+    match lang {
+        UiLanguage::Jpn => prop.insert(0, CJK_FONT_KEY.to_owned()),
+        UiLanguage::Eng => prop.push(CJK_FONT_KEY.to_owned()),
+    }
+
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(CJK_FONT_KEY.to_owned());
+
+    fonts
+}
+
+fn cjk_font_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    // 1. Explicit user/packager override via environment variable.
+    if let Some(env_path) = std::env::var_os(CJK_FONT_ENV_VAR) {
+        if !env_path.is_empty() {
+            candidates.push(PathBuf::from(env_path));
+        }
+    }
+
+    // 2. Optional bundled font next to the executable or working directory.
+    let bundled_names = [
+        "assets/fonts/NotoSansJP-Regular.ttf",
+        "assets/fonts/NotoSansJP-Regular.otf",
+        "assets/fonts/MPLUS1p-Regular.ttf",
+        "assets/fonts/ipagp.ttf",
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in bundled_names {
+                candidates.push(dir.join(rel));
+            }
+        }
+    }
+    for rel in bundled_names {
+        candidates.push(PathBuf::from(rel));
+    }
+
+    // 3. OS standard Japanese / CJK system fonts.
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/ヒラキ\u{3099}ノ角コ\u{3099}シック W3.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+            "/System/Library/Fonts/ヒラキ\u{3099}ノ角コ\u{3099}シック W4.ttc",
+            "/System/Library/Fonts/ヒラギノ丸ゴ ProN W4.ttc",
+            "/System/Library/Fonts/ヒラキ\u{3099}ノ丸コ\u{3099} ProN W4.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        for file in [
+            "YuGothM.ttc",
+            "YuGothR.ttc",
+            "meiryo.ttc",
+            "BIZ-UDGothicR.ttc",
+            "msgothic.ttc",
+        ] {
+            candidates.push(fonts_dir.join(file));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+            "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
+            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+            "/usr/share/fonts/OTF/IPAexGothic.ttf",
+            "/usr/share/fonts/TTF/VL-PGothic-Regular.ttf",
+            "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
+    candidates
+}
+
+/// Validates that `bytes` starts with an SFNT (`.ttf`/`.otf`) or TrueType Collection (`.ttc`) header.
+fn is_supported_font_blob(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    matches!(
+        &bytes[..4],
+        b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"ttcf"
+    )
 }
 
 #[cfg(test)]

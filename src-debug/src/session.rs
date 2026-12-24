@@ -245,128 +245,10 @@ impl DebugSession {
         self.record_frame(out)
     }
 
-    fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
-        dispatch_observer!(self, false, self.core.step_frame_queued(capture), |obs| {
-            self.core.step_frame_queued_with_observer(capture, &mut obs)
-        })
-    }
-
     pub fn step_instruction(&mut self) -> RunResult {
         dispatch_observer!(self, true, self.core.step_instruction(), |obs| self
             .core
             .step_instruction_with_observer(&mut obs))
-    }
-
-    fn run_cycles_internal(
-        &mut self,
-        max_cycles: u64,
-        options: RunOptions,
-        skip_first_exec_bp: bool,
-    ) -> RunResult {
-        dispatch_observer!(
-            self,
-            skip_first_exec_bp,
-            self.core.run_cycles_with_observer(
-                max_cycles,
-                options,
-                &mut qutebee_core::emu_api::NoopObserver,
-            ),
-            |obs| self
-                .core
-                .run_cycles_with_observer(max_cycles, options, &mut obs)
-        )
-    }
-
-    fn run_frames_loop<F>(
-        &mut self,
-        max_frames: u32,
-        final_capture: FrameCaptureOptions,
-        mut preview: Option<(u32, F)>,
-    ) -> RunResult
-    where
-        F: FnMut(&FrameOutput),
-    {
-        if max_frames == 0 {
-            return RunResult {
-                stop_reason: StopReason::FrameComplete,
-                executed_instructions: 0,
-                executed_cycles: 0,
-            };
-        }
-        let fast_capture = if self.archive.is_some() {
-            final_capture
-        } else {
-            FrameCaptureOptions {
-                skip_render: true,
-                ..FrameCaptureOptions::default()
-            }
-        };
-        let preview_capture = FrameCaptureOptions {
-            skip_render: false,
-            ..final_capture
-        };
-        let mut last_preview = std::time::Instant::now();
-        let mut total_instrs = 0u64;
-        let mut total_cycles = 0u64;
-        let mut last_reason = StopReason::FrameComplete;
-
-        for idx in 0..max_frames {
-            let is_last = idx + 1 == max_frames;
-            let want_preview = !is_last
-                && preview.as_ref().is_some_and(|(every_n, _)| {
-                    if *every_n > 0 {
-                        (idx + 1) % *every_n == 0
-                    } else {
-                        last_preview.elapsed() >= std::time::Duration::from_millis(30)
-                    }
-                });
-            let cap = if is_last {
-                final_capture
-            } else if want_preview {
-                preview_capture
-            } else {
-                fast_capture
-            };
-
-            let mut out = self.run_one_frame_internal(cap);
-            total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
-            total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
-            last_reason = out.run_result.stop_reason;
-            let stopped_early = last_reason != StopReason::FrameComplete;
-            if stopped_early {
-                if !final_capture.skip_render && out.framebuffer.pixels.is_empty() {
-                    out.framebuffer = self.core.render_screen();
-                }
-                if final_capture.include_tvram && out.tvram.is_none() {
-                    out.tvram = Some(self.core.read_tvram().to_vec());
-                }
-                if final_capture.include_palette && out.palette.is_none() {
-                    out.palette = Some(self.core.read_palette());
-                }
-                if final_capture.include_snapshot && out.snapshot.is_none() {
-                    out.snapshot = Some(self.core.snapshot());
-                }
-                if final_capture.include_text_utf8 && out.text_utf8.is_none() {
-                    out.text_utf8 = Some(self.core.read_text_screen_utf8());
-                }
-            }
-            let frame_ref = self.record_frame(out);
-            if let Some((_, ref mut on_preview)) = preview {
-                if want_preview || is_last || stopped_early {
-                    on_preview(frame_ref);
-                    last_preview = std::time::Instant::now();
-                }
-            }
-            if stopped_early {
-                break;
-            }
-        }
-
-        RunResult {
-            stop_reason: last_reason,
-            executed_instructions: total_instrs,
-            executed_cycles: total_cycles,
-        }
     }
 
     pub fn step_frames(
@@ -511,15 +393,6 @@ impl DebugSession {
             res.stop_reason = StopReason::StepComplete;
         }
         res
-    }
-
-    fn record_frame(&mut self, out: FrameOutput) -> &FrameOutput {
-        let arc = Arc::new(out);
-        if let Some(ref mut arch) = self.archive {
-            arch.push_arc(Arc::clone(&arc));
-        }
-        self.last_frame = Some(arc);
-        self.last_frame.as_deref().expect("last_frame was just set")
     }
 
     // --- Input ---
@@ -681,5 +554,132 @@ impl DebugSession {
 
     pub fn disassemble(&self, seg: u16, off: u16, count: usize) -> Vec<DisasmInstruction> {
         disassemble_from_core(&self.core, seg, off, count)
+    }
+
+    fn run_one_frame_internal(&mut self, capture: FrameCaptureOptions) -> FrameOutput {
+        dispatch_observer!(self, false, self.core.step_frame_queued(capture), |obs| {
+            self.core.step_frame_queued_with_observer(capture, &mut obs)
+        })
+    }
+
+    fn run_cycles_internal(
+        &mut self,
+        max_cycles: u64,
+        options: RunOptions,
+        skip_first_exec_bp: bool,
+    ) -> RunResult {
+        dispatch_observer!(
+            self,
+            skip_first_exec_bp,
+            self.core.run_cycles_with_observer(
+                max_cycles,
+                options,
+                &mut qutebee_core::emu_api::NoopObserver,
+            ),
+            |obs| self
+                .core
+                .run_cycles_with_observer(max_cycles, options, &mut obs)
+        )
+    }
+
+    fn run_frames_loop<F>(
+        &mut self,
+        max_frames: u32,
+        final_capture: FrameCaptureOptions,
+        mut preview: Option<(u32, F)>,
+    ) -> RunResult
+    where
+        F: FnMut(&FrameOutput),
+    {
+        if max_frames == 0 {
+            return RunResult {
+                stop_reason: StopReason::FrameComplete,
+                executed_instructions: 0,
+                executed_cycles: 0,
+            };
+        }
+        let fast_capture = if self.archive.is_some() {
+            final_capture
+        } else {
+            FrameCaptureOptions {
+                skip_render: true,
+                ..FrameCaptureOptions::default()
+            }
+        };
+        let preview_capture = FrameCaptureOptions {
+            skip_render: false,
+            ..final_capture
+        };
+        let mut last_preview = std::time::Instant::now();
+        let mut total_instrs = 0u64;
+        let mut total_cycles = 0u64;
+        let mut last_reason = StopReason::FrameComplete;
+
+        for idx in 0..max_frames {
+            let is_last = idx + 1 == max_frames;
+            let want_preview = !is_last
+                && preview.as_ref().is_some_and(|(every_n, _)| {
+                    if *every_n > 0 {
+                        (idx + 1) % *every_n == 0
+                    } else {
+                        last_preview.elapsed() >= std::time::Duration::from_millis(30)
+                    }
+                });
+            let cap = if is_last {
+                final_capture
+            } else if want_preview {
+                preview_capture
+            } else {
+                fast_capture
+            };
+
+            let mut out = self.run_one_frame_internal(cap);
+            total_instrs = total_instrs.saturating_add(out.run_result.executed_instructions);
+            total_cycles = total_cycles.saturating_add(out.run_result.executed_cycles);
+            last_reason = out.run_result.stop_reason;
+            let stopped_early = last_reason != StopReason::FrameComplete;
+            if stopped_early {
+                if !final_capture.skip_render && out.framebuffer.pixels.is_empty() {
+                    out.framebuffer = self.core.render_screen();
+                }
+                if final_capture.include_tvram && out.tvram.is_none() {
+                    out.tvram = Some(self.core.read_tvram().to_vec());
+                }
+                if final_capture.include_palette && out.palette.is_none() {
+                    out.palette = Some(self.core.read_palette());
+                }
+                if final_capture.include_snapshot && out.snapshot.is_none() {
+                    out.snapshot = Some(self.core.snapshot());
+                }
+                if final_capture.include_text_utf8 && out.text_utf8.is_none() {
+                    out.text_utf8 = Some(self.core.read_text_screen_utf8());
+                }
+            }
+            let frame_ref = self.record_frame(out);
+            if let Some((_, ref mut on_preview)) = preview {
+                if want_preview || is_last || stopped_early {
+                    on_preview(frame_ref);
+                    last_preview = std::time::Instant::now();
+                }
+            }
+            if stopped_early {
+                break;
+            }
+        }
+
+        RunResult {
+            stop_reason: last_reason,
+            executed_instructions: total_instrs,
+            executed_cycles: total_cycles,
+        }
+    }
+
+    fn record_frame(&mut self, out: FrameOutput) -> &FrameOutput {
+        let arc = Arc::new(out);
+        if let Some(ref mut arch) = self.archive {
+            arch.push_arc(Arc::clone(&arc));
+        }
+        self.last_frame = Some(arc);
+        self.last_frame.as_deref().expect("last_frame was just set")
     }
 }

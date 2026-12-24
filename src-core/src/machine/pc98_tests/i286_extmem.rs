@@ -2,7 +2,10 @@
 
 use crate::{
     machine::{cpu::REG_CS, Machine, MachineConfig, Pc98Config},
-    types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
+    types::{
+        PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_EXT_MEM_14M_KB, PC98_EXT_MEM_MAX_KB,
+        PC98_ITF_ROM_SIZE,
+    },
 };
 use std::collections::VecDeque;
 use std::path::Path;
@@ -72,8 +75,6 @@ fn pc98_p17_i286_ports_and_real_itf_ux_boot() {
 
 #[test]
 fn pc98_p18_ext_ram_14_6mb_a20_hole_and_bank_windows() {
-    use crate::types::{PC98_EXT_MEM_14M_KB, PC98_EXT_MEM_MAX_KB};
-
     let config = MachineConfig {
         clock_mhz: PC98_DEFAULT_SPEED,
         pc98: Pc98Config {

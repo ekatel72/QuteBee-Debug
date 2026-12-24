@@ -43,7 +43,9 @@ impl I8237A {
         0x01, 0x03, 0x05, 0x07, 0x09, 0x0B, 0x0D, 0x0F, 0x11, 0x13, 0x15, 0x17, 0x19, 0x1B, 0x1D,
         0x1F,
     ];
+
     pub const PC98_PAGE_PORTS: &'static [u16] = &[0x21, 0x23, 0x25, 0x27];
+
     pub const PC98_BOUND_PORT: u16 = 0x29;
 
     pub fn new() -> I8237A {
@@ -162,15 +164,6 @@ impl I8237A {
             return 0;
         }
         self.chan[ch].mode
-    }
-
-    fn reset(&mut self) {
-        for ch in &mut self.chan {
-            ch.masked = 1;
-            ch.terminal = 0;
-        }
-        self.command = 0;
-        self.flipflop = 0;
     }
 
     pub fn read_page(&self, addr: u16) -> u8 {
@@ -350,6 +343,15 @@ impl I8237A {
             ));
         }
         s
+    }
+
+    fn reset(&mut self) {
+        for ch in &mut self.chan {
+            ch.masked = 1;
+            ch.terminal = 0;
+        }
+        self.command = 0;
+        self.flipflop = 0;
     }
 }
 

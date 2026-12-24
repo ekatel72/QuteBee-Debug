@@ -2,6 +2,10 @@
 
 use iced_x86::{Code, Decoder, DecoderOptions, Formatter, IntelFormatter};
 use qutebee_core::emu_api::{CpuModel, CpuSnapshot, EmuCore};
+use std::fmt::Write as _;
+
+/// Maximum instruction count accepted per disassembly request (guards FFI/IPC against OOM).
+pub const MAX_DISASM_COUNT: usize = 65_536;
 
 const REG8_NAMES: [&str; 8] = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
 const REG16_NAMES: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
@@ -31,22 +35,75 @@ impl DisasmInstruction {
     pub fn format_tsv_line(&self) -> String {
         let mut hex = String::with_capacity(self.bytes.len() * 2);
         for &b in &self.bytes {
-            use std::fmt::Write as _;
             let _ = write!(hex, "{b:02X}");
         }
         format!("{:04X}:{:04X}\t{hex}\t{}", self.seg, self.off, self.text)
     }
 }
 
-/// Maximum instruction count accepted per disassembly request (guards FFI/IPC against OOM).
-pub const MAX_DISASM_COUNT: usize = 65_536;
+/// Disassembles up to `count.min(MAX_DISASM_COUNT)` consecutive 16-bit instructions starting at `seg:off`.
+pub fn disassemble_from_core(
+    core: &EmuCore,
+    seg: u16,
+    off: u16,
+    count: usize,
+) -> Vec<DisasmInstruction> {
+    let clamped = count.min(MAX_DISASM_COUNT);
+    let model = core.cpu_model();
+    let cpu_snap = core.snapshot().cpu;
+    let mut formatter = make_intel_formatter();
+    let mut out = Vec::with_capacity(clamped.min(4096));
+    let mut cur_off = off;
+    let mut buf = [0u8; 16];
 
-fn make_intel_formatter() -> IntelFormatter {
-    let mut formatter = IntelFormatter::new();
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_uppercase_hex(true);
-    formatter
+    for _ in 0..clamped {
+        let n = peek_code_bytes(core, &cpu_snap, seg, cur_off, &mut buf);
+        let instr = decode_one_with_formatter(&buf[..n], seg, cur_off, model, &mut formatter);
+        let step = instr.bytes.len().max(1) as u16;
+        out.push(instr);
+        cur_off = cur_off.wrapping_add(step);
+    }
+    out
+}
+
+/// Decodes a single 16-bit instruction from `bytes` at `seg:off`.
+pub fn decode_one(bytes: &[u8], seg: u16, off: u16, cpu_model: CpuModel) -> DisasmInstruction {
+    let mut formatter = make_intel_formatter();
+    decode_one_with_formatter(bytes, seg, off, cpu_model, &mut formatter)
+}
+
+/// Returns `true` if the encoded 16-bit instruction is a `CALL`, `INT`, `REP*` string op,
+/// or `LOOP*` instruction that `step_over` should run past using a temporary return breakpoint.
+pub fn is_step_over_bytes(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut has_rep = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x26 | 0x2E | 0x36 | 0x3E | 0xF0 => pos += 1,
+            0xF2 | 0xF3 => {
+                has_rep = true;
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+    if pos >= bytes.len() {
+        return false;
+    }
+    let op = bytes[pos];
+    if has_rep && matches!(op, 0x6C..=0x6F | 0xA4..=0xA7 | 0xAA..=0xAF) {
+        return true;
+    }
+    match op {
+        0xE8 | 0x9A => true, // CALL rel16 / CALL ptr16:16
+        0xCC..=0xCE => true, // INT 3 / INT imm8 / INTO
+        0xE0..=0xE2 => true, // LOOPNE / LOOPE / LOOP
+        0xFF if pos + 1 < bytes.len() => {
+            let reg_ext = (bytes[pos + 1] >> 3) & 0x07;
+            reg_ext == 2 || reg_ext == 3 // CALL r/m16 / CALL m16:16
+        }
+        _ => false,
+    }
 }
 
 /// Formats a slice of decoded instructions into newline-separated TSV lines.
@@ -99,37 +156,6 @@ pub(crate) fn peek_code_bytes(
     }
     core.peek_seg_off(seg, off, dst);
     dst.len()
-}
-
-/// Disassembles up to `count.min(MAX_DISASM_COUNT)` consecutive 16-bit instructions starting at `seg:off`.
-pub fn disassemble_from_core(
-    core: &EmuCore,
-    seg: u16,
-    off: u16,
-    count: usize,
-) -> Vec<DisasmInstruction> {
-    let clamped = count.min(MAX_DISASM_COUNT);
-    let model = core.cpu_model();
-    let cpu_snap = core.snapshot().cpu;
-    let mut formatter = make_intel_formatter();
-    let mut out = Vec::with_capacity(clamped.min(4096));
-    let mut cur_off = off;
-    let mut buf = [0u8; 16];
-
-    for _ in 0..clamped {
-        let n = peek_code_bytes(core, &cpu_snap, seg, cur_off, &mut buf);
-        let instr = decode_one_with_formatter(&buf[..n], seg, cur_off, model, &mut formatter);
-        let step = instr.bytes.len().max(1) as u16;
-        out.push(instr);
-        cur_off = cur_off.wrapping_add(step);
-    }
-    out
-}
-
-/// Decodes a single 16-bit instruction from `bytes` at `seg:off`.
-pub fn decode_one(bytes: &[u8], seg: u16, off: u16, cpu_model: CpuModel) -> DisasmInstruction {
-    let mut formatter = make_intel_formatter();
-    decode_one_with_formatter(bytes, seg, off, cpu_model, &mut formatter)
 }
 
 fn decode_one_with_formatter(
@@ -188,38 +214,12 @@ fn decode_one_with_formatter(
     }
 }
 
-/// Returns `true` if the encoded 16-bit instruction is a `CALL`, `INT`, `REP*` string op,
-/// or `LOOP*` instruction that `step_over` should run past using a temporary return breakpoint.
-pub fn is_step_over_bytes(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    let mut has_rep = false;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            0x26 | 0x2E | 0x36 | 0x3E | 0xF0 => pos += 1,
-            0xF2 | 0xF3 => {
-                has_rep = true;
-                pos += 1;
-            }
-            _ => break,
-        }
-    }
-    if pos >= bytes.len() {
-        return false;
-    }
-    let op = bytes[pos];
-    if has_rep && matches!(op, 0x6C..=0x6F | 0xA4..=0xA7 | 0xAA..=0xAF) {
-        return true;
-    }
-    match op {
-        0xE8 | 0x9A => true, // CALL rel16 / CALL ptr16:16
-        0xCC..=0xCE => true, // INT 3 / INT imm8 / INTO
-        0xE0..=0xE2 => true, // LOOPNE / LOOPE / LOOP
-        0xFF if pos + 1 < bytes.len() => {
-            let reg_ext = (bytes[pos + 1] >> 3) & 0x07;
-            reg_ext == 2 || reg_ext == 3 // CALL r/m16 / CALL m16:16
-        }
-        _ => false,
-    }
+fn make_intel_formatter() -> IntelFormatter {
+    let mut formatter = IntelFormatter::new();
+    formatter.options_mut().set_hex_prefix("0x");
+    formatter.options_mut().set_hex_suffix("");
+    formatter.options_mut().set_uppercase_hex(true);
+    formatter
 }
 
 /// Decodes NEC V30 (`uPD70116`) `0x0F` two-byte extended instructions not supported by `iced-x86`.

@@ -120,57 +120,6 @@ pub struct DebugProbe {
     last_capture: Option<DiagnosticCapture>,
 }
 
-impl Default for DebugProbe {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ExecutionObserver for DebugProbe {
-    const WANTS_INSTRUCTION: bool = true;
-    const WANTS_MEMORY: bool = false;
-    const WANTS_IO: bool = true;
-    const WANTS_INTERRUPT: bool = true;
-    const WANTS_DMA: bool = false;
-
-    #[inline]
-    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
-        self.exec_instructions += 1;
-        *self.pc_counts.entry((evt.cs, evt.ip)).or_insert(0) += 1;
-        ObserverControl::Continue
-    }
-
-    #[inline]
-    fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
-        self.io_stats
-            .entry((evt.port, evt.is_write))
-            .and_modify(|st| {
-                st.count += 1;
-                st.last_val = evt.value;
-            })
-            .or_insert(DebugIoStat {
-                count: 1,
-                first_val: evt.value,
-                last_val: evt.value,
-                target: evt.target,
-            });
-        ObserverControl::Continue
-    }
-
-    #[inline]
-    fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
-        let ah = (evt.ax >> 8) as u8;
-        *self.int_counts.entry((evt.int_num, ah)).or_insert(0) += 1;
-        ObserverControl::Continue
-    }
-
-    #[inline]
-    fn on_hlt_skip(&mut self, skip_cycles: u64) {
-        self.hlt_cycles += skip_cycles;
-        self.hlt_loops += 1;
-    }
-}
-
 impl DebugProbe {
     pub fn new() -> Self {
         Self {
@@ -616,6 +565,57 @@ impl DebugProbe {
             }),
         });
         self.last_report = Some(report);
+    }
+}
+
+impl Default for DebugProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExecutionObserver for DebugProbe {
+    const WANTS_INSTRUCTION: bool = true;
+    const WANTS_MEMORY: bool = false;
+    const WANTS_IO: bool = true;
+    const WANTS_INTERRUPT: bool = true;
+    const WANTS_DMA: bool = false;
+
+    #[inline]
+    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
+        self.exec_instructions += 1;
+        *self.pc_counts.entry((evt.cs, evt.ip)).or_insert(0) += 1;
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
+        self.io_stats
+            .entry((evt.port, evt.is_write))
+            .and_modify(|st| {
+                st.count += 1;
+                st.last_val = evt.value;
+            })
+            .or_insert(DebugIoStat {
+                count: 1,
+                first_val: evt.value,
+                last_val: evt.value,
+                target: evt.target,
+            });
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
+        let ah = (evt.ax >> 8) as u8;
+        *self.int_counts.entry((evt.int_num, ah)).or_insert(0) += 1;
+        ObserverControl::Continue
+    }
+
+    #[inline]
+    fn on_hlt_skip(&mut self, skip_cycles: u64) {
+        self.hlt_cycles += skip_cycles;
+        self.hlt_loops += 1;
     }
 }
 

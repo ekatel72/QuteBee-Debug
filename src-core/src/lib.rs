@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 pub mod emu_api;
 pub mod input_adapter;
 pub mod machine;

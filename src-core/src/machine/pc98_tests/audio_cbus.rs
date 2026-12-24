@@ -2,11 +2,102 @@
 
 use super::{make_p20_test_config, make_pc98_machine};
 use crate::{
-    machine::{Machine, MachineConfig, Pc98Config},
+    machine::{
+        AudioVolumeConfig, CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, Machine,
+        MachineConfig, Pc98Config,
+    },
     types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
 };
 use std::collections::VecDeque;
 use std::path::Path;
+
+struct DummyCbusBoard {
+    reg16: u16,
+    rom: Vec<u8>,
+}
+
+impl CbusDevice for DummyCbusBoard {
+    fn name(&self) -> &str {
+        "Test C-Bus Board"
+    }
+    fn io_ports(&self) -> &[u16] {
+        &[0xD000, 0xD002]
+    }
+    fn irq(&self) -> Option<u8> {
+        Some(6)
+    }
+    fn ext_rom(&self) -> Option<(u32, &[u8])> {
+        Some((0xD8000, &self.rom))
+    }
+    fn reset(&mut self) {
+        self.reg16 = 0;
+    }
+    fn read_io8(&mut self, port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
+        match port {
+            0xD000 => (self.reg16 as u8, CbusAction::default()),
+            0xD002 => (
+                (self.reg16 >> 8) as u8,
+                CbusAction {
+                    deassert_irq: Some(6),
+                    ..Default::default()
+                },
+            ),
+            _ => (0xFF, CbusAction::default()),
+        }
+    }
+    fn write_io8(&mut self, port: u16, value: u8, _ctx: CbusIoCtx) -> CbusAction {
+        match port {
+            0xD000 => {
+                self.reg16 = (self.reg16 & 0xFF00) | value as u16;
+                CbusAction::default()
+            }
+            0xD002 => {
+                self.reg16 = (self.reg16 & 0x00FF) | ((value as u16) << 8);
+                CbusAction {
+                    assert_irq: Some(6),
+                    ..Default::default()
+                }
+            }
+            _ => CbusAction::default(),
+        }
+    }
+    fn read_io16(&mut self, port: u16, _ctx: CbusIoCtx) -> Option<(u16, CbusAction)> {
+        if port == 0xD000 {
+            Some((self.reg16, CbusAction::default()))
+        } else {
+            None
+        }
+    }
+    fn write_io16(&mut self, port: u16, value: u16, _ctx: CbusIoCtx) -> Option<CbusAction> {
+        if port == 0xD000 {
+            self.reg16 = value;
+            Some(CbusAction::default())
+        } else {
+            None
+        }
+    }
+}
+
+struct OverlapBoard(Vec<u8>);
+
+impl CbusDevice for OverlapBoard {
+    fn name(&self) -> &str {
+        "Overlap Board"
+    }
+    fn io_ports(&self) -> &[u16] {
+        &[0xD100]
+    }
+    fn ext_rom(&self) -> Option<(u32, &[u8])> {
+        Some((0xCC000, &self.0)) // Collides with PC-9801-86 Sound ROM
+    }
+    fn reset(&mut self) {}
+    fn read_io8(&mut self, _port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
+        (0xFF, CbusAction::default())
+    }
+    fn write_io8(&mut self, _port: u16, _value: u8, _ctx: CbusIoCtx) -> CbusAction {
+        CbusAction::default()
+    }
+}
 
 #[test]
 fn pc98_p6_beep_produces_audible_waveform_during_bios_boot() {
@@ -336,8 +427,6 @@ fn pc98_beep_pwm_pcm_demodulates_cleanly_without_dc_drift() {
 
 #[test]
 fn pc98_p13_audio_volume_balance() {
-    use crate::machine::AudioVolumeConfig;
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -393,75 +482,6 @@ fn p20_cbus_sound86_enable_toggle_controls_ports_and_ext_rom() {
 
 #[test]
 fn p20_cbus_custom_device_attach_io16_ext_rom_irq_and_detach() {
-    use crate::machine::{CbusAction, CbusDevice, CbusIoCtx};
-
-    struct DummyCbusBoard {
-        reg16: u16,
-        rom: Vec<u8>,
-    }
-
-    impl CbusDevice for DummyCbusBoard {
-        fn name(&self) -> &str {
-            "Test C-Bus Board"
-        }
-        fn io_ports(&self) -> &[u16] {
-            &[0xD000, 0xD002]
-        }
-        fn irq(&self) -> Option<u8> {
-            Some(6)
-        }
-        fn ext_rom(&self) -> Option<(u32, &[u8])> {
-            Some((0xD8000, &self.rom))
-        }
-        fn reset(&mut self) {
-            self.reg16 = 0;
-        }
-        fn read_io8(&mut self, port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
-            match port {
-                0xD000 => (self.reg16 as u8, CbusAction::default()),
-                0xD002 => (
-                    (self.reg16 >> 8) as u8,
-                    CbusAction {
-                        deassert_irq: Some(6),
-                        ..Default::default()
-                    },
-                ),
-                _ => (0xFF, CbusAction::default()),
-            }
-        }
-        fn write_io8(&mut self, port: u16, value: u8, _ctx: CbusIoCtx) -> CbusAction {
-            match port {
-                0xD000 => {
-                    self.reg16 = (self.reg16 & 0xFF00) | value as u16;
-                    CbusAction::default()
-                }
-                0xD002 => {
-                    self.reg16 = (self.reg16 & 0x00FF) | ((value as u16) << 8);
-                    CbusAction {
-                        assert_irq: Some(6),
-                        ..Default::default()
-                    }
-                }
-                _ => CbusAction::default(),
-            }
-        }
-        fn read_io16(&mut self, port: u16, _ctx: CbusIoCtx) -> Option<(u16, CbusAction)> {
-            if port == 0xD000 {
-                Some((self.reg16, CbusAction::default()))
-            } else {
-                None
-            }
-        }
-        fn write_io16(&mut self, port: u16, value: u16, _ctx: CbusIoCtx) -> Option<CbusAction> {
-            if port == 0xD000 {
-                self.reg16 = value;
-                Some(CbusAction::default())
-            } else {
-                None
-            }
-        }
-    }
-
     let mut rom = vec![0x90u8; 0x1000];
     rom[0] = 0x55;
     rom[1] = 0xAA;
@@ -497,28 +517,6 @@ fn p20_cbus_custom_device_attach_io16_ext_rom_irq_and_detach() {
 
 #[test]
 fn p20_cbus_ext_rom_overlap_is_rejected() {
-    use crate::machine::{CbusAction, CbusDevice, CbusIoCtx};
-
-    struct OverlapBoard(Vec<u8>);
-    impl CbusDevice for OverlapBoard {
-        fn name(&self) -> &str {
-            "Overlap Board"
-        }
-        fn io_ports(&self) -> &[u16] {
-            &[0xD100]
-        }
-        fn ext_rom(&self) -> Option<(u32, &[u8])> {
-            Some((0xCC000, &self.0)) // Collides with PC-9801-86 Sound ROM
-        }
-        fn reset(&mut self) {}
-        fn read_io8(&mut self, _port: u16, _ctx: CbusIoCtx) -> (u8, CbusAction) {
-            (0xFF, CbusAction::default())
-        }
-        fn write_io8(&mut self, _port: u16, _value: u8, _ctx: CbusIoCtx) -> CbusAction {
-            CbusAction::default()
-        }
-    }
-
     let mut m = Machine::new();
     m.init(make_p20_test_config(true));
 
@@ -533,8 +531,6 @@ fn p20_cbus_ext_rom_overlap_is_rejected() {
 
 #[test]
 fn p19_mpu98ii_cbus_slot_io_irq_and_disabled_open_bus() {
-    use crate::machine::{CbusDeviceKind, CbusSlotId};
-
     // 1. Disabled by default: 0xE0D0 / 0xE0D2 return 0xFF (open bus)
     let mut cfg_off = make_p20_test_config(true);
     cfg_off.pc98.enable_mpu98ii = false;

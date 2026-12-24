@@ -8,12 +8,6 @@ pub struct Pc98SysPort8255 {
     port_c: u8,
 }
 
-impl Default for Pc98SysPort8255 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98SysPort8255 {
     pub const PC98_PORTS: &'static [u16] = &[0x31, 0x33, 0x35, 0x37];
 
@@ -69,18 +63,18 @@ impl Pc98SysPort8255 {
     }
 }
 
+impl Default for Pc98SysPort8255 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Pc98Printer8255 {
     data_latch: u8,
     port_c: u8,
     is_8mhz: bool,
     is_v30: bool,
-}
-
-impl Default for Pc98Printer8255 {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Printer8255 {
@@ -170,6 +164,12 @@ impl Pc98Printer8255 {
             }
             _ => {}
         }
+    }
+}
+
+impl Default for Pc98Printer8255 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -5,14 +5,18 @@
 // and event-driven ch0 IRQ0 deadline calculation.
 
 use crate::machine::snapshot::{PitChannelSnapshot, PitSnapshot};
+
 use crate::machine::Timing;
+
+/// PC-9801 5/10MHz-series PIT base clock (2.4576 MHz).
+pub const PIT_PC98_FREQUENCY_10MHZ: f64 = 2_457_600.0;
+
+/// PC-9801 8MHz-series PIT base clock (1.9968 MHz).
+pub const PIT_PC98_FREQUENCY_8MHZ: f64 = 1_996_800.0;
 
 /// Ultrasonic reload threshold on BEEP channel (ch1): matches DOSBox-Staging suppression.
 const BEEP_MIN_SQUARE_RELOAD: i32 = 50;
-/// PC-9801 5/10MHz-series PIT base clock (2.4576 MHz).
-pub const PIT_PC98_FREQUENCY_10MHZ: f64 = 2_457_600.0;
-/// PC-9801 8MHz-series PIT base clock (1.9968 MHz).
-pub const PIT_PC98_FREQUENCY_8MHZ: f64 = 1_996_800.0;
+
 const PC98_BEEP_CHANNEL: usize = 1;
 
 pub struct Pit8253WriteResult {
@@ -62,6 +66,380 @@ impl PitMode {
     }
 }
 
+#[derive(Debug)]
+pub struct Pit8253 {
+    channels: [PitChannel; 3],
+    last_cpu_cycles: u64,
+    cpu_freq: u64,
+    base_freq: f64,
+    pending_irq0: bool,
+    pit_clock_frac: f64,
+}
+
+impl Pit8253 {
+    pub const PC98_PORTS: &'static [u16] =
+        &[0x71, 0x73, 0x75, 0x77, 0x3FD9, 0x3FDB, 0x3FDD, 0x3FDF];
+
+    pub fn new() -> Pit8253 {
+        Pit8253 {
+            channels: std::array::from_fn(|_| PitChannel::new()),
+            last_cpu_cycles: 0,
+            cpu_freq: 0,
+            base_freq: PIT_PC98_FREQUENCY_10MHZ,
+            pending_irq0: false,
+            pit_clock_frac: 0.0,
+        }
+    }
+
+    /// Initializes PC-9801 PIT defaults. Event-driven scheduling for ch0 is registered by `DataBus`.
+    pub fn init(&mut self, timing: &mut Timing) {
+        let base_freq = self.base_freq;
+        *self = Pit8253::new();
+        self.base_freq = base_freq;
+        self.cpu_freq = timing.freq();
+        self.last_cpu_cycles = timing.cycles();
+
+        // ch0: system timer (mode 3, reload = 0x10000)
+        self.channels[0].write_control(3, PitMode::SquareWave, 0.0, None);
+        self.channels[0].apply_loaded_count(0x1_0000, false, 0.0, None);
+
+        // ch1: BEEP (mode 3, ~2000Hz: 2.4576MHz / 1229 or 1.9968MHz / 998)
+        let beep_reload = if (self.base_freq - PIT_PC98_FREQUENCY_8MHZ).abs() < 1.0 {
+            998
+        } else {
+            1229
+        };
+        self.channels[1].write_control(3, PitMode::SquareWave, 0.0, None);
+        self.channels[1].apply_loaded_count(beep_reload, true, 0.0, None);
+
+        // ch2: RS-232C baud clock (mode 3, inactive until configured)
+        self.channels[2].write_control(3, PitMode::SquareWave, 0.0, None);
+        self.channels[2].active = false;
+    }
+
+    pub fn set_cpu_freq(&mut self, cpu_freq: u64) {
+        self.cpu_freq = cpu_freq.max(1);
+    }
+
+    pub fn set_base_freq_8mhz(&mut self, is_8mhz: bool) {
+        self.base_freq = if is_8mhz {
+            PIT_PC98_FREQUENCY_8MHZ
+        } else {
+            PIT_PC98_FREQUENCY_10MHZ
+        };
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn base_freq(&self) -> f64 {
+        self.base_freq
+    }
+
+    #[cfg(test)]
+    pub fn set_gate(&mut self, channel: usize, high: bool, cpu_cycles: u64) -> Vec<Transition> {
+        let window_start = self.last_cpu_cycles;
+        let mut transitions = self.advance_to(cpu_cycles);
+        if channel < 3 {
+            let offset_ms = self.elapsed_ms_since(window_start, cpu_cycles);
+            let out = if channel == PC98_BEEP_CHANNEL {
+                Some(&mut transitions)
+            } else {
+                None
+            };
+            self.channels[channel].set_gate(high, offset_ms, out);
+        }
+        transitions
+    }
+
+    /// Computes the exact absolute CPU cycle when ch0 will next trigger IRQ0.
+    /// Used by `DataBus` to schedule `TimerCalleeId::I8253` as an event-driven OneShot timer.
+    pub fn next_irq0_cycle(&self, now_cpu_cycles: u64) -> Option<u64> {
+        if self.cpu_freq == 0 || self.base_freq <= 0.0 {
+            return None;
+        }
+        if self.pending_irq0 {
+            return Some(now_cpu_cycles);
+        }
+        let rem_pit = self.channels[0].pit_clocks_until_next_irq()?;
+        // Account for any already-elapsed cycles since `last_cpu_cycles` and fractional carry.
+        let elapsed_since_sync = now_cpu_cycles.saturating_sub(self.last_cpu_cycles) as f64;
+        let already_pit =
+            elapsed_since_sync * (self.base_freq / self.cpu_freq as f64) + self.pit_clock_frac;
+        let needed_pit = (rem_pit as f64 - already_pit).max(0.0);
+        if needed_pit <= 0.0 {
+            return Some(now_cpu_cycles.saturating_add(1));
+        }
+        // `ceil()` guarantees that at `target_cycle`, `pit_clocks >= rem_pit` on the first wake.
+        let delta_cpu = (needed_pit * (self.cpu_freq as f64 / self.base_freq)).ceil() as u64;
+        Some(now_cpu_cycles.saturating_add(delta_cpu.max(1)))
+    }
+
+    pub fn tick(&mut self, cpu_cycles: u64) -> Pit8253Response {
+        let transitions = self.advance_to(cpu_cycles);
+        let i8259_irq = if self.pending_irq0 {
+            self.pending_irq0 = false;
+            Some(0)
+        } else {
+            None
+        };
+        Pit8253Response {
+            i8259_irq,
+            transitions,
+        }
+    }
+
+    pub fn sync_pit2_to(&mut self, cpu_cycles: u64) -> Vec<Transition> {
+        self.advance_to(cpu_cycles)
+    }
+
+    pub fn write(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
+        let reg = ((portnum >> 1) & 3) as usize;
+        self.write_reg(reg, value, cpu_cycles)
+    }
+
+    pub fn read(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
+        let reg = ((portnum >> 1) & 3) as usize;
+        self.read_reg(reg, cpu_cycles)
+    }
+
+    pub fn reset_cpu_cycles(&mut self, cpu_cycles: u64) {
+        self.last_cpu_cycles = cpu_cycles;
+    }
+
+    pub fn snapshot(&self) -> PitSnapshot {
+        let ch_snap = |c: &PitChannel| PitChannelSnapshot {
+            reload: c.reload.max(0) as u32,
+            pending_reload: c.pending_reload.max(0) as u32,
+            counter: c.counter,
+            latch: c.latch,
+            mode: c.mode.as_u8(),
+            rl_mode: c.rl_mode,
+            rw_flipflop: c.rw_flipflop,
+            latched: u8::from(c.latched),
+            output: u8::from(c.output),
+            gate: u8::from(c.gate),
+            active: u8::from(c.active),
+            fired: u8::from(c.fired),
+            waiting_trigger: u8::from(c.waiting_trigger),
+            waiting_initial_load: u8::from(c.waiting_initial_load),
+        };
+        PitSnapshot {
+            channels: [
+                ch_snap(&self.channels[0]),
+                ch_snap(&self.channels[1]),
+                ch_snap(&self.channels[2]),
+            ],
+            base_freq_hz: self.base_freq,
+            cpu_freq_hz: self.cpu_freq,
+            is_8mhz: u8::from((self.base_freq - PIT_PC98_FREQUENCY_8MHZ).abs() < 1.0),
+            _pad: [0; 7],
+        }
+    }
+
+    pub fn debug_summary(&self) -> String {
+        let c0 = &self.channels[0];
+        let c1 = &self.channels[1];
+        let c2 = &self.channels[2];
+        format!(
+            "base={:.0}Hz pending_irq0={} \
+             ch0(act={} mode={} cnt={} rld={} pend={} out={} gate={} wait={} fired={}) \
+             ch1(act={} mode={} cnt={} rld={} pend={} out={}) \
+             ch2(act={} mode={} cnt={} rld={})",
+            self.base_freq,
+            self.pending_irq0,
+            c0.active as u8,
+            c0.mode.as_u8(),
+            c0.current_count_now(),
+            c0.reload,
+            c0.pending_reload,
+            c0.output as u8,
+            c0.gate,
+            c0.waiting_trigger,
+            c0.fired,
+            c1.active as u8,
+            c1.mode.as_u8(),
+            c1.current_count_now(),
+            c1.reload,
+            c1.pending_reload,
+            c1.output as u8,
+            c2.active as u8,
+            c2.mode.as_u8(),
+            c2.current_count_now(),
+            c2.reload,
+        )
+    }
+
+    #[inline]
+    fn elapsed_ms_since(&self, start_cycle: u64, end_cycle: u64) -> f32 {
+        if self.cpu_freq == 0 {
+            0.0
+        } else {
+            (end_cycle.saturating_sub(start_cycle) as f64 / self.cpu_freq as f64 * 1000.0) as f32
+        }
+    }
+
+    /// Advances all 3 channels strictly up to `cpu_cycles`, returning ch1 (BEEP) transitions
+    /// with offsets relative to the previous `last_cpu_cycles`.
+    fn advance_to(&mut self, cpu_cycles: u64) -> Vec<Transition> {
+        let elapsed_cpu = cpu_cycles.saturating_sub(self.last_cpu_cycles);
+        self.last_cpu_cycles = cpu_cycles;
+        if self.cpu_freq == 0 || elapsed_cpu == 0 {
+            return Vec::new();
+        }
+
+        let start_frac = self.pit_clock_frac;
+        let exact_clocks =
+            elapsed_cpu as f64 * (self.base_freq / self.cpu_freq as f64) + start_frac;
+        let pit_clocks = exact_clocks.floor() as i64;
+        self.pit_clock_frac = exact_clocks - pit_clocks as f64;
+
+        let mut transitions = Vec::new();
+        if pit_clocks <= 0 {
+            return transitions;
+        }
+
+        let ms_per_pit_tick = 1000.0 / self.base_freq;
+        for (idx, ch) in self.channels.iter_mut().enumerate() {
+            let out = if idx == PC98_BEEP_CHANNEL {
+                Some(&mut transitions)
+            } else {
+                None
+            };
+            let fired = ch.advance(pit_clocks, start_frac, ms_per_pit_tick, out);
+            if idx == 0 && fired {
+                self.pending_irq0 = true;
+            }
+        }
+        transitions
+    }
+
+    fn write_reg(&mut self, reg: usize, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
+        let window_start = self.last_cpu_cycles;
+        let mut transitions = self.advance_to(cpu_cycles);
+        let write_offset_ms = self.elapsed_ms_since(window_start, cpu_cycles);
+        let mut clear_irq0 = false;
+
+        match reg {
+            0..=2 => {
+                let is_beep = reg == PC98_BEEP_CHANNEL;
+                let ch = &mut self.channels[reg];
+                let loaded_val: Option<i32> = match ch.rl_mode {
+                    1 => Some(value as i32),
+                    2 => Some((value as i32) << 8),
+                    3 => {
+                        let res = if ch.rw_flipflop == 0 {
+                            ch.write_latch_lo = value;
+                            None
+                        } else {
+                            Some((ch.write_latch_lo as i32) | ((value as i32) << 8))
+                        };
+                        ch.rw_flipflop ^= 1;
+                        res
+                    }
+                    _ => None,
+                };
+                if let Some(raw) = loaded_val {
+                    if reg == 0 {
+                        self.pending_irq0 = false;
+                        clear_irq0 = true;
+                    }
+                    let out = if is_beep {
+                        Some(&mut transitions)
+                    } else {
+                        None
+                    };
+                    self.channels[reg].apply_loaded_count(raw, is_beep, write_offset_ms, out);
+                }
+            }
+            3 => {
+                let sel = (value >> 6) as usize;
+                if sel == 3 {
+                    // 8254 Read-Back command (not present on PC-9801 uPD8253C).
+                    return Pit8253WriteResult {
+                        transitions,
+                        clear_irq0,
+                    };
+                }
+                let rl = (value >> 4) & 3;
+                if rl == 0 {
+                    let ch = &mut self.channels[sel];
+                    if !ch.latched {
+                        ch.latch = ch.current_count_now();
+                        ch.latched = true;
+                        ch.rw_flipflop = 0;
+                    }
+                } else {
+                    let mode = PitMode::from_u8((value >> 1) & 7);
+                    if sel == 0 {
+                        self.pending_irq0 = false;
+                        clear_irq0 = true;
+                    }
+                    let out = if sel == PC98_BEEP_CHANNEL {
+                        Some(&mut transitions)
+                    } else {
+                        None
+                    };
+                    self.channels[sel].write_control(rl, mode, write_offset_ms, out);
+                }
+            }
+            _ => {}
+        }
+
+        Pit8253WriteResult {
+            transitions,
+            clear_irq0,
+        }
+    }
+
+    fn read_reg(&mut self, reg: usize, cpu_cycles: u64) -> u8 {
+        if reg >= 3 {
+            return 0xFF;
+        }
+        let extra_pit_clocks = if self.cpu_freq != 0 && cpu_cycles > self.last_cpu_cycles {
+            let elapsed_cpu = cpu_cycles - self.last_cpu_cycles;
+            let exact =
+                elapsed_cpu as f64 * (self.base_freq / self.cpu_freq as f64) + self.pit_clock_frac;
+            exact.floor() as i64
+        } else {
+            0
+        };
+
+        let ch = &mut self.channels[reg];
+        let value = if ch.latched {
+            ch.latch
+        } else {
+            ch.current_count_with_extra(extra_pit_clocks)
+        };
+
+        match ch.rl_mode {
+            1 => {
+                ch.latched = false;
+                value as u8
+            }
+            2 => {
+                ch.latched = false;
+                (value >> 8) as u8
+            }
+            _ => {
+                if ch.rw_flipflop == 0 {
+                    ch.rw_flipflop = 1;
+                    value as u8
+                } else {
+                    ch.rw_flipflop = 0;
+                    ch.latched = false;
+                    (value >> 8) as u8
+                }
+            }
+        }
+    }
+}
+
+impl Default for Pit8253 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PitChannel {
     mode: PitMode,
@@ -95,12 +473,6 @@ struct PitChannel {
     waiting_trigger: bool,
     /// Waiting for initial count write after control word (Modes 1, 2, 3, 5).
     waiting_initial_load: bool,
-}
-
-impl Default for PitChannel {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl PitChannel {
@@ -619,377 +991,9 @@ impl PitChannel {
     }
 }
 
-#[derive(Debug)]
-pub struct Pit8253 {
-    channels: [PitChannel; 3],
-    last_cpu_cycles: u64,
-    cpu_freq: u64,
-    base_freq: f64,
-    pending_irq0: bool,
-    pit_clock_frac: f64,
-}
-
-impl Default for Pit8253 {
+impl Default for PitChannel {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Pit8253 {
-    pub const PC98_PORTS: &'static [u16] =
-        &[0x71, 0x73, 0x75, 0x77, 0x3FD9, 0x3FDB, 0x3FDD, 0x3FDF];
-
-    pub fn new() -> Pit8253 {
-        Pit8253 {
-            channels: std::array::from_fn(|_| PitChannel::new()),
-            last_cpu_cycles: 0,
-            cpu_freq: 0,
-            base_freq: PIT_PC98_FREQUENCY_10MHZ,
-            pending_irq0: false,
-            pit_clock_frac: 0.0,
-        }
-    }
-
-    /// Initializes PC-9801 PIT defaults. Event-driven scheduling for ch0 is registered by `DataBus`.
-    pub fn init(&mut self, timing: &mut Timing) {
-        let base_freq = self.base_freq;
-        *self = Pit8253::new();
-        self.base_freq = base_freq;
-        self.cpu_freq = timing.freq();
-        self.last_cpu_cycles = timing.cycles();
-
-        // ch0: system timer (mode 3, reload = 0x10000)
-        self.channels[0].write_control(3, PitMode::SquareWave, 0.0, None);
-        self.channels[0].apply_loaded_count(0x1_0000, false, 0.0, None);
-
-        // ch1: BEEP (mode 3, ~2000Hz: 2.4576MHz / 1229 or 1.9968MHz / 998)
-        let beep_reload = if (self.base_freq - PIT_PC98_FREQUENCY_8MHZ).abs() < 1.0 {
-            998
-        } else {
-            1229
-        };
-        self.channels[1].write_control(3, PitMode::SquareWave, 0.0, None);
-        self.channels[1].apply_loaded_count(beep_reload, true, 0.0, None);
-
-        // ch2: RS-232C baud clock (mode 3, inactive until configured)
-        self.channels[2].write_control(3, PitMode::SquareWave, 0.0, None);
-        self.channels[2].active = false;
-    }
-
-    pub fn set_cpu_freq(&mut self, cpu_freq: u64) {
-        self.cpu_freq = cpu_freq.max(1);
-    }
-
-    pub fn set_base_freq_8mhz(&mut self, is_8mhz: bool) {
-        self.base_freq = if is_8mhz {
-            PIT_PC98_FREQUENCY_8MHZ
-        } else {
-            PIT_PC98_FREQUENCY_10MHZ
-        };
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn base_freq(&self) -> f64 {
-        self.base_freq
-    }
-
-    #[cfg(test)]
-    pub fn set_gate(&mut self, channel: usize, high: bool, cpu_cycles: u64) -> Vec<Transition> {
-        let window_start = self.last_cpu_cycles;
-        let mut transitions = self.advance_to(cpu_cycles);
-        if channel < 3 {
-            let offset_ms = self.elapsed_ms_since(window_start, cpu_cycles);
-            let out = if channel == PC98_BEEP_CHANNEL {
-                Some(&mut transitions)
-            } else {
-                None
-            };
-            self.channels[channel].set_gate(high, offset_ms, out);
-        }
-        transitions
-    }
-
-    #[inline]
-    fn elapsed_ms_since(&self, start_cycle: u64, end_cycle: u64) -> f32 {
-        if self.cpu_freq == 0 {
-            0.0
-        } else {
-            (end_cycle.saturating_sub(start_cycle) as f64 / self.cpu_freq as f64 * 1000.0) as f32
-        }
-    }
-
-    /// Advances all 3 channels strictly up to `cpu_cycles`, returning ch1 (BEEP) transitions
-    /// with offsets relative to the previous `last_cpu_cycles`.
-    fn advance_to(&mut self, cpu_cycles: u64) -> Vec<Transition> {
-        let elapsed_cpu = cpu_cycles.saturating_sub(self.last_cpu_cycles);
-        self.last_cpu_cycles = cpu_cycles;
-        if self.cpu_freq == 0 || elapsed_cpu == 0 {
-            return Vec::new();
-        }
-
-        let start_frac = self.pit_clock_frac;
-        let exact_clocks =
-            elapsed_cpu as f64 * (self.base_freq / self.cpu_freq as f64) + start_frac;
-        let pit_clocks = exact_clocks.floor() as i64;
-        self.pit_clock_frac = exact_clocks - pit_clocks as f64;
-
-        let mut transitions = Vec::new();
-        if pit_clocks <= 0 {
-            return transitions;
-        }
-
-        let ms_per_pit_tick = 1000.0 / self.base_freq;
-        for (idx, ch) in self.channels.iter_mut().enumerate() {
-            let out = if idx == PC98_BEEP_CHANNEL {
-                Some(&mut transitions)
-            } else {
-                None
-            };
-            let fired = ch.advance(pit_clocks, start_frac, ms_per_pit_tick, out);
-            if idx == 0 && fired {
-                self.pending_irq0 = true;
-            }
-        }
-        transitions
-    }
-
-    /// Computes the exact absolute CPU cycle when ch0 will next trigger IRQ0.
-    /// Used by `DataBus` to schedule `TimerCalleeId::I8253` as an event-driven OneShot timer.
-    pub fn next_irq0_cycle(&self, now_cpu_cycles: u64) -> Option<u64> {
-        if self.cpu_freq == 0 || self.base_freq <= 0.0 {
-            return None;
-        }
-        if self.pending_irq0 {
-            return Some(now_cpu_cycles);
-        }
-        let rem_pit = self.channels[0].pit_clocks_until_next_irq()?;
-        // Account for any already-elapsed cycles since `last_cpu_cycles` and fractional carry.
-        let elapsed_since_sync = now_cpu_cycles.saturating_sub(self.last_cpu_cycles) as f64;
-        let already_pit =
-            elapsed_since_sync * (self.base_freq / self.cpu_freq as f64) + self.pit_clock_frac;
-        let needed_pit = (rem_pit as f64 - already_pit).max(0.0);
-        if needed_pit <= 0.0 {
-            return Some(now_cpu_cycles.saturating_add(1));
-        }
-        // `ceil()` guarantees that at `target_cycle`, `pit_clocks >= rem_pit` on the first wake.
-        let delta_cpu = (needed_pit * (self.cpu_freq as f64 / self.base_freq)).ceil() as u64;
-        Some(now_cpu_cycles.saturating_add(delta_cpu.max(1)))
-    }
-
-    pub fn tick(&mut self, cpu_cycles: u64) -> Pit8253Response {
-        let transitions = self.advance_to(cpu_cycles);
-        let i8259_irq = if self.pending_irq0 {
-            self.pending_irq0 = false;
-            Some(0)
-        } else {
-            None
-        };
-        Pit8253Response {
-            i8259_irq,
-            transitions,
-        }
-    }
-
-    pub fn sync_pit2_to(&mut self, cpu_cycles: u64) -> Vec<Transition> {
-        self.advance_to(cpu_cycles)
-    }
-
-    pub fn write(&mut self, portnum: u16, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
-        let reg = ((portnum >> 1) & 3) as usize;
-        self.write_reg(reg, value, cpu_cycles)
-    }
-
-    fn write_reg(&mut self, reg: usize, value: u8, cpu_cycles: u64) -> Pit8253WriteResult {
-        let window_start = self.last_cpu_cycles;
-        let mut transitions = self.advance_to(cpu_cycles);
-        let write_offset_ms = self.elapsed_ms_since(window_start, cpu_cycles);
-        let mut clear_irq0 = false;
-
-        match reg {
-            0..=2 => {
-                let is_beep = reg == PC98_BEEP_CHANNEL;
-                let ch = &mut self.channels[reg];
-                let loaded_val: Option<i32> = match ch.rl_mode {
-                    1 => Some(value as i32),
-                    2 => Some((value as i32) << 8),
-                    3 => {
-                        let res = if ch.rw_flipflop == 0 {
-                            ch.write_latch_lo = value;
-                            None
-                        } else {
-                            Some((ch.write_latch_lo as i32) | ((value as i32) << 8))
-                        };
-                        ch.rw_flipflop ^= 1;
-                        res
-                    }
-                    _ => None,
-                };
-                if let Some(raw) = loaded_val {
-                    if reg == 0 {
-                        self.pending_irq0 = false;
-                        clear_irq0 = true;
-                    }
-                    let out = if is_beep {
-                        Some(&mut transitions)
-                    } else {
-                        None
-                    };
-                    self.channels[reg].apply_loaded_count(raw, is_beep, write_offset_ms, out);
-                }
-            }
-            3 => {
-                let sel = (value >> 6) as usize;
-                if sel == 3 {
-                    // 8254 Read-Back command (not present on PC-9801 uPD8253C).
-                    return Pit8253WriteResult {
-                        transitions,
-                        clear_irq0,
-                    };
-                }
-                let rl = (value >> 4) & 3;
-                if rl == 0 {
-                    let ch = &mut self.channels[sel];
-                    if !ch.latched {
-                        ch.latch = ch.current_count_now();
-                        ch.latched = true;
-                        ch.rw_flipflop = 0;
-                    }
-                } else {
-                    let mode = PitMode::from_u8((value >> 1) & 7);
-                    if sel == 0 {
-                        self.pending_irq0 = false;
-                        clear_irq0 = true;
-                    }
-                    let out = if sel == PC98_BEEP_CHANNEL {
-                        Some(&mut transitions)
-                    } else {
-                        None
-                    };
-                    self.channels[sel].write_control(rl, mode, write_offset_ms, out);
-                }
-            }
-            _ => {}
-        }
-
-        Pit8253WriteResult {
-            transitions,
-            clear_irq0,
-        }
-    }
-
-    pub fn read(&mut self, portnum: u16, cpu_cycles: u64) -> u8 {
-        let reg = ((portnum >> 1) & 3) as usize;
-        self.read_reg(reg, cpu_cycles)
-    }
-
-    fn read_reg(&mut self, reg: usize, cpu_cycles: u64) -> u8 {
-        if reg >= 3 {
-            return 0xFF;
-        }
-        let extra_pit_clocks = if self.cpu_freq != 0 && cpu_cycles > self.last_cpu_cycles {
-            let elapsed_cpu = cpu_cycles - self.last_cpu_cycles;
-            let exact =
-                elapsed_cpu as f64 * (self.base_freq / self.cpu_freq as f64) + self.pit_clock_frac;
-            exact.floor() as i64
-        } else {
-            0
-        };
-
-        let ch = &mut self.channels[reg];
-        let value = if ch.latched {
-            ch.latch
-        } else {
-            ch.current_count_with_extra(extra_pit_clocks)
-        };
-
-        match ch.rl_mode {
-            1 => {
-                ch.latched = false;
-                value as u8
-            }
-            2 => {
-                ch.latched = false;
-                (value >> 8) as u8
-            }
-            _ => {
-                if ch.rw_flipflop == 0 {
-                    ch.rw_flipflop = 1;
-                    value as u8
-                } else {
-                    ch.rw_flipflop = 0;
-                    ch.latched = false;
-                    (value >> 8) as u8
-                }
-            }
-        }
-    }
-
-    pub fn reset_cpu_cycles(&mut self, cpu_cycles: u64) {
-        self.last_cpu_cycles = cpu_cycles;
-    }
-
-    pub fn snapshot(&self) -> PitSnapshot {
-        let ch_snap = |c: &PitChannel| PitChannelSnapshot {
-            reload: c.reload.max(0) as u32,
-            pending_reload: c.pending_reload.max(0) as u32,
-            counter: c.counter,
-            latch: c.latch,
-            mode: c.mode.as_u8(),
-            rl_mode: c.rl_mode,
-            rw_flipflop: c.rw_flipflop,
-            latched: u8::from(c.latched),
-            output: u8::from(c.output),
-            gate: u8::from(c.gate),
-            active: u8::from(c.active),
-            fired: u8::from(c.fired),
-            waiting_trigger: u8::from(c.waiting_trigger),
-            waiting_initial_load: u8::from(c.waiting_initial_load),
-        };
-        PitSnapshot {
-            channels: [
-                ch_snap(&self.channels[0]),
-                ch_snap(&self.channels[1]),
-                ch_snap(&self.channels[2]),
-            ],
-            base_freq_hz: self.base_freq,
-            cpu_freq_hz: self.cpu_freq,
-            is_8mhz: u8::from((self.base_freq - PIT_PC98_FREQUENCY_8MHZ).abs() < 1.0),
-            _pad: [0; 7],
-        }
-    }
-
-    pub fn debug_summary(&self) -> String {
-        let c0 = &self.channels[0];
-        let c1 = &self.channels[1];
-        let c2 = &self.channels[2];
-        format!(
-            "base={:.0}Hz pending_irq0={} \
-             ch0(act={} mode={} cnt={} rld={} pend={} out={} gate={} wait={} fired={}) \
-             ch1(act={} mode={} cnt={} rld={} pend={} out={}) \
-             ch2(act={} mode={} cnt={} rld={})",
-            self.base_freq,
-            self.pending_irq0,
-            c0.active as u8,
-            c0.mode.as_u8(),
-            c0.current_count_now(),
-            c0.reload,
-            c0.pending_reload,
-            c0.output as u8,
-            c0.gate,
-            c0.waiting_trigger,
-            c0.fired,
-            c1.active as u8,
-            c1.mode.as_u8(),
-            c1.current_count_now(),
-            c1.reload,
-            c1.pending_reload,
-            c1.output as u8,
-            c2.active as u8,
-            c2.mode.as_u8(),
-            c2.current_count_now(),
-            c2.reload,
-        )
     }
 }
 

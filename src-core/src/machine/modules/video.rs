@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 pub mod pc98_cgrom;
 pub mod pc98_crtc;
 pub mod pc98_egc;

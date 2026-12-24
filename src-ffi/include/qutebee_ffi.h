@@ -177,17 +177,17 @@
 
 #define QB_TRACE_DMA_READ_FROM_MEM 2
 
-#define CbusSlotId_CUSTOM_BASE 4
-
-#define I8237A_PC98_BOUND_PORT 41
-
-#define Upd4990_PC98_PORT 32
-
 #define Pc98Mouse_PC98_CTRL_PORT 32735
 
 #define Pc98Mouse_PC98_IRQRATE_PORT 49115
 
 #define Pc98Mouse_IRQ_NUMBER 13
+
+#define CbusSlotId_CUSTOM_BASE 4
+
+#define I8237A_PC98_BOUND_PORT 41
+
+#define Upd4990_PC98_PORT 32
 
 /**
  * Status code returned by `qutebee-ffi` C ABI functions.

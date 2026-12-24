@@ -20,12 +20,6 @@ pub struct Pc98CgRom {
     ank16_mode: bool, // mode_ff1 bit3: true=8x16, false=8x8
 }
 
-impl Default for Pc98CgRom {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98CgRom {
     pub const PC98_PORTS: &'static [u16] = &[0xA1, 0xA3, 0xA5, 0xA9];
 
@@ -90,45 +84,6 @@ impl Pc98CgRom {
         self.update_window();
     }
 
-    fn copy_v98_kanji_range(&mut self, src: &[u8], from_ku: usize, to_ku: usize) {
-        for i in from_ku..to_ku {
-            let mut p = 0x1800 + (0x60 * 32 * (i - 1));
-            let mut q = 0x20000 + (i << 4);
-            for _j in 0x20..0x80 {
-                for k in 0..16 {
-                    self.fontrom[q + k] = src[p + k];
-                    self.fontrom[q + 0x800 + k] = src[p + 16 + k];
-                }
-                p += 32;
-                q += 0x1000;
-            }
-        }
-    }
-
-    fn init_semi_graphics(&mut self) {
-        let mut p = 0x81000usize; // 8x16 semi-graphics
-        let mut q = 0x82000usize; // 8x8 semi-graphics (+8..+16)
-        for i in 0..256usize {
-            q += 8;
-            for j in 0..4usize {
-                let mut byte = 0u8;
-                if (i & (0x01 << j)) != 0 {
-                    byte |= 0xF0;
-                }
-                if (i & (0x10 << j)) != 0 {
-                    byte |= 0x0F;
-                }
-                self.fontrom[p..p + 4].fill(byte);
-                p += 4;
-                self.fontrom[q..q + 2].fill(byte);
-                q += 2;
-            }
-        }
-        self.fontrom[0x81000 + (0xF2 * 16)] = 0;
-        self.fontrom[0x81000 + (0xF2 * 16) + 1] = 0;
-        self.fontrom[0x82000 + (0xF2 * 16) + 8] = 0;
-    }
-
     #[inline]
     pub fn fontrom(&self) -> &[u8; FONTROM_SIZE] {
         &self.fontrom
@@ -137,40 +92,6 @@ impl Pc98CgRom {
     #[inline]
     pub fn font_byte(&self, offset: usize) -> u8 {
         self.fontrom.get(offset).copied().unwrap_or(0)
-    }
-
-    fn update_window(&mut self) {
-        self.writable = false;
-        let mut low = BLANK_OFFSET;
-
-        let high = if (self.code & 0xFF00) == 0 {
-            // ANK
-            let mut h = 0x80000 + ((self.code as usize) << 4);
-            if !self.ank16_mode {
-                h += 0x2000;
-            }
-            h
-        } else {
-            let code_lo = (self.code & 0x007F) as usize;
-            let mut h = ((self.code & 0x7F7F) as usize) << 4;
-            if (0x56..0x58).contains(&code_lo) {
-                self.writable = true;
-                h += self.lr;
-            } else if (0x09..0x0C).contains(&code_lo) {
-                if self.lr != 0 {
-                    h = low;
-                }
-            } else if (0x0C..0x10).contains(&code_lo) || (0x58..0x60).contains(&code_lo) {
-                h += self.lr;
-            } else {
-                low = h;
-                h += 0x800;
-            }
-            h
-        };
-
-        self.window_low = low;
-        self.window_high = high;
     }
 
     pub fn write_port(&mut self, portnum: u16, value: u8) {
@@ -241,6 +162,85 @@ impl Pc98CgRom {
                 self.fontrom[off] = value;
             }
         }
+    }
+
+    fn copy_v98_kanji_range(&mut self, src: &[u8], from_ku: usize, to_ku: usize) {
+        for i in from_ku..to_ku {
+            let mut p = 0x1800 + (0x60 * 32 * (i - 1));
+            let mut q = 0x20000 + (i << 4);
+            for _j in 0x20..0x80 {
+                for k in 0..16 {
+                    self.fontrom[q + k] = src[p + k];
+                    self.fontrom[q + 0x800 + k] = src[p + 16 + k];
+                }
+                p += 32;
+                q += 0x1000;
+            }
+        }
+    }
+
+    fn init_semi_graphics(&mut self) {
+        let mut p = 0x81000usize; // 8x16 semi-graphics
+        let mut q = 0x82000usize; // 8x8 semi-graphics (+8..+16)
+        for i in 0..256usize {
+            q += 8;
+            for j in 0..4usize {
+                let mut byte = 0u8;
+                if (i & (0x01 << j)) != 0 {
+                    byte |= 0xF0;
+                }
+                if (i & (0x10 << j)) != 0 {
+                    byte |= 0x0F;
+                }
+                self.fontrom[p..p + 4].fill(byte);
+                p += 4;
+                self.fontrom[q..q + 2].fill(byte);
+                q += 2;
+            }
+        }
+        self.fontrom[0x81000 + (0xF2 * 16)] = 0;
+        self.fontrom[0x81000 + (0xF2 * 16) + 1] = 0;
+        self.fontrom[0x82000 + (0xF2 * 16) + 8] = 0;
+    }
+
+    fn update_window(&mut self) {
+        self.writable = false;
+        let mut low = BLANK_OFFSET;
+
+        let high = if (self.code & 0xFF00) == 0 {
+            // ANK
+            let mut h = 0x80000 + ((self.code as usize) << 4);
+            if !self.ank16_mode {
+                h += 0x2000;
+            }
+            h
+        } else {
+            let code_lo = (self.code & 0x007F) as usize;
+            let mut h = ((self.code & 0x7F7F) as usize) << 4;
+            if (0x56..0x58).contains(&code_lo) {
+                self.writable = true;
+                h += self.lr;
+            } else if (0x09..0x0C).contains(&code_lo) {
+                if self.lr != 0 {
+                    h = low;
+                }
+            } else if (0x0C..0x10).contains(&code_lo) || (0x58..0x60).contains(&code_lo) {
+                h += self.lr;
+            } else {
+                low = h;
+                h += 0x800;
+            }
+            h
+        };
+
+        self.window_low = low;
+        self.window_high = high;
+    }
+}
+
+impl Default for Pc98CgRom {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

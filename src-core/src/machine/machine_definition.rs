@@ -41,18 +41,6 @@ pub struct AudioVolumeConfig {
     pub midi: f32,
 }
 
-impl Default for AudioVolumeConfig {
-    fn default() -> Self {
-        Self {
-            master: 1.0,
-            opna: 1.0,
-            pcm86: 1.0,
-            beep: 1.0,
-            midi: 1.0,
-        }
-    }
-}
-
 impl AudioVolumeConfig {
     pub fn clamped(self) -> Self {
         let clamp = |v: f32| {
@@ -68,6 +56,18 @@ impl AudioVolumeConfig {
             pcm86: clamp(self.pcm86),
             beep: clamp(self.beep),
             midi: clamp(self.midi),
+        }
+    }
+}
+
+impl Default for AudioVolumeConfig {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            opna: 1.0,
+            pcm86: 1.0,
+            beep: 1.0,
+            midi: 1.0,
         }
     }
 }
@@ -194,6 +194,13 @@ pub struct MachineConfig {
     pub pc98: Pc98Config,
 }
 
+impl MachineConfig {
+    /// Returns `clock_mhz` clamped into `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
+    pub fn normalized_clock(&self) -> f64 {
+        clamp_clock_mhz(self.clock_mhz)
+    }
+}
+
 impl Default for MachineConfig {
     fn default() -> Self {
         MachineConfig {
@@ -203,25 +210,12 @@ impl Default for MachineConfig {
     }
 }
 
-impl MachineConfig {
-    /// Returns `clock_mhz` clamped into `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
-    pub fn normalized_clock(&self) -> f64 {
-        clamp_clock_mhz(self.clock_mhz)
-    }
-}
-
 pub struct Machine {
     pub data_bus: DataBus,
     pub spd_ctrl: SpeedControl,
     pub cpu: Cpu,
     pub(super) debug_probe: DebugProbe,
     pub(super) frame_number: u64,
-}
-
-impl Default for Machine {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Machine {
@@ -255,5 +249,11 @@ impl Machine {
 
     pub fn effective_ext_mem_128k_blocks(&self) -> u8 {
         self.data_bus.effective_ext_mem_128k_blocks()
+    }
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self::new()
     }
 }

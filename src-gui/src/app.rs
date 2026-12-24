@@ -32,15 +32,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+type PendingFddSwap = (usize, Option<PathBuf>, Option<Vec<u8>>, bool);
+type Sf2LoadResult = Result<(PathBuf, LoadedSoundFont), String>;
+type PendingDiagCapture = (PathBuf, DiagnosticFormat, mpsc::Receiver<DiagnosticCapture>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
     Launcher,
     Running,
 }
-
-type PendingFddSwap = (usize, Option<PathBuf>, Option<Vec<u8>>, bool);
-type Sf2LoadResult = Result<(PathBuf, LoadedSoundFont), String>;
-type PendingDiagCapture = (PathBuf, DiagnosticFormat, mpsc::Receiver<DiagnosticCapture>);
 
 pub(crate) struct QuteBeeApp {
     mode: AppMode,
@@ -764,39 +764,6 @@ impl QuteBeeApp {
         }
     }
 
-    fn draw_about_modal(&mut self, ctx: &egui::Context) {
-        if !self.about_open {
-            return;
-        }
-        let lang = self.lang();
-        let tr = texts(lang);
-        let profile = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        let modal = egui::Modal::new(egui::Id::unique("about_qutebee_modal")).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.heading(tr.about_title);
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("QuteBee-Debug").strong().size(16.0));
-            ui.label(tr.about_tagline);
-            ui.label(fmt_about_version(lang, env!("CARGO_PKG_VERSION"), profile));
-            ui.add_space(6.0);
-            ui.small(tr.about_license_label);
-            ui.small(tr.about_privacy_note);
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr.btn_close).clicked() {
-                    self.about_open = false;
-                }
-            });
-        });
-        if modal.should_close() {
-            self.about_open = false;
-        }
-    }
-
     fn finish_open_floppy(&self, drive: usize, path: PathBuf) {
         let Some(runner) = self.runner.as_ref() else {
             return;
@@ -1028,6 +995,39 @@ impl QuteBeeApp {
                 }
                 Err(e) => self.settings_error = Some(e),
             }
+        }
+    }
+
+    fn draw_about_modal(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let lang = self.lang();
+        let tr = texts(lang);
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let modal = egui::Modal::new(egui::Id::unique("about_qutebee_modal")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.heading(tr.about_title);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("QuteBee-Debug").strong().size(16.0));
+            ui.label(tr.about_tagline);
+            ui.label(fmt_about_version(lang, env!("CARGO_PKG_VERSION"), profile));
+            ui.add_space(6.0);
+            ui.small(tr.about_license_label);
+            ui.small(tr.about_privacy_note);
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tr.btn_close).clicked() {
+                    self.about_open = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.about_open = false;
         }
     }
 

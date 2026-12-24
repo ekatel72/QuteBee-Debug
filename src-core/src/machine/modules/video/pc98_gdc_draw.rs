@@ -247,11 +247,6 @@ impl<'a> GdcPset<'a> {
     }
 }
 
-#[inline]
-fn read_le_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
 pub fn execute_op(
     gram: &mut Pc98Gram,
     bank: usize,
@@ -378,6 +373,11 @@ pub fn execute_op(
             draw_wdat(gram, bank, csrw, cmd, mask, data, dc);
         }
     }
+}
+
+#[inline]
+fn read_le_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
 /// Straight line drawing (NP2 `gdcsub_vectl`).

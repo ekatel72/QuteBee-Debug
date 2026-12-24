@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 pub const CONFIG_FLAG_SHORT: &str = "-c";
 pub const CONFIG_FLAG_LONG: &str = "--config";
+
 const AUTOSTART_FLAG_SHORT: &str = "-a";
 const AUTOSTART_FLAG_LONG: &str = "--autostart";
 const HELP_FLAG_SHORT: &str = "-h";
@@ -59,15 +60,6 @@ pub struct CliOptions {
 }
 
 impl CliOptions {
-    pub fn wants_help(args: &[String]) -> bool {
-        args.iter()
-            .any(|a| a == HELP_FLAG_SHORT || a == HELP_FLAG_LONG)
-    }
-
-    pub fn usage() -> &'static str {
-        USAGE
-    }
-
     pub fn parse(args: &[String]) -> Result<CliOptions> {
         let mut opts = CliOptions::default();
         let mut iter = args.iter();
@@ -136,6 +128,15 @@ impl CliOptions {
         Ok(opts)
     }
 
+    pub fn wants_help(args: &[String]) -> bool {
+        args.iter()
+            .any(|a| a == HELP_FLAG_SHORT || a == HELP_FLAG_LONG)
+    }
+
+    pub fn usage() -> &'static str {
+        USAGE
+    }
+
     /// Converts CLI override flags into `HeadlessLoadOptions` for `materialize_machine_config`.
     pub fn to_load_options(&self) -> HeadlessLoadOptions {
         HeadlessLoadOptions {
@@ -148,13 +149,6 @@ impl CliOptions {
     }
 }
 
-fn next_value<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str> {
-    match iter.next() {
-        Some(v) => Ok(v.as_str()),
-        None => bail!("Missing value after {}\n{}", flag, USAGE),
-    }
-}
-
 fn take_value<'a>(
     flag: &str,
     inline_val: Option<&'a str>,
@@ -163,6 +157,13 @@ fn take_value<'a>(
     match inline_val {
         Some(v) => Ok(v),
         None => next_value(iter, flag),
+    }
+}
+
+fn next_value<'a>(iter: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str> {
+    match iter.next() {
+        Some(v) => Ok(v.as_str()),
+        None => bail!("Missing value after {}\n{}", flag, USAGE),
     }
 }
 

@@ -87,12 +87,6 @@ pub struct Pc98Ide {
     irq_pending: bool,
 }
 
-impl Default for Pc98Ide {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Ide {
     pub const PC98_PORTS: &'static [u16] = &[
         0x0430, 0x0432, 0x0640, 0x0642, 0x0644, 0x0646, 0x0648, 0x064A, 0x064C, 0x064E, 0x074C,
@@ -158,6 +152,200 @@ impl Pc98Ide {
             self.regs[self.selected_drive].status,
             self.irq_pending
         )
+    }
+
+    pub fn read_data_u16(&mut self, sasi: &mut Pc98Sasi) -> u16 {
+        if !self.primary_channel_selected() || self.phase != IdePhase::ReadPio {
+            return 0xFFFF;
+        }
+        if self.buf_pos + 2 > self.buf_len {
+            return 0xFFFF;
+        }
+        let val = u16::from_le_bytes([self.buf[self.buf_pos], self.buf[self.buf_pos + 1]]);
+        self.buf_pos += 2;
+        if self.buf_pos >= self.buf_len {
+            let drv = self.selected_drive;
+            self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
+            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
+            if self.sectors_remaining == 0 {
+                self.phase = IdePhase::Idle;
+                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
+            } else {
+                self.cur_lba = self.cur_lba.wrapping_add(1);
+                let raise_irq = if self.block_sectors_left == 0 {
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
+                    true
+                } else {
+                    false
+                };
+                if !self.start_read_sector(sasi, raise_irq) {
+                    self.phase = IdePhase::Idle;
+                    self.regs[drv].error = IDEERR_IDNF;
+                    self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
+                    self.raise_irq();
+                }
+            }
+        }
+        val
+    }
+
+    pub fn write_data_u16(&mut self, value: u16, sasi: &mut Pc98Sasi) {
+        if !self.primary_channel_selected() || self.phase != IdePhase::WritePio {
+            return;
+        }
+        if self.buf_pos + 2 > self.buf_len {
+            return;
+        }
+        let bytes = value.to_le_bytes();
+        self.buf[self.buf_pos] = bytes[0];
+        self.buf[self.buf_pos + 1] = bytes[1];
+        self.buf_pos += 2;
+        if self.buf_pos >= self.buf_len {
+            let drv = self.selected_drive;
+            let write_ok = sasi
+                .write_sector_direct(drv, self.cur_lba, &self.buf[..self.buf_len])
+                .is_ok();
+            if !write_ok {
+                self.phase = IdePhase::Idle;
+                self.regs[drv].error = IDEERR_ABRT;
+                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
+                self.raise_irq();
+                return;
+            }
+            self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
+            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
+            if self.sectors_remaining == 0 {
+                self.phase = IdePhase::Idle;
+                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
+                self.raise_irq();
+            } else {
+                self.cur_lba = self.cur_lba.wrapping_add(1);
+                self.buf_pos = 0;
+                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
+                if self.block_sectors_left == 0 {
+                    self.block_sectors_left = self
+                        .sectors_remaining
+                        .min(self.transfer_block_sectors.max(1));
+                    self.raise_irq();
+                }
+            }
+        }
+    }
+
+    pub fn read_port_u8(&mut self, portnum: u16, sasi: &mut Pc98Sasi) -> u8 {
+        match portnum {
+            0x0430 => self.bank[0],
+            0x0432 => self.bank[1],
+            _ if !self.primary_channel_selected() => 0xFF,
+            0x0640 => (self.read_data_u16(sasi) & 0xFF) as u8,
+            0x0642 => self.regs[self.selected_drive].error,
+            0x0644 => self.regs[self.selected_drive].sector_count,
+            0x0646 => self.regs[self.selected_drive].sector_number,
+            0x0648 => self.regs[self.selected_drive].cyl_lo,
+            0x064A => self.regs[self.selected_drive].cyl_hi,
+            0x064C => self.regs[self.selected_drive].drive_head,
+            0x064E => {
+                // Status read clears pending IRQ
+                self.irq_pending = false;
+                if sasi.drive_geometry(self.selected_drive).is_some() {
+                    self.regs[self.selected_drive].status & !IDESTAT_BSY
+                } else {
+                    0x00
+                }
+            }
+            0x074C => {
+                // Alternate Status read does NOT clear IRQ
+                if sasi.drive_geometry(self.selected_drive).is_some() {
+                    self.regs[self.selected_drive].status & !IDESTAT_BSY
+                } else {
+                    0x00
+                }
+            }
+            0x074E => {
+                let drv_bit = if self.selected_drive == 0 { 0x01 } else { 0x02 };
+                0x80 | ((!drv_bit) & 0x03)
+            }
+            _ => 0xFF,
+        }
+    }
+
+    pub fn write_port_u8(&mut self, portnum: u16, value: u8, sasi: &mut Pc98Sasi) {
+        match portnum {
+            0x0430 => {
+                self.bank[0] = value;
+            }
+            0x0432 => {
+                self.bank[1] = value;
+            }
+            _ if !self.primary_channel_selected() => {}
+            0x0640 => {
+                self.write_data_u16(value as u16, sasi);
+            }
+            0x0642 => {
+                self.regs[0].features = value;
+                self.regs[1].features = value;
+            }
+            0x0644 => {
+                self.regs[0].sector_count = value;
+                self.regs[1].sector_count = value;
+            }
+            0x0646 => {
+                self.regs[0].sector_number = value;
+                self.regs[1].sector_number = value;
+            }
+            0x0648 => {
+                self.regs[0].cyl_lo = value;
+                self.regs[1].cyl_lo = value;
+            }
+            0x064A => {
+                self.regs[0].cyl_hi = value;
+                self.regs[1].cyl_hi = value;
+            }
+            0x064C => {
+                self.selected_drive = usize::from((value & 0x10) != 0);
+                self.regs[self.selected_drive].drive_head = value;
+            }
+            0x064E => {
+                self.exec_command(value, sasi);
+            }
+            0x074C => {
+                let was_rst = (self.ctrl & IDECTRL_SRST) != 0;
+                self.ctrl = value;
+                if was_rst && (value & IDECTRL_SRST) == 0 {
+                    // Software reset release
+                    self.regs = [IdeDriveRegs::default(), IdeDriveRegs::default()];
+                    self.phase = IdePhase::Idle;
+                    self.transfer_block_sectors = 1;
+                    self.block_sectors_left = 0;
+                    self.irq_pending = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn status_snapshot(&self) -> IdeStatusSnapshot {
+        let phase = match self.phase {
+            IdePhase::Idle => 0,
+            IdePhase::ReadPio => 1,
+            IdePhase::WritePio => 2,
+        };
+        IdeStatusSnapshot {
+            phase,
+            selected_drive: self.selected_drive as u8,
+            ctrl: self.ctrl,
+            irq_pending: u8::from(self.irq_pending),
+            bank: self.bank,
+            status_master: self.regs[0].status,
+            status_slave: self.regs[1].status,
+            error_master: self.regs[0].error,
+            error_slave: self.regs[1].error,
+            _pad: 0,
+            cur_lba: self.cur_lba,
+            sectors_remaining: self.sectors_remaining,
+        }
     }
 
     #[inline]
@@ -410,199 +598,11 @@ impl Pc98Ide {
             }
         }
     }
+}
 
-    pub fn read_data_u16(&mut self, sasi: &mut Pc98Sasi) -> u16 {
-        if !self.primary_channel_selected() || self.phase != IdePhase::ReadPio {
-            return 0xFFFF;
-        }
-        if self.buf_pos + 2 > self.buf_len {
-            return 0xFFFF;
-        }
-        let val = u16::from_le_bytes([self.buf[self.buf_pos], self.buf[self.buf_pos + 1]]);
-        self.buf_pos += 2;
-        if self.buf_pos >= self.buf_len {
-            let drv = self.selected_drive;
-            self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
-            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
-            if self.sectors_remaining == 0 {
-                self.phase = IdePhase::Idle;
-                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
-            } else {
-                self.cur_lba = self.cur_lba.wrapping_add(1);
-                let raise_irq = if self.block_sectors_left == 0 {
-                    self.block_sectors_left = self
-                        .sectors_remaining
-                        .min(self.transfer_block_sectors.max(1));
-                    true
-                } else {
-                    false
-                };
-                if !self.start_read_sector(sasi, raise_irq) {
-                    self.phase = IdePhase::Idle;
-                    self.regs[drv].error = IDEERR_IDNF;
-                    self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
-                    self.raise_irq();
-                }
-            }
-        }
-        val
-    }
-
-    pub fn write_data_u16(&mut self, value: u16, sasi: &mut Pc98Sasi) {
-        if !self.primary_channel_selected() || self.phase != IdePhase::WritePio {
-            return;
-        }
-        if self.buf_pos + 2 > self.buf_len {
-            return;
-        }
-        let bytes = value.to_le_bytes();
-        self.buf[self.buf_pos] = bytes[0];
-        self.buf[self.buf_pos + 1] = bytes[1];
-        self.buf_pos += 2;
-        if self.buf_pos >= self.buf_len {
-            let drv = self.selected_drive;
-            let write_ok = sasi
-                .write_sector_direct(drv, self.cur_lba, &self.buf[..self.buf_len])
-                .is_ok();
-            if !write_ok {
-                self.phase = IdePhase::Idle;
-                self.regs[drv].error = IDEERR_ABRT;
-                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_ERR;
-                self.raise_irq();
-                return;
-            }
-            self.sectors_remaining = self.sectors_remaining.saturating_sub(1);
-            self.block_sectors_left = self.block_sectors_left.saturating_sub(1);
-            if self.sectors_remaining == 0 {
-                self.phase = IdePhase::Idle;
-                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC;
-                self.raise_irq();
-            } else {
-                self.cur_lba = self.cur_lba.wrapping_add(1);
-                self.buf_pos = 0;
-                self.regs[drv].status = IDESTAT_DRDY | IDESTAT_DSC | IDESTAT_DRQ;
-                if self.block_sectors_left == 0 {
-                    self.block_sectors_left = self
-                        .sectors_remaining
-                        .min(self.transfer_block_sectors.max(1));
-                    self.raise_irq();
-                }
-            }
-        }
-    }
-
-    pub fn read_port_u8(&mut self, portnum: u16, sasi: &mut Pc98Sasi) -> u8 {
-        match portnum {
-            0x0430 => self.bank[0],
-            0x0432 => self.bank[1],
-            _ if !self.primary_channel_selected() => 0xFF,
-            0x0640 => (self.read_data_u16(sasi) & 0xFF) as u8,
-            0x0642 => self.regs[self.selected_drive].error,
-            0x0644 => self.regs[self.selected_drive].sector_count,
-            0x0646 => self.regs[self.selected_drive].sector_number,
-            0x0648 => self.regs[self.selected_drive].cyl_lo,
-            0x064A => self.regs[self.selected_drive].cyl_hi,
-            0x064C => self.regs[self.selected_drive].drive_head,
-            0x064E => {
-                // Status read clears pending IRQ
-                self.irq_pending = false;
-                if sasi.drive_geometry(self.selected_drive).is_some() {
-                    self.regs[self.selected_drive].status & !IDESTAT_BSY
-                } else {
-                    0x00
-                }
-            }
-            0x074C => {
-                // Alternate Status read does NOT clear IRQ
-                if sasi.drive_geometry(self.selected_drive).is_some() {
-                    self.regs[self.selected_drive].status & !IDESTAT_BSY
-                } else {
-                    0x00
-                }
-            }
-            0x074E => {
-                let drv_bit = if self.selected_drive == 0 { 0x01 } else { 0x02 };
-                0x80 | ((!drv_bit) & 0x03)
-            }
-            _ => 0xFF,
-        }
-    }
-
-    pub fn write_port_u8(&mut self, portnum: u16, value: u8, sasi: &mut Pc98Sasi) {
-        match portnum {
-            0x0430 => {
-                self.bank[0] = value;
-            }
-            0x0432 => {
-                self.bank[1] = value;
-            }
-            _ if !self.primary_channel_selected() => {}
-            0x0640 => {
-                self.write_data_u16(value as u16, sasi);
-            }
-            0x0642 => {
-                self.regs[0].features = value;
-                self.regs[1].features = value;
-            }
-            0x0644 => {
-                self.regs[0].sector_count = value;
-                self.regs[1].sector_count = value;
-            }
-            0x0646 => {
-                self.regs[0].sector_number = value;
-                self.regs[1].sector_number = value;
-            }
-            0x0648 => {
-                self.regs[0].cyl_lo = value;
-                self.regs[1].cyl_lo = value;
-            }
-            0x064A => {
-                self.regs[0].cyl_hi = value;
-                self.regs[1].cyl_hi = value;
-            }
-            0x064C => {
-                self.selected_drive = usize::from((value & 0x10) != 0);
-                self.regs[self.selected_drive].drive_head = value;
-            }
-            0x064E => {
-                self.exec_command(value, sasi);
-            }
-            0x074C => {
-                let was_rst = (self.ctrl & IDECTRL_SRST) != 0;
-                self.ctrl = value;
-                if was_rst && (value & IDECTRL_SRST) == 0 {
-                    // Software reset release
-                    self.regs = [IdeDriveRegs::default(), IdeDriveRegs::default()];
-                    self.phase = IdePhase::Idle;
-                    self.transfer_block_sectors = 1;
-                    self.block_sectors_left = 0;
-                    self.irq_pending = false;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn status_snapshot(&self) -> IdeStatusSnapshot {
-        let phase = match self.phase {
-            IdePhase::Idle => 0,
-            IdePhase::ReadPio => 1,
-            IdePhase::WritePio => 2,
-        };
-        IdeStatusSnapshot {
-            phase,
-            selected_drive: self.selected_drive as u8,
-            ctrl: self.ctrl,
-            irq_pending: u8::from(self.irq_pending),
-            bank: self.bank,
-            status_master: self.regs[0].status,
-            status_slave: self.regs[1].status,
-            error_master: self.regs[0].error,
-            error_slave: self.regs[1].error,
-            _pad: 0,
-            cur_lba: self.cur_lba,
-            sectors_remaining: self.sectors_remaining,
-        }
+impl Default for Pc98Ide {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

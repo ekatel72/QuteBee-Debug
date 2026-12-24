@@ -244,12 +244,6 @@ pub struct CbusManager {
     irq_router: CbusIrqRouter,
 }
 
-impl Default for CbusManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CbusManager {
     pub fn new() -> Self {
         Self {
@@ -811,6 +805,12 @@ impl CbusManager {
             }
         }
         s
+    }
+}
+
+impl Default for CbusManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

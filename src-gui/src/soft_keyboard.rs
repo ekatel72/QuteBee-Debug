@@ -5,83 +5,44 @@ use crate::color_map::{
     KEY_CAP_HOLD_LOCKED_BG, KEY_CAP_IDLE_BG, KEY_CAP_IDLE_FG, KEY_CAP_LOCKED_BG,
     KEY_CAP_ONESHOT_BG, KEY_CAP_PRESSED_BG,
 };
+
 use crate::egui_console::collect_physical_key_events;
+
 use crate::i18n::{fmt_soft_kbd_held, texts, UiLanguage};
+
 use crate::keymap::{pc98_label_by_scan, KeyMapConfig};
+
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind};
+
 use std::collections::{BTreeMap, BTreeSet};
+
 use std::time::Duration;
 
 const SOFT_KBD_VIEWPORT_ID: &str = "qutebee_software_keyboard";
+
 const SOFT_KBD_SIZE: [f32; 2] = [920.0, 305.0];
+
 const SOFT_KBD_MIN_SIZE: [f32; 2] = [680.0, 240.0];
+
 const MIN_KEY_HOLD_MS: u64 = 60;
 
 const SCAN_SHIFT: u8 = 0x70;
+
 const SCAN_CAPS: u8 = 0x71;
+
 const SCAN_KANA: u8 = 0x72;
+
 const SCAN_GRPH: u8 = 0x73;
+
 const SCAN_CTRL: u8 = 0x74;
 
 const KEY_UNIT: f32 = 34.0;
+
 const KEY_HEIGHT: f32 = 30.0;
+
 const KEY_GAP: f32 = 3.0;
-
-fn is_modifier_scan(code: u8) -> bool {
-    matches!(code, SCAN_SHIFT | SCAN_GRPH | SCAN_CTRL)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModifierHoldState {
-    Off,
-    OneShot,
-    Locked,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum KeyCapKind {
-    Normal,
-    Modifier,
-    LockToggle,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct KeyCap {
-    label: &'static str,
-    scan_code: u8,
-    width_units: f32,
-    kind: KeyCapKind,
-}
-
-impl KeyCap {
-    const fn normal(label: &'static str, scan_code: u8, width_units: f32) -> Self {
-        Self {
-            label,
-            scan_code,
-            width_units,
-            kind: KeyCapKind::Normal,
-        }
-    }
-
-    const fn modifier(label: &'static str, scan_code: u8, width_units: f32) -> Self {
-        Self {
-            label,
-            scan_code,
-            width_units,
-            kind: KeyCapKind::Modifier,
-        }
-    }
-
-    const fn lock(label: &'static str, scan_code: u8, width_units: f32) -> Self {
-        Self {
-            label,
-            scan_code,
-            width_units,
-            kind: KeyCapKind::LockToggle,
-        }
-    }
-}
 
 pub struct SoftKeyboardState {
     open: bool,
@@ -110,12 +71,6 @@ pub struct SoftKeyboardState {
     kana_locked: bool,
     /// Cached native viewport title so language switches update the title bar live.
     last_viewport_title: String,
-}
-
-impl Default for SoftKeyboardState {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl SoftKeyboardState {
@@ -453,6 +408,140 @@ impl SoftKeyboardState {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         events
+    }
+
+    pub fn press_normal_key(&mut self, code: u8, now_ms: u64, events: &mut Vec<EmuInputEvent>) {
+        // Cancel any pending deferred release for the same scan code.
+        self.pending_releases.retain(|(c, _)| *c != code);
+        self.pointer_held = Some((code, now_ms));
+        if !self.physical_pressed_scans.contains(&code) {
+            events.push(make_key_event(code, true, now_ms));
+        }
+    }
+
+    pub fn finish_normal_key_press(
+        &mut self,
+        code: u8,
+        down_ms: u64,
+        now_ms: u64,
+        events: &mut Vec<EmuInputEvent>,
+    ) {
+        if self.pointer_held.map(|(c, _)| c) == Some(code) {
+            self.pointer_held = None;
+        }
+        if self.locked_normal_keys.contains(&code) || self.physical_pressed_scans.contains(&code) {
+            return;
+        }
+        if now_ms.saturating_sub(down_ms) >= MIN_KEY_HOLD_MS {
+            events.push(make_key_event(code, false, now_ms));
+            self.release_oneshot_modifiers(now_ms, events);
+        } else {
+            self.pending_releases
+                .push((code, down_ms + MIN_KEY_HOLD_MS));
+        }
+    }
+
+    pub fn toggle_modifier(
+        &mut self,
+        code: u8,
+        force_lock_toggle: bool,
+        now_ms: u64,
+        events: &mut Vec<EmuInputEvent>,
+    ) {
+        let state = self.modifiers.entry(code).or_insert(ModifierHoldState::Off);
+        let prev = *state;
+        let next = if self.physical_input_mode {
+            // In Physical Input mode, persistent modifier locking is disallowed; toggle Off <-> OneShot only.
+            match prev {
+                ModifierHoldState::Off => ModifierHoldState::OneShot,
+                ModifierHoldState::OneShot | ModifierHoldState::Locked => ModifierHoldState::Off,
+            }
+        } else if force_lock_toggle || self.modifier_lock_mode {
+            match prev {
+                ModifierHoldState::Off => ModifierHoldState::Locked,
+                ModifierHoldState::OneShot | ModifierHoldState::Locked => ModifierHoldState::Off,
+            }
+        } else {
+            match prev {
+                ModifierHoldState::Off => ModifierHoldState::OneShot,
+                ModifierHoldState::OneShot => ModifierHoldState::Locked,
+                ModifierHoldState::Locked => ModifierHoldState::Off,
+            }
+        };
+        *state = next;
+
+        let was_down = prev != ModifierHoldState::Off;
+        let is_down = next != ModifierHoldState::Off;
+        let phys_down = self.physical_pressed_scans.contains(&code);
+        if !was_down && is_down && !phys_down {
+            events.push(make_key_event(code, true, now_ms));
+        } else if was_down && !is_down && !phys_down {
+            events.push(make_key_event(code, false, now_ms));
+        }
+    }
+
+    pub fn toggle_lock_key(&mut self, code: u8, now_ms: u64, events: &mut Vec<EmuInputEvent>) {
+        let slot = match code {
+            SCAN_CAPS => &mut self.caps_locked,
+            SCAN_KANA => &mut self.kana_locked,
+            _ => return,
+        };
+        *slot = !*slot;
+        events.push(make_key_event(code, *slot, now_ms));
+    }
+
+    pub fn toggle_locked_normal_key(
+        &mut self,
+        code: u8,
+        now_ms: u64,
+        events: &mut Vec<EmuInputEvent>,
+    ) {
+        if self.physical_input_mode {
+            return;
+        }
+        if self.locked_normal_keys.remove(&code) {
+            events.push(make_key_event(code, false, now_ms));
+        } else {
+            self.pending_releases.retain(|(c, _)| *c != code);
+            self.locked_normal_keys.insert(code);
+            events.push(make_key_event(code, true, now_ms));
+        }
+    }
+
+    pub fn release_all(&mut self, now_ms: u64, include_locks: bool) -> Vec<EmuInputEvent> {
+        let mut to_release = BTreeSet::new();
+        if let Some((code, _)) = self.pointer_held.take() {
+            to_release.insert(code);
+        }
+        for (code, _) in std::mem::take(&mut self.pending_releases) {
+            to_release.insert(code);
+        }
+        for code in std::mem::take(&mut self.locked_normal_keys) {
+            to_release.insert(code);
+        }
+        for code in std::mem::take(&mut self.physical_pressed_scans) {
+            to_release.insert(code);
+        }
+        for (&code, state) in &mut self.modifiers {
+            if *state != ModifierHoldState::Off {
+                *state = ModifierHoldState::Off;
+                to_release.insert(code);
+            }
+        }
+        if include_locks {
+            if self.caps_locked {
+                self.caps_locked = false;
+                to_release.insert(SCAN_CAPS);
+            }
+            if self.kana_locked {
+                self.kana_locked = false;
+                to_release.insert(SCAN_KANA);
+            }
+        }
+        to_release
+            .into_iter()
+            .map(|code| make_key_event(code, false, now_ms))
+            .collect()
     }
 
     fn draw_contents(
@@ -961,104 +1050,6 @@ impl SoftKeyboardState {
         }
     }
 
-    pub fn press_normal_key(&mut self, code: u8, now_ms: u64, events: &mut Vec<EmuInputEvent>) {
-        // Cancel any pending deferred release for the same scan code.
-        self.pending_releases.retain(|(c, _)| *c != code);
-        self.pointer_held = Some((code, now_ms));
-        if !self.physical_pressed_scans.contains(&code) {
-            events.push(make_key_event(code, true, now_ms));
-        }
-    }
-
-    pub fn finish_normal_key_press(
-        &mut self,
-        code: u8,
-        down_ms: u64,
-        now_ms: u64,
-        events: &mut Vec<EmuInputEvent>,
-    ) {
-        if self.pointer_held.map(|(c, _)| c) == Some(code) {
-            self.pointer_held = None;
-        }
-        if self.locked_normal_keys.contains(&code) || self.physical_pressed_scans.contains(&code) {
-            return;
-        }
-        if now_ms.saturating_sub(down_ms) >= MIN_KEY_HOLD_MS {
-            events.push(make_key_event(code, false, now_ms));
-            self.release_oneshot_modifiers(now_ms, events);
-        } else {
-            self.pending_releases
-                .push((code, down_ms + MIN_KEY_HOLD_MS));
-        }
-    }
-
-    pub fn toggle_modifier(
-        &mut self,
-        code: u8,
-        force_lock_toggle: bool,
-        now_ms: u64,
-        events: &mut Vec<EmuInputEvent>,
-    ) {
-        let state = self.modifiers.entry(code).or_insert(ModifierHoldState::Off);
-        let prev = *state;
-        let next = if self.physical_input_mode {
-            // In Physical Input mode, persistent modifier locking is disallowed; toggle Off <-> OneShot only.
-            match prev {
-                ModifierHoldState::Off => ModifierHoldState::OneShot,
-                ModifierHoldState::OneShot | ModifierHoldState::Locked => ModifierHoldState::Off,
-            }
-        } else if force_lock_toggle || self.modifier_lock_mode {
-            match prev {
-                ModifierHoldState::Off => ModifierHoldState::Locked,
-                ModifierHoldState::OneShot | ModifierHoldState::Locked => ModifierHoldState::Off,
-            }
-        } else {
-            match prev {
-                ModifierHoldState::Off => ModifierHoldState::OneShot,
-                ModifierHoldState::OneShot => ModifierHoldState::Locked,
-                ModifierHoldState::Locked => ModifierHoldState::Off,
-            }
-        };
-        *state = next;
-
-        let was_down = prev != ModifierHoldState::Off;
-        let is_down = next != ModifierHoldState::Off;
-        let phys_down = self.physical_pressed_scans.contains(&code);
-        if !was_down && is_down && !phys_down {
-            events.push(make_key_event(code, true, now_ms));
-        } else if was_down && !is_down && !phys_down {
-            events.push(make_key_event(code, false, now_ms));
-        }
-    }
-
-    pub fn toggle_lock_key(&mut self, code: u8, now_ms: u64, events: &mut Vec<EmuInputEvent>) {
-        let slot = match code {
-            SCAN_CAPS => &mut self.caps_locked,
-            SCAN_KANA => &mut self.kana_locked,
-            _ => return,
-        };
-        *slot = !*slot;
-        events.push(make_key_event(code, *slot, now_ms));
-    }
-
-    pub fn toggle_locked_normal_key(
-        &mut self,
-        code: u8,
-        now_ms: u64,
-        events: &mut Vec<EmuInputEvent>,
-    ) {
-        if self.physical_input_mode {
-            return;
-        }
-        if self.locked_normal_keys.remove(&code) {
-            events.push(make_key_event(code, false, now_ms));
-        } else {
-            self.pending_releases.retain(|(c, _)| *c != code);
-            self.locked_normal_keys.insert(code);
-            events.push(make_key_event(code, true, now_ms));
-        }
-    }
-
     fn release_oneshot_modifiers(&mut self, now_ms: u64, events: &mut Vec<EmuInputEvent>) {
         for (&code, state) in &mut self.modifiers {
             if *state == ModifierHoldState::OneShot {
@@ -1068,42 +1059,6 @@ impl SoftKeyboardState {
                 }
             }
         }
-    }
-
-    pub fn release_all(&mut self, now_ms: u64, include_locks: bool) -> Vec<EmuInputEvent> {
-        let mut to_release = BTreeSet::new();
-        if let Some((code, _)) = self.pointer_held.take() {
-            to_release.insert(code);
-        }
-        for (code, _) in std::mem::take(&mut self.pending_releases) {
-            to_release.insert(code);
-        }
-        for code in std::mem::take(&mut self.locked_normal_keys) {
-            to_release.insert(code);
-        }
-        for code in std::mem::take(&mut self.physical_pressed_scans) {
-            to_release.insert(code);
-        }
-        for (&code, state) in &mut self.modifiers {
-            if *state != ModifierHoldState::Off {
-                *state = ModifierHoldState::Off;
-                to_release.insert(code);
-            }
-        }
-        if include_locks {
-            if self.caps_locked {
-                self.caps_locked = false;
-                to_release.insert(SCAN_CAPS);
-            }
-            if self.kana_locked {
-                self.kana_locked = false;
-                to_release.insert(SCAN_KANA);
-            }
-        }
-        to_release
-            .into_iter()
-            .map(|code| make_key_event(code, false, now_ms))
-            .collect()
     }
 
     fn active_keys_summary(&self) -> String {
@@ -1130,6 +1085,67 @@ impl SoftKeyboardState {
         }
         names.join(", ")
     }
+}
+
+impl Default for SoftKeyboardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifierHoldState {
+    Off,
+    OneShot,
+    Locked,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeyCapKind {
+    Normal,
+    Modifier,
+    LockToggle,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyCap {
+    label: &'static str,
+    scan_code: u8,
+    width_units: f32,
+    kind: KeyCapKind,
+}
+
+impl KeyCap {
+    const fn normal(label: &'static str, scan_code: u8, width_units: f32) -> Self {
+        Self {
+            label,
+            scan_code,
+            width_units,
+            kind: KeyCapKind::Normal,
+        }
+    }
+
+    const fn modifier(label: &'static str, scan_code: u8, width_units: f32) -> Self {
+        Self {
+            label,
+            scan_code,
+            width_units,
+            kind: KeyCapKind::Modifier,
+        }
+    }
+
+    const fn lock(label: &'static str, scan_code: u8, width_units: f32) -> Self {
+        Self {
+            label,
+            scan_code,
+            width_units,
+            kind: KeyCapKind::LockToggle,
+        }
+    }
+}
+
+fn is_modifier_scan(code: u8) -> bool {
+    matches!(code, SCAN_SHIFT | SCAN_GRPH | SCAN_CTRL)
 }
 
 fn make_key_event(make_code: u8, pressed: bool, timestamp_ms: u64) -> EmuInputEvent {

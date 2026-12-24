@@ -16,20 +16,6 @@ pub const SASI_IRQ: u8 = 9;
 pub const SASI_DMACH: u8 = 0;
 pub const SASI_BIOS_TRAP_PORT: u16 = 0x07EF;
 
-const SASI_BIOS_TRAP_SEQ: &[u8; 8] = b"sasibios";
-
-const SASIOCR_INTE: u8 = 0x01;
-const SASIOCR_DMAE: u8 = 0x02;
-const SASIOCR_RST: u8 = 0x08;
-const SASIOCR_NRDSW: u8 = 0x40;
-
-const SASIISR_INT: u8 = 0x01;
-const SASIISR_IXO: u8 = 0x04;
-const SASIISR_CXD: u8 = 0x08;
-const SASIISR_MSG: u8 = 0x10;
-const SASIISR_BSY: u8 = 0x20;
-const SASIISR_REQ: u8 = 0x80;
-
 /// Minimal PC-9801 SASI extension BIOS ROM stub (215 bytes, placed at `0xD0000` when no
 /// external 4KB `sasi.rom` is configured). Registers ROM ID `0xD9`, hooks IRQ 9 (`INT 11h`),
 /// populates `0x04B0`/`0x04B8` for `INT 1Bh` dispatch, handles SASI #0/#1 boot (`+0x15`),
@@ -51,6 +37,20 @@ pub const DEFAULT_SASI_BIOS_ROM: [u8; 215] = [
     0x0b, 0xe6, 0x08, 0xe4, 0x08, 0x84, 0xc0, 0x75, 0x04, 0xb0, 0x20, 0xe6, 0x00, 0x58, 0xcf, 0x73,
     0x61, 0x73, 0x69, 0x62, 0x69, 0x6f, 0x73,
 ];
+
+const SASI_BIOS_TRAP_SEQ: &[u8; 8] = b"sasibios";
+
+const SASIOCR_INTE: u8 = 0x01;
+const SASIOCR_DMAE: u8 = 0x02;
+const SASIOCR_RST: u8 = 0x08;
+const SASIOCR_NRDSW: u8 = 0x40;
+
+const SASIISR_INT: u8 = 0x01;
+const SASIISR_IXO: u8 = 0x04;
+const SASIISR_CXD: u8 = 0x08;
+const SASIISR_MSG: u8 = 0x10;
+const SASIISR_BSY: u8 = 0x20;
+const SASIISR_REQ: u8 = 0x80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SasiPhase {
@@ -86,12 +86,6 @@ pub struct Pc98Sasi {
     trap_seq_pos: usize,
     bios_trap_pending: bool,
     activity: [DiskActivityKind; 2],
-}
-
-impl Default for Pc98Sasi {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Sasi {
@@ -322,161 +316,6 @@ impl Pc98Sasi {
         (self.ocr & SASIOCR_INTE) != 0
     }
 
-    fn set_stat(&mut self, error_code: u8) {
-        self.error = error_code;
-        self.irq_schedule_req = true;
-    }
-
-    fn sasi_seek(&mut self) -> bool {
-        self.datpos = 0;
-        self.datsize = 0;
-        let Some(hdd) = self.drives.get_mut(self.unit).and_then(|d| d.as_mut()) else {
-            return false;
-        };
-        if hdd.geometry().sector_size as usize != SASI_SECTOR_SIZE {
-            return false;
-        }
-        if hdd.read_sector(self.sector, &mut self.dat).is_err() {
-            return false;
-        }
-        self.note_activity(self.unit, DiskActivityKind::Read);
-        self.datsize = SASI_SECTOR_SIZE;
-        true
-    }
-
-    fn sasi_prepare_write_sector(&mut self) -> bool {
-        self.datpos = 0;
-        self.datsize = 0;
-        let Some(hdd) = self.drives.get(self.unit).and_then(|d| d.as_ref()) else {
-            return false;
-        };
-        let geom = hdd.geometry();
-        if geom.sector_size as usize != SASI_SECTOR_SIZE || self.sector >= geom.total_sectors {
-            return false;
-        }
-        self.dat.fill(0);
-        self.datsize = SASI_SECTOR_SIZE;
-        true
-    }
-
-    fn sasi_flush_sector(&mut self) -> bool {
-        self.datpos = 0;
-        self.datsize = 0;
-        let Some(hdd) = self.drives.get_mut(self.unit).and_then(|d| d.as_mut()) else {
-            return false;
-        };
-        if hdd.geometry().sector_size as usize != SASI_SECTOR_SIZE {
-            return false;
-        }
-        let result = hdd.write_sector(self.sector, &self.dat).is_ok();
-        if result {
-            self.note_activity(self.unit, DiskActivityKind::Write);
-        }
-        result
-    }
-
-    fn check_cmd(&mut self) {
-        let unit = ((self.cmd[1] >> 5) & 1) as usize;
-        self.unit = unit;
-        match self.cmd[0] {
-            0x00 => {
-                // Test Drive Ready
-                if self.drives[unit].is_some() {
-                    self.stat = 0x00;
-                    self.set_stat(0x00);
-                } else {
-                    self.stat = 0x02;
-                    self.set_stat(0x7F);
-                }
-            }
-            0x01 => {
-                // Recalibrate
-                if self.drives[unit].is_some() {
-                    self.sector = 0;
-                    self.stat = 0x00;
-                    self.set_stat(0x00);
-                } else {
-                    self.stat = 0x02;
-                    self.set_stat(0x7F);
-                }
-            }
-            0x03 => {
-                // Request Sense Status
-                self.phase = SasiPhase::Sense;
-                self.senspos = 0;
-                self.sens[0] = self.error;
-                self.sens[1] = ((self.unit as u8) << 5) | (((self.sector >> 16) as u8) & 0x1F);
-                self.sens[2] = (self.sector >> 8) as u8;
-                self.sens[3] = self.sector as u8;
-                self.error = 0x00;
-                self.stat = 0x00;
-            }
-            0x04 => {
-                // Format Drive (unimplemented on SASI controller, returns 0x0F matching NP2)
-                self.sector = 0;
-                self.stat = 0x00;
-                self.set_stat(0x0F);
-            }
-            0x06 => {
-                // Format Track
-                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
-                    | ((self.cmd[2] as u32) << 8)
-                    | (self.cmd[3] as u32);
-                self.blocks = self.cmd[4] as usize;
-                self.stat = 0x00;
-                if self.format_track_direct(unit, self.sector).is_ok() {
-                    self.set_stat(0x00);
-                } else {
-                    self.set_stat(0x0F);
-                }
-            }
-            0x08 => {
-                // Read Data
-                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
-                    | ((self.cmd[2] as u32) << 8)
-                    | (self.cmd[3] as u32);
-                self.blocks = self.cmd[4] as usize;
-                self.stat = 0x00;
-                if self.blocks != 0 && self.sasi_seek() {
-                    self.phase = SasiPhase::Read;
-                } else {
-                    self.set_stat(0x0F);
-                }
-            }
-            0x0A => {
-                // Write Data
-                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
-                    | ((self.cmd[2] as u32) << 8)
-                    | (self.cmd[3] as u32);
-                self.blocks = self.cmd[4] as usize;
-                self.stat = 0x00;
-                if self.blocks != 0 && self.sasi_prepare_write_sector() {
-                    self.phase = SasiPhase::Write;
-                } else {
-                    self.set_stat(0x0F);
-                }
-            }
-            0x0B => {
-                // Seek
-                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
-                    | ((self.cmd[2] as u32) << 8)
-                    | (self.cmd[3] as u32);
-                self.blocks = self.cmd[4] as usize;
-                self.stat = 0x00;
-                self.set_stat(0x00);
-            }
-            0xC2 => {
-                // Specify (Initialize Drive Characteristics, 10 parameter bytes)
-                self.phase = SasiPhase::C2;
-                self.c2pos = 0;
-                self.stat = 0x00;
-            }
-            _ => {
-                self.set_stat(0x00);
-            }
-        }
-    }
-
     pub fn dma_read_byte(&mut self) -> u8 {
         if self.phase != SasiPhase::Read {
             return 0;
@@ -635,13 +474,6 @@ impl Pc98Sasi {
     }
 
     #[inline]
-    fn note_activity(&mut self, unit: usize, kind: DiskActivityKind) {
-        if let Some(slot) = self.activity.get_mut(unit) {
-            *slot = slot.merge(kind);
-        }
-    }
-
-    #[inline]
     pub fn is_irq_asserted(&self) -> bool {
         self.isrint != 0
     }
@@ -680,6 +512,174 @@ impl Pc98Sasi {
             self.drives[0].is_some(),
             self.drives[1].is_some()
         )
+    }
+
+    fn set_stat(&mut self, error_code: u8) {
+        self.error = error_code;
+        self.irq_schedule_req = true;
+    }
+
+    fn sasi_seek(&mut self) -> bool {
+        self.datpos = 0;
+        self.datsize = 0;
+        let Some(hdd) = self.drives.get_mut(self.unit).and_then(|d| d.as_mut()) else {
+            return false;
+        };
+        if hdd.geometry().sector_size as usize != SASI_SECTOR_SIZE {
+            return false;
+        }
+        if hdd.read_sector(self.sector, &mut self.dat).is_err() {
+            return false;
+        }
+        self.note_activity(self.unit, DiskActivityKind::Read);
+        self.datsize = SASI_SECTOR_SIZE;
+        true
+    }
+
+    fn sasi_prepare_write_sector(&mut self) -> bool {
+        self.datpos = 0;
+        self.datsize = 0;
+        let Some(hdd) = self.drives.get(self.unit).and_then(|d| d.as_ref()) else {
+            return false;
+        };
+        let geom = hdd.geometry();
+        if geom.sector_size as usize != SASI_SECTOR_SIZE || self.sector >= geom.total_sectors {
+            return false;
+        }
+        self.dat.fill(0);
+        self.datsize = SASI_SECTOR_SIZE;
+        true
+    }
+
+    fn sasi_flush_sector(&mut self) -> bool {
+        self.datpos = 0;
+        self.datsize = 0;
+        let Some(hdd) = self.drives.get_mut(self.unit).and_then(|d| d.as_mut()) else {
+            return false;
+        };
+        if hdd.geometry().sector_size as usize != SASI_SECTOR_SIZE {
+            return false;
+        }
+        let result = hdd.write_sector(self.sector, &self.dat).is_ok();
+        if result {
+            self.note_activity(self.unit, DiskActivityKind::Write);
+        }
+        result
+    }
+
+    fn check_cmd(&mut self) {
+        let unit = ((self.cmd[1] >> 5) & 1) as usize;
+        self.unit = unit;
+        match self.cmd[0] {
+            0x00 => {
+                // Test Drive Ready
+                if self.drives[unit].is_some() {
+                    self.stat = 0x00;
+                    self.set_stat(0x00);
+                } else {
+                    self.stat = 0x02;
+                    self.set_stat(0x7F);
+                }
+            }
+            0x01 => {
+                // Recalibrate
+                if self.drives[unit].is_some() {
+                    self.sector = 0;
+                    self.stat = 0x00;
+                    self.set_stat(0x00);
+                } else {
+                    self.stat = 0x02;
+                    self.set_stat(0x7F);
+                }
+            }
+            0x03 => {
+                // Request Sense Status
+                self.phase = SasiPhase::Sense;
+                self.senspos = 0;
+                self.sens[0] = self.error;
+                self.sens[1] = ((self.unit as u8) << 5) | (((self.sector >> 16) as u8) & 0x1F);
+                self.sens[2] = (self.sector >> 8) as u8;
+                self.sens[3] = self.sector as u8;
+                self.error = 0x00;
+                self.stat = 0x00;
+            }
+            0x04 => {
+                // Format Drive (unimplemented on SASI controller, returns 0x0F matching NP2)
+                self.sector = 0;
+                self.stat = 0x00;
+                self.set_stat(0x0F);
+            }
+            0x06 => {
+                // Format Track
+                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
+                    | ((self.cmd[2] as u32) << 8)
+                    | (self.cmd[3] as u32);
+                self.blocks = self.cmd[4] as usize;
+                self.stat = 0x00;
+                if self.format_track_direct(unit, self.sector).is_ok() {
+                    self.set_stat(0x00);
+                } else {
+                    self.set_stat(0x0F);
+                }
+            }
+            0x08 => {
+                // Read Data
+                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
+                    | ((self.cmd[2] as u32) << 8)
+                    | (self.cmd[3] as u32);
+                self.blocks = self.cmd[4] as usize;
+                self.stat = 0x00;
+                if self.blocks != 0 && self.sasi_seek() {
+                    self.phase = SasiPhase::Read;
+                } else {
+                    self.set_stat(0x0F);
+                }
+            }
+            0x0A => {
+                // Write Data
+                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
+                    | ((self.cmd[2] as u32) << 8)
+                    | (self.cmd[3] as u32);
+                self.blocks = self.cmd[4] as usize;
+                self.stat = 0x00;
+                if self.blocks != 0 && self.sasi_prepare_write_sector() {
+                    self.phase = SasiPhase::Write;
+                } else {
+                    self.set_stat(0x0F);
+                }
+            }
+            0x0B => {
+                // Seek
+                self.sector = (((self.cmd[1] & 0x1F) as u32) << 16)
+                    | ((self.cmd[2] as u32) << 8)
+                    | (self.cmd[3] as u32);
+                self.blocks = self.cmd[4] as usize;
+                self.stat = 0x00;
+                self.set_stat(0x00);
+            }
+            0xC2 => {
+                // Specify (Initialize Drive Characteristics, 10 parameter bytes)
+                self.phase = SasiPhase::C2;
+                self.c2pos = 0;
+                self.stat = 0x00;
+            }
+            _ => {
+                self.set_stat(0x00);
+            }
+        }
+    }
+
+    #[inline]
+    fn note_activity(&mut self, unit: usize, kind: DiskActivityKind) {
+        if let Some(slot) = self.activity.get_mut(unit) {
+            *slot = slot.merge(kind);
+        }
+    }
+}
+
+impl Default for Pc98Sasi {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

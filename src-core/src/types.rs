@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PC98_DEFAULT_SPEED: f64 = 10.0;
@@ -42,7 +44,6 @@ pub const PC98_MPU98II_PORTS: &[u16] = &[
     0xF0D0, 0xF4D0, 0xF8D0,
 ];
 
-use std::sync::atomic::AtomicBool;
 #[cfg(debug_assertions)]
 pub static LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static DEBUG2_FIRED: AtomicBool = AtomicBool::new(false);

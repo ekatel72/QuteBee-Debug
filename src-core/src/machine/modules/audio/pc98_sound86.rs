@@ -47,12 +47,6 @@ pub struct Pc98Sound86 {
     pcm86_gain: f32,
 }
 
-impl Default for Pc98Sound86 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Sound86 {
     /// Standard PC-9801-86 OPNA I/O ports (base 0x0188).
     pub const OPNA_PORTS: &'static [u16] = &[0x0188, 0x018A, 0x018C, 0x018E];
@@ -140,52 +134,6 @@ impl Pc98Sound86 {
         } else {
             None
         }
-    }
-
-    fn render_frames(&mut self, frames: usize, cpu_cycles: u64) -> bool {
-        if frames == 0 {
-            return false;
-        }
-        let samples = frames * 2;
-        self.mix_scratch.clear();
-        self.mix_scratch.resize(samples, 0);
-
-        self.opna.mix_pcm(&mut self.mix_scratch, frames);
-        if (self.opna_gain - 1.0).abs() > f32::EPSILON {
-            for s in &mut self.mix_scratch {
-                *s = (*s as f32 * self.opna_gain).round() as i32;
-            }
-        }
-
-        let pcm_act = if (self.pcm86_gain - 1.0).abs() > f32::EPSILON {
-            self.pcm86_scratch.clear();
-            self.pcm86_scratch.resize(samples, 0);
-            let act = self
-                .pcm86
-                .mix_pcm(&mut self.pcm86_scratch, frames, cpu_cycles);
-            for (dst, &src) in self.mix_scratch.iter_mut().zip(self.pcm86_scratch.iter()) {
-                *dst = dst.saturating_add((src as f32 * self.pcm86_gain).round() as i32);
-            }
-            act
-        } else {
-            self.pcm86
-                .mix_pcm(&mut self.mix_scratch, frames, cpu_cycles)
-        };
-
-        if self.sample_buffer.len() + samples > MAX_BUFFERED_SAMPLES {
-            let overflow = (self.sample_buffer.len() + samples) - MAX_BUFFERED_SAMPLES;
-            let drop_cnt = overflow.min(self.sample_buffer.len()) & !1;
-            self.sample_buffer.drain(0..drop_cnt);
-        }
-
-        const SCALE: f32 = 1.0 / 32768.0;
-        for &s in &self.mix_scratch {
-            self.sample_buffer.push((s as f32 * SCALE).clamp(-1.0, 1.0));
-        }
-        if pcm_act.raise_irq {
-            self.pending_pcm_irq = true;
-        }
-        pcm_act.raise_irq
     }
 
     /// Synchronizes OPNA + 86PCM waveform generation up to `cpu_cycles`.
@@ -379,6 +327,58 @@ impl Pc98Sound86 {
 
     pub fn debug_summary(&self) -> String {
         format!("irq={} opna({})", self.irq, self.opna.debug_summary())
+    }
+
+    fn render_frames(&mut self, frames: usize, cpu_cycles: u64) -> bool {
+        if frames == 0 {
+            return false;
+        }
+        let samples = frames * 2;
+        self.mix_scratch.clear();
+        self.mix_scratch.resize(samples, 0);
+
+        self.opna.mix_pcm(&mut self.mix_scratch, frames);
+        if (self.opna_gain - 1.0).abs() > f32::EPSILON {
+            for s in &mut self.mix_scratch {
+                *s = (*s as f32 * self.opna_gain).round() as i32;
+            }
+        }
+
+        let pcm_act = if (self.pcm86_gain - 1.0).abs() > f32::EPSILON {
+            self.pcm86_scratch.clear();
+            self.pcm86_scratch.resize(samples, 0);
+            let act = self
+                .pcm86
+                .mix_pcm(&mut self.pcm86_scratch, frames, cpu_cycles);
+            for (dst, &src) in self.mix_scratch.iter_mut().zip(self.pcm86_scratch.iter()) {
+                *dst = dst.saturating_add((src as f32 * self.pcm86_gain).round() as i32);
+            }
+            act
+        } else {
+            self.pcm86
+                .mix_pcm(&mut self.mix_scratch, frames, cpu_cycles)
+        };
+
+        if self.sample_buffer.len() + samples > MAX_BUFFERED_SAMPLES {
+            let overflow = (self.sample_buffer.len() + samples) - MAX_BUFFERED_SAMPLES;
+            let drop_cnt = overflow.min(self.sample_buffer.len()) & !1;
+            self.sample_buffer.drain(0..drop_cnt);
+        }
+
+        const SCALE: f32 = 1.0 / 32768.0;
+        for &s in &self.mix_scratch {
+            self.sample_buffer.push((s as f32 * SCALE).clamp(-1.0, 1.0));
+        }
+        if pcm_act.raise_irq {
+            self.pending_pcm_irq = true;
+        }
+        pcm_act.raise_irq
+    }
+}
+
+impl Default for Pc98Sound86 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

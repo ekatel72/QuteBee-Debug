@@ -18,9 +18,6 @@ pub struct AudioRingBuffer {
     read_idx: AtomicUsize,
 }
 
-unsafe impl Send for AudioRingBuffer {}
-unsafe impl Sync for AudioRingBuffer {}
-
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
         let data: Vec<UnsafeCell<f32>> = (0..capacity).map(|_| UnsafeCell::new(0.0f32)).collect();
@@ -83,15 +80,13 @@ impl AudioRingBuffer {
     }
 }
 
+unsafe impl Send for AudioRingBuffer {}
+
+unsafe impl Sync for AudioRingBuffer {}
+
 pub struct CpalAudio {
     stream: Option<Stream>,
     pub ring: Arc<AudioRingBuffer>,
-}
-
-impl Default for CpalAudio {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl CpalAudio {
@@ -129,6 +124,12 @@ impl CpalAudio {
         stream.play().context("Failed to start cpal audio stream")?;
         self.stream = Some(stream);
         Ok(())
+    }
+}
+
+impl Default for CpalAudio {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

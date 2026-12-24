@@ -41,6 +41,72 @@ impl IpcFrame {
     }
 }
 
+/// Control state payload returned directly by `OP_PING` / `OP_GET_CONTROL_STATE` /
+/// `OP_PAUSE` / `OP_RESUME` (32 bytes little-endian), and appended after a 1-byte `reached`
+/// flag in `OP_WAIT_FOR_PAUSE` (33 bytes total).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IpcControlState {
+    pub mode: u8,
+    pub client_connected: u8,
+    pub cs: u16,
+    pub ip: u16,
+    pub last_stop_reason: u32,
+    pub last_break_id: u32,
+    pub frame_number: u64,
+    pub total_cycles: u64,
+}
+
+impl IpcControlState {
+    pub const WIRE_SIZE: usize = 32;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_SIZE);
+        out.push(self.mode);
+        out.push(self.client_connected);
+        out.extend_from_slice(&self.cs.to_le_bytes());
+        out.extend_from_slice(&self.ip.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.last_stop_reason.to_le_bytes());
+        out.extend_from_slice(&self.last_break_id.to_le_bytes());
+        out.extend_from_slice(&self.frame_number.to_le_bytes());
+        out.extend_from_slice(&self.total_cycles.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, (i32, String)> {
+        if data.len() != Self::WIRE_SIZE {
+            return Err((
+                IPC_ERR_INVALID_ARG,
+                format!(
+                    "Expected {} bytes for IpcControlState, got {}",
+                    Self::WIRE_SIZE,
+                    data.len()
+                ),
+            ));
+        }
+        let mut r = PayloadReader::new(data);
+        let mode = r.read_u8()?;
+        let client_connected = r.read_u8()?;
+        let cs = r.read_u16()?;
+        let ip = r.read_u16()?;
+        r.skip(2)?;
+        let last_stop_reason = r.read_u32()?;
+        let last_break_id = r.read_u32()?;
+        let frame_number = r.read_u64()?;
+        let total_cycles = r.read_u64()?;
+        Ok(Self {
+            mode,
+            client_connected,
+            cs,
+            ip,
+            last_stop_reason,
+            last_break_id,
+            frame_number,
+            total_cycles,
+        })
+    }
+}
+
 /// Bounds-checked sequential cursor for decoding little-endian IPC request payloads.
 pub(crate) struct PayloadReader<'a> {
     buf: &'a [u8],
@@ -134,72 +200,6 @@ impl<'a> PayloadReader<'a> {
         })?;
         self.pos = end;
         Ok(s)
-    }
-}
-
-/// Control state payload returned directly by `OP_PING` / `OP_GET_CONTROL_STATE` /
-/// `OP_PAUSE` / `OP_RESUME` (32 bytes little-endian), and appended after a 1-byte `reached`
-/// flag in `OP_WAIT_FOR_PAUSE` (33 bytes total).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct IpcControlState {
-    pub mode: u8,
-    pub client_connected: u8,
-    pub cs: u16,
-    pub ip: u16,
-    pub last_stop_reason: u32,
-    pub last_break_id: u32,
-    pub frame_number: u64,
-    pub total_cycles: u64,
-}
-
-impl IpcControlState {
-    pub const WIRE_SIZE: usize = 32;
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::WIRE_SIZE);
-        out.push(self.mode);
-        out.push(self.client_connected);
-        out.extend_from_slice(&self.cs.to_le_bytes());
-        out.extend_from_slice(&self.ip.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.last_stop_reason.to_le_bytes());
-        out.extend_from_slice(&self.last_break_id.to_le_bytes());
-        out.extend_from_slice(&self.frame_number.to_le_bytes());
-        out.extend_from_slice(&self.total_cycles.to_le_bytes());
-        out
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self, (i32, String)> {
-        if data.len() != Self::WIRE_SIZE {
-            return Err((
-                IPC_ERR_INVALID_ARG,
-                format!(
-                    "Expected {} bytes for IpcControlState, got {}",
-                    Self::WIRE_SIZE,
-                    data.len()
-                ),
-            ));
-        }
-        let mut r = PayloadReader::new(data);
-        let mode = r.read_u8()?;
-        let client_connected = r.read_u8()?;
-        let cs = r.read_u16()?;
-        let ip = r.read_u16()?;
-        r.skip(2)?;
-        let last_stop_reason = r.read_u32()?;
-        let last_break_id = r.read_u32()?;
-        let frame_number = r.read_u64()?;
-        let total_cycles = r.read_u64()?;
-        Ok(Self {
-            mode,
-            client_connected,
-            cs,
-            ip,
-            last_stop_reason,
-            last_break_id,
-            frame_number,
-            total_cycles,
-        })
     }
 }
 

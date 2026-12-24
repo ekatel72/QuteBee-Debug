@@ -138,19 +138,6 @@ impl BreakpointTable {
         id
     }
 
-    /// Inserts or replaces an internal breakpoint with an explicit reserved ID (e.g. `step_over`).
-    pub(crate) fn insert_internal(&mut self, id: u32, kind: BreakpointKind) {
-        self.remove(id);
-        self.entries.push(Breakpoint {
-            id,
-            kind,
-            enabled: true,
-            temporary: true,
-            ignore_count: 0,
-            hit_count: 0,
-        });
-    }
-
     pub fn remove(&mut self, id: u32) -> bool {
         let before = self.entries.len();
         self.entries.retain(|bp| bp.id != id);
@@ -186,75 +173,17 @@ impl BreakpointTable {
         self.entries.is_empty()
     }
 
-    fn allocate_id(&mut self) -> u32 {
-        if self.next_id == 0 || self.next_id >= INTERNAL_STEP_OVER_BP_ID {
-            self.next_id = 1;
-        }
-        while self.entries.iter().any(|bp| bp.id == self.next_id) {
-            self.next_id = self.next_id.wrapping_add(1);
-            if self.next_id == 0 || self.next_id >= INTERNAL_STEP_OVER_BP_ID {
-                self.next_id = 1;
-            }
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        id
-    }
-
-    fn compute_needs(&self) -> (bool, bool, bool, bool) {
-        let mut need_exec = false;
-        let mut need_int = false;
-        let mut need_mem = false;
-        let mut need_io = false;
-        for bp in &self.entries {
-            if !bp.enabled {
-                continue;
-            }
-            match bp.kind {
-                BreakpointKind::ExecCsIp { .. } | BreakpointKind::ExecPhys { .. } => {
-                    need_exec = true;
-                }
-                BreakpointKind::SoftInt { .. } | BreakpointKind::Irq { .. } => {
-                    need_int = true;
-                }
-                BreakpointKind::Memory { .. } => {
-                    need_mem = true;
-                }
-                BreakpointKind::Io { .. } => {
-                    need_io = true;
-                }
-            }
-        }
-        (need_exec, need_int, need_mem, need_io)
-    }
-
-    #[inline]
-    fn evaluate_hit(&mut self, idx: usize) -> Option<u32> {
-        let bp = &mut self.entries[idx];
-        bp.hit_count = bp.hit_count.saturating_add(1);
-        if bp.ignore_count > 0 {
-            bp.ignore_count -= 1;
-            return None;
-        }
-        let id = bp.id;
-        let temporary = bp.temporary;
-        if temporary {
-            self.entries.remove(idx);
-        }
-        Some(id)
-    }
-
-    #[inline]
-    fn check_matching(&mut self, mut pred: impl FnMut(&BreakpointKind) -> bool) -> Option<u32> {
-        for idx in 0..self.entries.len() {
-            let bp = self.entries[idx];
-            if bp.enabled && pred(&bp.kind) {
-                if let Some(id) = self.evaluate_hit(idx) {
-                    return Some(id);
-                }
-            }
-        }
-        None
+    /// Inserts or replaces an internal breakpoint with an explicit reserved ID (e.g. `step_over`).
+    pub(crate) fn insert_internal(&mut self, id: u32, kind: BreakpointKind) {
+        self.remove(id);
+        self.entries.push(Breakpoint {
+            id,
+            kind,
+            enabled: true,
+            temporary: true,
+            ignore_count: 0,
+            hit_count: 0,
+        });
     }
 
     #[inline]
@@ -349,6 +278,77 @@ impl BreakpointTable {
                     if irq == 0xFF || irq == evt.irq
             )
         })
+    }
+
+    fn allocate_id(&mut self) -> u32 {
+        if self.next_id == 0 || self.next_id >= INTERNAL_STEP_OVER_BP_ID {
+            self.next_id = 1;
+        }
+        while self.entries.iter().any(|bp| bp.id == self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id == 0 || self.next_id >= INTERNAL_STEP_OVER_BP_ID {
+                self.next_id = 1;
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn compute_needs(&self) -> (bool, bool, bool, bool) {
+        let mut need_exec = false;
+        let mut need_int = false;
+        let mut need_mem = false;
+        let mut need_io = false;
+        for bp in &self.entries {
+            if !bp.enabled {
+                continue;
+            }
+            match bp.kind {
+                BreakpointKind::ExecCsIp { .. } | BreakpointKind::ExecPhys { .. } => {
+                    need_exec = true;
+                }
+                BreakpointKind::SoftInt { .. } | BreakpointKind::Irq { .. } => {
+                    need_int = true;
+                }
+                BreakpointKind::Memory { .. } => {
+                    need_mem = true;
+                }
+                BreakpointKind::Io { .. } => {
+                    need_io = true;
+                }
+            }
+        }
+        (need_exec, need_int, need_mem, need_io)
+    }
+
+    #[inline]
+    fn evaluate_hit(&mut self, idx: usize) -> Option<u32> {
+        let bp = &mut self.entries[idx];
+        bp.hit_count = bp.hit_count.saturating_add(1);
+        if bp.ignore_count > 0 {
+            bp.ignore_count -= 1;
+            return None;
+        }
+        let id = bp.id;
+        let temporary = bp.temporary;
+        if temporary {
+            self.entries.remove(idx);
+        }
+        Some(id)
+    }
+
+    #[inline]
+    fn check_matching(&mut self, mut pred: impl FnMut(&BreakpointKind) -> bool) -> Option<u32> {
+        for idx in 0..self.entries.len() {
+            let bp = self.entries[idx];
+            if bp.enabled && pred(&bp.kind) {
+                if let Some(id) = self.evaluate_hit(idx) {
+                    return Some(id);
+                }
+            }
+        }
+        None
     }
 }
 

@@ -70,118 +70,6 @@ pub enum MenuAction {
     DebugStepInstruction,
 }
 
-fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
-    let width = fb.width as usize;
-    let stride_words = (fb.stride / 4).max(width);
-    for (y, dst_row) in dst.chunks_exact_mut(width).enumerate() {
-        let src_row = &fb.pixels[y * stride_words..][..width];
-        for (dst_px, &argb) in dst_row.iter_mut().zip(src_row) {
-            *dst_px = Color32::from_rgb(
-                ((argb >> 16) & 0xFF) as u8,
-                ((argb >> 8) & 0xFF) as u8,
-                (argb & 0xFF) as u8,
-            );
-        }
-    }
-}
-
-/// Returns `true` when `raw_motion` looks like an absolute-coordinate spike from RDP or a VM
-/// virtual tablet rather than genuine relative mouse movement.
-fn is_anomalous_raw_motion(raw: Vec2, pointer_delta: Vec2) -> bool {
-    if !raw.x.is_finite() || !raw.y.is_finite() {
-        return true;
-    }
-    let raw_max = raw.x.abs().max(raw.y.abs());
-    if raw_max >= RAW_MOTION_ANOMALY_THRESHOLD {
-        return true;
-    }
-    let delta_max = pointer_delta.x.abs().max(pointer_delta.y.abs());
-    delta_max > 0.0
-        && raw_max >= RAW_MOTION_MISMATCH_MIN
-        && raw_max > delta_max * RAW_MOTION_MISMATCH_RATIO
-}
-
-/// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
-/// When `allow_debug_keys` is `true`, unbound `F11` / `F12` fall back to `Debug1` / `Debug2`.
-pub fn translate_physical_key_event(
-    key: egui::Key,
-    physical_key: Option<egui::Key>,
-    pressed: bool,
-    keymap: &KeyMapConfig,
-    timestamp_ms: u64,
-    allow_debug_keys: bool,
-) -> Option<EmuInputEvent> {
-    let phys_key = physical_key.unwrap_or(key);
-    if let Some(make_code) = keymap.lookup_host_key(phys_key) {
-        let scan_code = if pressed { make_code } else { make_code | 0x80 };
-        return Some(EmuInputEvent {
-            kind: EmuInputKind::Key,
-            timestamp_ms,
-            fire_cycle: 0,
-            scan_code,
-            pressed,
-            x_rel: 0,
-            y_rel: 0,
-        });
-    }
-
-    if allow_debug_keys {
-        let debug_kind = match key {
-            egui::Key::F11 => Some(EmuInputKind::Debug1),
-            egui::Key::F12 => Some(EmuInputKind::Debug2),
-            _ => None,
-        };
-        if let Some(kind) = debug_kind {
-            return Some(EmuInputEvent {
-                kind,
-                timestamp_ms,
-                fire_cycle: 0,
-                scan_code: 0,
-                pressed,
-                x_rel: 0,
-                y_rel: 0,
-            });
-        }
-    }
-
-    None
-}
-
-/// Collects non-repeat physical key events from `ctx` and translates them using `keymap`.
-/// Shared between the main viewport (`EguiConsole`) and auxiliary viewports (e.g. Software Keyboard).
-pub fn collect_physical_key_events(
-    ctx: &egui::Context,
-    keymap: &KeyMapConfig,
-    timestamp_ms: u64,
-    allow_debug_keys: bool,
-) -> Vec<EmuInputEvent> {
-    let mut events = Vec::new();
-    ctx.input(|i| {
-        for event in &i.events {
-            if let egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                repeat: false,
-                ..
-            } = event
-            {
-                if let Some(ev) = translate_physical_key_event(
-                    *key,
-                    *physical_key,
-                    *pressed,
-                    keymap,
-                    timestamp_ms,
-                    allow_debug_keys,
-                ) {
-                    events.push(ev);
-                }
-            }
-        }
-    });
-    events
-}
-
 pub struct EguiConsole {
     screen_texture: Option<TextureHandle>,
     screen_image: ColorImage,
@@ -712,144 +600,6 @@ impl EguiConsole {
         })
     }
 
-    /// Passively inspects raw mouse motion while hovering over the window before capture starts.
-    /// Under Windows RDP, `WM_INPUT` already delivers `MOUSE_MOVE_ABSOLUTE` spikes prior to grab;
-    /// latching `auto_raw_suppressed` early ensures the very first capture uses `CursorGrab::None`
-    /// instead of briefly triggering RDP's `ClipCursor` + `ShowCursor(FALSE)` center lock.
-    fn observe_ungrabbed_raw_motion(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> bool {
-        if self.mouse_input_mode != MouseInputMode::Auto
-            || self.auto_raw_suppressed
-            || raw_motion == Vec2::ZERO
-        {
-            return false;
-        }
-        if is_anomalous_raw_motion(raw_motion, pointer_delta) {
-            self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
-            if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
-                self.auto_raw_suppressed = true;
-                return true;
-            }
-        } else {
-            self.raw_anomaly_strikes = 0;
-        }
-        false
-    }
-
-    fn resolve_mouse_delta(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> Vec2 {
-        match self.mouse_input_mode {
-            MouseInputMode::PointerDelta => pointer_delta,
-            MouseInputMode::Raw => {
-                if raw_motion != Vec2::ZERO {
-                    raw_motion
-                } else {
-                    pointer_delta
-                }
-            }
-            MouseInputMode::Auto => {
-                if self.auto_raw_suppressed {
-                    return pointer_delta;
-                }
-                if raw_motion == Vec2::ZERO {
-                    return pointer_delta;
-                }
-                if is_anomalous_raw_motion(raw_motion, pointer_delta) {
-                    self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
-                    if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
-                        self.auto_raw_suppressed = true;
-                    }
-                    pointer_delta
-                } else {
-                    self.raw_anomaly_strikes = 0;
-                    raw_motion
-                }
-            }
-        }
-    }
-
-    /// Accumulates sub-pixel scaled mouse movement and emits clamped integer relative deltas.
-    fn accumulate_scaled_mouse(&mut self, scaled_x: f32, scaled_y: f32) -> (i32, i32) {
-        if !scaled_x.is_finite() || !scaled_y.is_finite() {
-            return (0, 0);
-        }
-        self.mouse_frac.x += scaled_x;
-        self.mouse_frac.y += scaled_y;
-        let ix = self.mouse_frac.x.trunc();
-        let iy = self.mouse_frac.y.trunc();
-        self.mouse_frac.x -= ix;
-        self.mouse_frac.y -= iy;
-        let x_rel = ix.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
-        let y_rel = iy.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
-        (x_rel, y_rel)
-    }
-
-    fn uses_pointer_delta_only(&self) -> bool {
-        self.mouse_input_mode == MouseInputMode::PointerDelta
-            || (self.mouse_input_mode == MouseInputMode::Auto && self.auto_raw_suppressed)
-    }
-
-    fn current_grab_mode(&self) -> egui::CursorGrab {
-        Self::grab_mode(self.grabbed, self.uses_pointer_delta_only())
-    }
-
-    fn set_grabbed(&mut self, ctx: &egui::Context, grabbed: bool) {
-        self.grabbed = grabbed;
-        self.mouse_frac = Vec2::ZERO;
-        self.skip_mouse_delta_frames = if grabbed {
-            GRAB_TRANSITION_SKIP_FRAMES
-        } else {
-            0
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!grabbed));
-    }
-
-    fn grab_mode(grabbed: bool, pointer_delta_only: bool) -> egui::CursorGrab {
-        if !grabbed {
-            return egui::CursorGrab::None;
-        }
-        if cfg!(target_os = "macos") {
-            if pointer_delta_only {
-                // macOS does not implement `Confined`, and `Locked` blocks virtual-tablet
-                // absolute pointer events inside Tart/VM guests; hide cursor without locking.
-                egui::CursorGrab::None
-            } else {
-                egui::CursorGrab::Locked
-            }
-        } else if cfg!(target_os = "windows") && pointer_delta_only {
-            // Under Windows Remote Desktop (RDP), combining `ClipCursor` (`Confined`) with
-            // `ShowCursor(FALSE)` triggers RDP's center-locked relative mouse mode, stopping
-            // `WM_MOUSEMOVE` (`pointer_delta`) updates. Hide cursor without confining.
-            egui::CursorGrab::None
-        } else {
-            egui::CursorGrab::Confined
-        }
-    }
-
-    fn measure_fps(&mut self) {
-        let now_ms = self.ticks_ms();
-        if self.last_frame_ms != 0 {
-            let dt = now_ms.saturating_sub(self.last_frame_ms);
-            self.frame_time_ms[self.frame_idx] = dt;
-            self.frame_idx = (self.frame_idx + 1) % FPS_WINDOW;
-            if self.frame_idx == 0 {
-                let (total, count) =
-                    self.frame_time_ms
-                        .iter()
-                        .copied()
-                        .fold((0u64, 0u32), |(sum, n), t| {
-                            if t != 0 {
-                                (sum + t, n + 1)
-                            } else {
-                                (sum, n)
-                            }
-                        });
-                let avg_ms = total as f64 / count.max(1) as f64;
-                self.fps = Some(1000.0 / avg_ms.max(1.0));
-            }
-        }
-        self.last_frame_ms = now_ms;
-    }
-
     pub fn fps_text(&self) -> Option<String> {
         self.fps.map(|fps| format!("{fps:.2} FPS"))
     }
@@ -1015,6 +765,144 @@ impl EguiConsole {
         &self.keymap
     }
 
+    /// Passively inspects raw mouse motion while hovering over the window before capture starts.
+    /// Under Windows RDP, `WM_INPUT` already delivers `MOUSE_MOVE_ABSOLUTE` spikes prior to grab;
+    /// latching `auto_raw_suppressed` early ensures the very first capture uses `CursorGrab::None`
+    /// instead of briefly triggering RDP's `ClipCursor` + `ShowCursor(FALSE)` center lock.
+    fn observe_ungrabbed_raw_motion(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> bool {
+        if self.mouse_input_mode != MouseInputMode::Auto
+            || self.auto_raw_suppressed
+            || raw_motion == Vec2::ZERO
+        {
+            return false;
+        }
+        if is_anomalous_raw_motion(raw_motion, pointer_delta) {
+            self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
+            if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
+                self.auto_raw_suppressed = true;
+                return true;
+            }
+        } else {
+            self.raw_anomaly_strikes = 0;
+        }
+        false
+    }
+
+    fn resolve_mouse_delta(&mut self, raw_motion: Vec2, pointer_delta: Vec2) -> Vec2 {
+        match self.mouse_input_mode {
+            MouseInputMode::PointerDelta => pointer_delta,
+            MouseInputMode::Raw => {
+                if raw_motion != Vec2::ZERO {
+                    raw_motion
+                } else {
+                    pointer_delta
+                }
+            }
+            MouseInputMode::Auto => {
+                if self.auto_raw_suppressed {
+                    return pointer_delta;
+                }
+                if raw_motion == Vec2::ZERO {
+                    return pointer_delta;
+                }
+                if is_anomalous_raw_motion(raw_motion, pointer_delta) {
+                    self.raw_anomaly_strikes = self.raw_anomaly_strikes.saturating_add(1);
+                    if self.raw_anomaly_strikes >= AUTO_FALLBACK_LATCH_STRIKES {
+                        self.auto_raw_suppressed = true;
+                    }
+                    pointer_delta
+                } else {
+                    self.raw_anomaly_strikes = 0;
+                    raw_motion
+                }
+            }
+        }
+    }
+
+    /// Accumulates sub-pixel scaled mouse movement and emits clamped integer relative deltas.
+    fn accumulate_scaled_mouse(&mut self, scaled_x: f32, scaled_y: f32) -> (i32, i32) {
+        if !scaled_x.is_finite() || !scaled_y.is_finite() {
+            return (0, 0);
+        }
+        self.mouse_frac.x += scaled_x;
+        self.mouse_frac.y += scaled_y;
+        let ix = self.mouse_frac.x.trunc();
+        let iy = self.mouse_frac.y.trunc();
+        self.mouse_frac.x -= ix;
+        self.mouse_frac.y -= iy;
+        let x_rel = ix.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
+        let y_rel = iy.clamp(MOUSE_REL_MIN, MOUSE_REL_MAX) as i32;
+        (x_rel, y_rel)
+    }
+
+    fn uses_pointer_delta_only(&self) -> bool {
+        self.mouse_input_mode == MouseInputMode::PointerDelta
+            || (self.mouse_input_mode == MouseInputMode::Auto && self.auto_raw_suppressed)
+    }
+
+    fn current_grab_mode(&self) -> egui::CursorGrab {
+        Self::grab_mode(self.grabbed, self.uses_pointer_delta_only())
+    }
+
+    fn set_grabbed(&mut self, ctx: &egui::Context, grabbed: bool) {
+        self.grabbed = grabbed;
+        self.mouse_frac = Vec2::ZERO;
+        self.skip_mouse_delta_frames = if grabbed {
+            GRAB_TRANSITION_SKIP_FRAMES
+        } else {
+            0
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(self.current_grab_mode()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!grabbed));
+    }
+
+    fn grab_mode(grabbed: bool, pointer_delta_only: bool) -> egui::CursorGrab {
+        if !grabbed {
+            return egui::CursorGrab::None;
+        }
+        if cfg!(target_os = "macos") {
+            if pointer_delta_only {
+                // macOS does not implement `Confined`, and `Locked` blocks virtual-tablet
+                // absolute pointer events inside Tart/VM guests; hide cursor without locking.
+                egui::CursorGrab::None
+            } else {
+                egui::CursorGrab::Locked
+            }
+        } else if cfg!(target_os = "windows") && pointer_delta_only {
+            // Under Windows Remote Desktop (RDP), combining `ClipCursor` (`Confined`) with
+            // `ShowCursor(FALSE)` triggers RDP's center-locked relative mouse mode, stopping
+            // `WM_MOUSEMOVE` (`pointer_delta`) updates. Hide cursor without confining.
+            egui::CursorGrab::None
+        } else {
+            egui::CursorGrab::Confined
+        }
+    }
+
+    fn measure_fps(&mut self) {
+        let now_ms = self.ticks_ms();
+        if self.last_frame_ms != 0 {
+            let dt = now_ms.saturating_sub(self.last_frame_ms);
+            self.frame_time_ms[self.frame_idx] = dt;
+            self.frame_idx = (self.frame_idx + 1) % FPS_WINDOW;
+            if self.frame_idx == 0 {
+                let (total, count) =
+                    self.frame_time_ms
+                        .iter()
+                        .copied()
+                        .fold((0u64, 0u32), |(sum, n), t| {
+                            if t != 0 {
+                                (sum + t, n + 1)
+                            } else {
+                                (sum, n)
+                            }
+                        });
+                let avg_ms = total as f64 / count.max(1) as f64;
+                self.fps = Some(1000.0 / avg_ms.max(1.0));
+            }
+        }
+        self.last_frame_ms = now_ms;
+    }
+
     fn size_text(&self) -> String {
         if self.fb_width > 0 && self.fb_height > 0 {
             format!("{}x{}", self.fb_width, self.fb_height)
@@ -1161,6 +1049,118 @@ impl EguiConsole {
             .response;
         resp.on_hover_text(tooltip);
     }
+}
+
+/// Collects non-repeat physical key events from `ctx` and translates them using `keymap`.
+/// Shared between the main viewport (`EguiConsole`) and auxiliary viewports (e.g. Software Keyboard).
+pub fn collect_physical_key_events(
+    ctx: &egui::Context,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Vec<EmuInputEvent> {
+    let mut events = Vec::new();
+    ctx.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                ..
+            } = event
+            {
+                if let Some(ev) = translate_physical_key_event(
+                    *key,
+                    *physical_key,
+                    *pressed,
+                    keymap,
+                    timestamp_ms,
+                    allow_debug_keys,
+                ) {
+                    events.push(ev);
+                }
+            }
+        }
+    });
+    events
+}
+
+/// Translates a single `egui` physical/logical key transition into a PC-98 `EmuInputEvent`.
+/// When `allow_debug_keys` is `true`, unbound `F11` / `F12` fall back to `Debug1` / `Debug2`.
+pub fn translate_physical_key_event(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    pressed: bool,
+    keymap: &KeyMapConfig,
+    timestamp_ms: u64,
+    allow_debug_keys: bool,
+) -> Option<EmuInputEvent> {
+    let phys_key = physical_key.unwrap_or(key);
+    if let Some(make_code) = keymap.lookup_host_key(phys_key) {
+        let scan_code = if pressed { make_code } else { make_code | 0x80 };
+        return Some(EmuInputEvent {
+            kind: EmuInputKind::Key,
+            timestamp_ms,
+            fire_cycle: 0,
+            scan_code,
+            pressed,
+            x_rel: 0,
+            y_rel: 0,
+        });
+    }
+
+    if allow_debug_keys {
+        let debug_kind = match key {
+            egui::Key::F11 => Some(EmuInputKind::Debug1),
+            egui::Key::F12 => Some(EmuInputKind::Debug2),
+            _ => None,
+        };
+        if let Some(kind) = debug_kind {
+            return Some(EmuInputEvent {
+                kind,
+                timestamp_ms,
+                fire_cycle: 0,
+                scan_code: 0,
+                pressed,
+                x_rel: 0,
+                y_rel: 0,
+            });
+        }
+    }
+
+    None
+}
+
+fn convert_argb_to_rgba(fb: &FrameBuffer, dst: &mut [Color32]) {
+    let width = fb.width as usize;
+    let stride_words = (fb.stride / 4).max(width);
+    for (y, dst_row) in dst.chunks_exact_mut(width).enumerate() {
+        let src_row = &fb.pixels[y * stride_words..][..width];
+        for (dst_px, &argb) in dst_row.iter_mut().zip(src_row) {
+            *dst_px = Color32::from_rgb(
+                ((argb >> 16) & 0xFF) as u8,
+                ((argb >> 8) & 0xFF) as u8,
+                (argb & 0xFF) as u8,
+            );
+        }
+    }
+}
+
+/// Returns `true` when `raw_motion` looks like an absolute-coordinate spike from RDP or a VM
+/// virtual tablet rather than genuine relative mouse movement.
+fn is_anomalous_raw_motion(raw: Vec2, pointer_delta: Vec2) -> bool {
+    if !raw.x.is_finite() || !raw.y.is_finite() {
+        return true;
+    }
+    let raw_max = raw.x.abs().max(raw.y.abs());
+    if raw_max >= RAW_MOTION_ANOMALY_THRESHOLD {
+        return true;
+    }
+    let delta_max = pointer_delta.x.abs().max(pointer_delta.y.abs());
+    delta_max > 0.0
+        && raw_max >= RAW_MOTION_MISMATCH_MIN
+        && raw_max > delta_max * RAW_MOTION_MISMATCH_RATIO
 }
 
 #[cfg(test)]

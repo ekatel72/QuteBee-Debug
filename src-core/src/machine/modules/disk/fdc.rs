@@ -99,12 +99,6 @@ pub struct Pc98Fdc {
     activity: [DiskActivityKind; 2],
 }
 
-impl Default for Pc98Fdc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Fdc {
     pub const PC98_PORTS: &'static [u16] = &[0x90, 0x92, 0x94, 0xBE, 0xC8, 0xCA, 0xCC];
 
@@ -1004,6 +998,12 @@ impl Pc98Fdc {
         if let Some(slot) = self.activity.get_mut(drive) {
             *slot = slot.merge(kind);
         }
+    }
+}
+
+impl Default for Pc98Fdc {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

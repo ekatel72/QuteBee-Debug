@@ -22,6 +22,8 @@ use crate::app::QuteBeeApp;
 use crate::cli::CliOptions;
 use crate::config::{ConfigStore, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use eframe::egui;
+use eframe::wgpu::Backends;
+
 #[cfg(any(target_os = "macos", test))]
 use std::io::Cursor;
 
@@ -42,6 +44,92 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 const INITIAL_WINDOW_SIZE: [f32; 2] = [720.0, 520.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32];
+
+fn main() {
+    env_logger::init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if CliOptions::wants_help(&args) {
+        println!("{}", CliOptions::usage());
+        return;
+    }
+    let cli = match CliOptions::parse(&args) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(EXIT_USAGE);
+        }
+    };
+
+    let store = match ConfigStore::load(cli.config_path.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(EXIT_FAILURE);
+        }
+    };
+
+    let saved_geom = store.config.ui.window_geometry().normalized();
+    let initial_size = match (saved_geom.width, saved_geom.height) {
+        (Some(w), Some(h)) => [w as f32, h as f32],
+        _ => INITIAL_WINDOW_SIZE,
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size(initial_size)
+        .with_min_inner_size(MIN_WINDOW_SIZE);
+    if let (Some(x), Some(y)) = (saved_geom.x, saved_geom.y) {
+        viewport = viewport.with_position(egui::pos2(x as f32, y as f32));
+    }
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        wgpu_options: build_wgpu_options(),
+        persist_window: false,
+        clipboard_shortcuts: false,
+        ..Default::default()
+    };
+
+    if let Err(e) = eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| {
+            i18n::apply_ui_fonts(&cc.egui_ctx, store.config.ui.language);
+            Ok(Box::new(QuteBeeApp::new(store, cli)))
+        }),
+    ) {
+        eprintln!("Error: {e}");
+        std::process::exit(EXIT_FAILURE);
+    }
+}
+
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+    if cfg!(target_os = "windows") {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
+            // Prefer DX12/GL on Windows to avoid Intel Vulkan ICD (`igvk64.dll`) crashes
+            // on older iGPUs and RDP sessions, while still honoring `WGPU_BACKEND`.
+            setup.instance_descriptor.backends =
+                Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
+        }
+    }
+    cfg
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    #[cfg(target_os = "macos")]
+    {
+        decode_icns_icon(APP_ICON_ICNS)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        decode_ico_icon(APP_ICON_ICO)
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn decode_icns_icon(bytes: &[u8]) -> Option<egui::IconData> {
@@ -80,6 +168,67 @@ fn decode_icns_icon(bytes: &[u8]) -> Option<egui::IconData> {
         }
     }
     log::warn!("Embedded macOS icon contains no usable icon type");
+    None
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn decode_ico_icon(bytes: &[u8]) -> Option<egui::IconData> {
+    if bytes.len() < 6 {
+        log::warn!("Embedded ICO icon is truncated");
+        return None;
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let image_type = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if reserved != 0 || image_type != 1 || count == 0 {
+        log::warn!("Embedded ICO icon has invalid header");
+        return None;
+    }
+
+    let mut entries: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let Some(entry) = bytes.get(off..off + 16) else {
+            break;
+        };
+        let w = if entry[0] == 0 {
+            256
+        } else {
+            u32::from(entry[0])
+        };
+        let h = if entry[1] == 0 {
+            256
+        } else {
+            u32::from(entry[1])
+        };
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let img_offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        entries.push((w, h, img_offset, size));
+    }
+
+    // Prefer higher-resolution entries (e.g. 256x256).
+    entries.sort_by_key(|&(w, h, _, _)| std::cmp::Reverse(w.saturating_mul(h)));
+
+    for (_, _, img_offset, size) in entries {
+        let Some(end) = img_offset.checked_add(size) else {
+            continue;
+        };
+        let Some(payload) = bytes.get(img_offset..end) else {
+            continue;
+        };
+        if payload.starts_with(PNG_MAGIC) {
+            match eframe::icon_data::from_png_bytes(payload) {
+                Ok(icon) => return Some(icon),
+                Err(e) => {
+                    log::warn!("Failed to decode PNG entry in ICO: {e}");
+                }
+            }
+        } else if let Some(icon) = decode_ico_bmp_dib(payload) {
+            return Some(icon);
+        }
+    }
+
+    log::warn!("Embedded ICO icon contains no usable icon entry");
     None
 }
 
@@ -147,154 +296,6 @@ fn decode_ico_bmp_dib(dib: &[u8]) -> Option<egui::IconData> {
         height: height as u32,
         rgba,
     })
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn decode_ico_icon(bytes: &[u8]) -> Option<egui::IconData> {
-    if bytes.len() < 6 {
-        log::warn!("Embedded ICO icon is truncated");
-        return None;
-    }
-    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let image_type = u16::from_le_bytes([bytes[2], bytes[3]]);
-    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
-    if reserved != 0 || image_type != 1 || count == 0 {
-        log::warn!("Embedded ICO icon has invalid header");
-        return None;
-    }
-
-    let mut entries: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = 6 + i * 16;
-        let Some(entry) = bytes.get(off..off + 16) else {
-            break;
-        };
-        let w = if entry[0] == 0 {
-            256
-        } else {
-            u32::from(entry[0])
-        };
-        let h = if entry[1] == 0 {
-            256
-        } else {
-            u32::from(entry[1])
-        };
-        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
-        let img_offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
-        entries.push((w, h, img_offset, size));
-    }
-
-    // Prefer higher-resolution entries (e.g. 256x256).
-    entries.sort_by_key(|&(w, h, _, _)| std::cmp::Reverse(w.saturating_mul(h)));
-
-    for (_, _, img_offset, size) in entries {
-        let Some(end) = img_offset.checked_add(size) else {
-            continue;
-        };
-        let Some(payload) = bytes.get(img_offset..end) else {
-            continue;
-        };
-        if payload.starts_with(PNG_MAGIC) {
-            match eframe::icon_data::from_png_bytes(payload) {
-                Ok(icon) => return Some(icon),
-                Err(e) => {
-                    log::warn!("Failed to decode PNG entry in ICO: {e}");
-                }
-            }
-        } else if let Some(icon) = decode_ico_bmp_dib(payload) {
-            return Some(icon);
-        }
-    }
-
-    log::warn!("Embedded ICO icon contains no usable icon entry");
-    None
-}
-
-fn load_app_icon() -> Option<egui::IconData> {
-    #[cfg(target_os = "macos")]
-    {
-        decode_icns_icon(APP_ICON_ICNS)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        decode_ico_icon(APP_ICON_ICO)
-    }
-}
-
-fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
-    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
-    if cfg!(target_os = "windows") {
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
-            use eframe::wgpu::Backends;
-            // Prefer DX12/GL on Windows to avoid Intel Vulkan ICD (`igvk64.dll`) crashes
-            // on older iGPUs and RDP sessions, while still honoring `WGPU_BACKEND`.
-            setup.instance_descriptor.backends =
-                Backends::from_env().unwrap_or(Backends::DX12 | Backends::GL);
-        }
-    }
-    cfg
-}
-
-fn main() {
-    env_logger::init();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if CliOptions::wants_help(&args) {
-        println!("{}", CliOptions::usage());
-        return;
-    }
-    let cli = match CliOptions::parse(&args) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            std::process::exit(EXIT_USAGE);
-        }
-    };
-
-    let store = match ConfigStore::load(cli.config_path.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            std::process::exit(EXIT_FAILURE);
-        }
-    };
-
-    let saved_geom = store.config.ui.window_geometry().normalized();
-    let initial_size = match (saved_geom.width, saved_geom.height) {
-        (Some(w), Some(h)) => [w as f32, h as f32],
-        _ => INITIAL_WINDOW_SIZE,
-    };
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(APP_NAME)
-        .with_inner_size(initial_size)
-        .with_min_inner_size(MIN_WINDOW_SIZE);
-    if let (Some(x), Some(y)) = (saved_geom.x, saved_geom.y) {
-        viewport = viewport.with_position(egui::pos2(x as f32, y as f32));
-    }
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        wgpu_options: build_wgpu_options(),
-        persist_window: false,
-        clipboard_shortcuts: false,
-        ..Default::default()
-    };
-
-    if let Err(e) = eframe::run_native(
-        APP_NAME,
-        options,
-        Box::new(move |cc| {
-            i18n::apply_ui_fonts(&cc.egui_ctx, store.config.ui.language);
-            Ok(Box::new(QuteBeeApp::new(store, cli)))
-        }),
-    ) {
-        eprintln!("Error: {e}");
-        std::process::exit(EXIT_FAILURE);
-    }
 }
 
 #[cfg(test)]

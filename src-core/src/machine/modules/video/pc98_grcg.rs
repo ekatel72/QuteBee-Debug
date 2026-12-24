@@ -19,12 +19,6 @@ pub struct Pc98Grcg {
     tile_counter: usize,
 }
 
-impl Default for Pc98Grcg {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Grcg {
     pub const PC98_PORTS: &'static [u16] = &[0x7C, 0x7E];
 
@@ -151,6 +145,12 @@ impl Pc98Grcg {
                 }
             }
         }
+    }
+}
+
+impl Default for Pc98Grcg {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

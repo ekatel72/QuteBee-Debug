@@ -11,10 +11,10 @@
 
 use super::{
     cpu_state::{
-        REG_AL, REG_AX, REG_BX, REG_CS, REG_CX, REG_DI, REG_DS, REG_DX, REG_ES, REG_SI, REG_SP,
-        REG_SS,
+        CpuRegPatch, REG_AL, REG_AX, REG_BX, REG_CS, REG_CX, REG_DI, REG_DS, REG_DX, REG_ES,
+        REG_SI, REG_SP, REG_SS,
     },
-    i286_types::{CpuModel, MSW_EM, MSW_MP, MSW_PE, MSW_TS, MSW_UPPER_ONES},
+    i286_types::{CpuModel, DescriptorTableReg, MSW_EM, MSW_MP, MSW_PE, MSW_TS, MSW_UPPER_ONES},
 };
 use crate::{
     machine::{
@@ -589,9 +589,6 @@ fn i286_pc98_port_f0_shut0_protected_to_real_return() {
 
 #[test]
 fn d1_i286_pm_apply_cpu_patch_valid_and_atomic_rollback() {
-    use super::cpu_state::CpuRegPatch;
-    use super::i286_types::DescriptorTableReg;
-
     let mut m = make_286_machine(256 * 1024);
     m.data_bus.write_port_u8(0xF2, 0x00); // A20 ON so 24-bit addresses above 1MB work
 

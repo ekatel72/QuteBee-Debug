@@ -21,12 +21,6 @@ pub struct Timing {
     pending_callees: Vec<TimerCalleeId>,
 }
 
-impl Default for Timing {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Timing {
     pub fn new() -> Timing {
         Timing {
@@ -108,64 +102,6 @@ impl Timing {
     #[inline]
     pub fn freq(&self) -> u64 {
         self.frequency_hz
-    }
-
-    fn recalculate_next_fire_cycle(&mut self) {
-        let mut next_fire = u64::MAX;
-        for timer in &self.timers {
-            if !timer.enabled {
-                continue;
-            }
-            if timer.next_fire < next_fire {
-                next_fire = timer.next_fire;
-            }
-        }
-        self.next_fire_cycle = next_fire;
-    }
-
-    fn prepare_callees(&mut self) {
-        let cur = self.cpu_cycles;
-        let mut fired: Vec<(u64, usize, TimerCalleeId)> = Vec::new();
-
-        for (idx, timer) in self.timers.iter_mut().enumerate() {
-            if !timer.enabled || cur < timer.next_fire {
-                continue;
-            }
-            match timer.mode {
-                TimerMode::OneShot => {
-                    let fire_at = timer.next_fire;
-                    timer.last_fire = fire_at;
-                    timer.enabled = false;
-                    timer.next_fire = u64::MAX;
-                    fired.push((fire_at, idx, timer.callee_id));
-                }
-                TimerMode::Periodic => {
-                    let base_interval = timer.interval_f64.max(1.0);
-                    // Guard against extreme lag jumps (> 100 missed periods).
-                    let jump_guard = (base_interval * 100.0) as u64;
-                    if jump_guard > 0 && cur.saturating_sub(timer.next_fire) >= jump_guard {
-                        timer.next_fire = cur;
-                        timer.frac_cycles = 0.0;
-                    }
-                    while cur >= timer.next_fire {
-                        let fire_at = timer.next_fire;
-                        fired.push((fire_at, idx, timer.callee_id));
-                        timer.last_fire = fire_at;
-                        let step_f = base_interval + timer.frac_cycles;
-                        let step = (step_f.floor() as u64).max(1);
-                        timer.frac_cycles = step_f - step as f64;
-                        timer.next_fire = fire_at.saturating_add(step);
-                    }
-                }
-            }
-        }
-
-        if fired.len() > 1 {
-            fired.sort_unstable_by_key(|&(cyc, idx, _)| (cyc, idx));
-        }
-        for (_, _, callee) in fired {
-            self.pending_callees.push(callee);
-        }
     }
 
     pub fn update(&mut self, cpu_cycles: u64) {
@@ -377,6 +313,70 @@ impl Timing {
             }
         }
         self.recalculate_next_fire_cycle();
+    }
+
+    fn recalculate_next_fire_cycle(&mut self) {
+        let mut next_fire = u64::MAX;
+        for timer in &self.timers {
+            if !timer.enabled {
+                continue;
+            }
+            if timer.next_fire < next_fire {
+                next_fire = timer.next_fire;
+            }
+        }
+        self.next_fire_cycle = next_fire;
+    }
+
+    fn prepare_callees(&mut self) {
+        let cur = self.cpu_cycles;
+        let mut fired: Vec<(u64, usize, TimerCalleeId)> = Vec::new();
+
+        for (idx, timer) in self.timers.iter_mut().enumerate() {
+            if !timer.enabled || cur < timer.next_fire {
+                continue;
+            }
+            match timer.mode {
+                TimerMode::OneShot => {
+                    let fire_at = timer.next_fire;
+                    timer.last_fire = fire_at;
+                    timer.enabled = false;
+                    timer.next_fire = u64::MAX;
+                    fired.push((fire_at, idx, timer.callee_id));
+                }
+                TimerMode::Periodic => {
+                    let base_interval = timer.interval_f64.max(1.0);
+                    // Guard against extreme lag jumps (> 100 missed periods).
+                    let jump_guard = (base_interval * 100.0) as u64;
+                    if jump_guard > 0 && cur.saturating_sub(timer.next_fire) >= jump_guard {
+                        timer.next_fire = cur;
+                        timer.frac_cycles = 0.0;
+                    }
+                    while cur >= timer.next_fire {
+                        let fire_at = timer.next_fire;
+                        fired.push((fire_at, idx, timer.callee_id));
+                        timer.last_fire = fire_at;
+                        let step_f = base_interval + timer.frac_cycles;
+                        let step = (step_f.floor() as u64).max(1);
+                        timer.frac_cycles = step_f - step as f64;
+                        timer.next_fire = fire_at.saturating_add(step);
+                    }
+                }
+            }
+        }
+
+        if fired.len() > 1 {
+            fired.sort_unstable_by_key(|&(cyc, idx, _)| (cyc, idx));
+        }
+        for (_, _, callee) in fired {
+            self.pending_callees.push(callee);
+        }
+    }
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

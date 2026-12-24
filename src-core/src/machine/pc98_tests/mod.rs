@@ -10,7 +10,9 @@ mod timing_accuracy;
 mod video;
 
 use crate::{
+    emu_api::{EmuCore, RtcClockSource, RtcDateTime},
     machine::{cpu::REG_CS, Machine, MachineConfig, Pc98Config, Pc98FddImage},
+    sync_state::{EmuInputEvent, EmuInputKind},
     types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
 };
 use std::collections::VecDeque;
@@ -80,11 +82,7 @@ pub(super) fn verify_pc98_bios_reads_ipl_from_image(image_rel: &str) {
     );
 }
 
-pub(super) fn push_pc98_key_tap(
-    events: &mut VecDeque<crate::sync_state::EmuInputEvent>,
-    make_code: u8,
-) {
-    use crate::sync_state::{EmuInputEvent, EmuInputKind};
+pub(super) fn push_pc98_key_tap(events: &mut VecDeque<EmuInputEvent>, make_code: u8) {
     events.push_back(EmuInputEvent {
         kind: EmuInputKind::Key,
         timestamp_ms: 0,
@@ -140,8 +138,7 @@ pub(super) fn make_p20_test_config(enable_sound86: bool) -> MachineConfig {
     }
 }
 
-pub(super) fn make_p22_emu_core(itf_code: &[u8], rtc_det: bool) -> crate::emu_api::EmuCore {
-    use crate::emu_api::{EmuCore, RtcClockSource, RtcDateTime};
+pub(super) fn make_p22_emu_core(itf_code: &[u8], rtc_det: bool) -> EmuCore {
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let mut itf = vec![0x90; PC98_ITF_ROM_SIZE];
     // Reset vector at 0xFFFF:0x0000 -> itf offset 0x7FF0: JMP FAR F800:0000

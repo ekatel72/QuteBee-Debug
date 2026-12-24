@@ -13,12 +13,6 @@ pub struct Pc98Crtc {
     pub sdr: u8, // 0x7A: Scroll Down Region
 }
 
-impl Default for Pc98Crtc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Crtc {
     pub const PC98_PORTS: &'static [u16] = &[0x70, 0x72, 0x74, 0x76, 0x78, 0x7A];
 
@@ -60,5 +54,11 @@ impl Pc98Crtc {
             5 => self.sdr = v,
             _ => {}
         }
+    }
+}
+
+impl Default for Pc98Crtc {
+    fn default() -> Self {
+        Self::new()
     }
 }

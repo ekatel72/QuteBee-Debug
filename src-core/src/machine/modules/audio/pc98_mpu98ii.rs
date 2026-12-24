@@ -75,12 +75,6 @@ pub struct Pc98Mpu98ii {
     synth: Sf2Synth,
 }
 
-impl Default for Pc98Mpu98ii {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Mpu98ii {
     pub fn new() -> Self {
         Self {
@@ -205,23 +199,6 @@ impl Pc98Mpu98ii {
         self.synth.mix_into_samples(cpu_cycles, cpu_freq_hz, out);
     }
 
-    fn push_rx(&mut self, byte: u8, action: &mut Mpu98iiAction) {
-        if self.rx_fifo.len() >= RX_FIFO_CAPACITY {
-            self.rx_fifo.pop_front();
-        }
-        self.rx_fifo.push_back(byte);
-        self.irq_asserted = true;
-        action.raise_irq = Some(self.irq);
-    }
-
-    /// Computes CPU cycles per Clock-to-Host tick (`tempo` BPM * 24 clocks/beat / 60s).
-    fn clock_to_host_cycles(&self, cpu_freq_hz: u64) -> u64 {
-        let bpm = f64::from(self.tempo.max(8));
-        // Standard MPU-401 Clock-to-Host fires at 24 ticks per quarter note (or timebase/4).
-        let hz = (bpm * 24.0) / 60.0;
-        ((cpu_freq_hz as f64) / hz.max(1.0)).round().max(1000.0) as u64
-    }
-
     pub fn read_port(
         &mut self,
         port: u16,
@@ -285,6 +262,70 @@ impl Pc98Mpu98ii {
             self.handle_command(value, cpu_cycles, cpu_freq_hz, &mut action);
         }
         action
+    }
+
+    pub fn on_timer_tick(&mut self, _cpu_cycles: u64, cpu_freq_hz: u64) -> Mpu98iiAction {
+        let mut action = Mpu98iiAction::default();
+        if self.mode == MpuMode::Intelligent && self.clock_to_host {
+            self.push_rx(MPU_CLOCK_TO_HOST, &mut action);
+            action.timer = TimerUpdate::SetInterval(self.clock_to_host_cycles(cpu_freq_hz));
+        } else {
+            action.timer = TimerUpdate::Stop;
+        }
+        action
+    }
+
+    pub fn status_snapshot(&self, enabled: bool) -> Mpu98iiStatusSnapshot {
+        let midi_mode = match self.synth.midi_mode() {
+            MidiMode::Gm => 0,
+            MidiMode::Gs => 1,
+            MidiMode::Xg => 2,
+        };
+        Mpu98iiStatusSnapshot {
+            enabled: u8::from(enabled),
+            irq: self.irq,
+            uart_mode: u8::from(self.mode == MpuMode::Uart),
+            midi_mode,
+            irq_asserted: u8::from(self.irq_asserted),
+            clock_to_host: u8::from(self.clock_to_host),
+            base_port: self.base_port,
+            tempo: self.tempo,
+            sf2_loaded: u8::from(self.synth.soundfont_metadata().is_some()),
+            timebase: self.timebase,
+            rx_fifo_len: self.rx_fifo.len().min(u16::MAX as usize) as u16,
+            _pad: 0,
+        }
+    }
+
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "port=0x{:04X} irq={} mode={:?} std={} sf2={}",
+            self.base_port,
+            self.irq,
+            self.mode,
+            self.synth.midi_mode().label(),
+            self.synth
+                .soundfont_metadata()
+                .map(|m| m.name.as_str())
+                .unwrap_or("(none)")
+        )
+    }
+
+    fn push_rx(&mut self, byte: u8, action: &mut Mpu98iiAction) {
+        if self.rx_fifo.len() >= RX_FIFO_CAPACITY {
+            self.rx_fifo.pop_front();
+        }
+        self.rx_fifo.push_back(byte);
+        self.irq_asserted = true;
+        action.raise_irq = Some(self.irq);
+    }
+
+    /// Computes CPU cycles per Clock-to-Host tick (`tempo` BPM * 24 clocks/beat / 60s).
+    fn clock_to_host_cycles(&self, cpu_freq_hz: u64) -> u64 {
+        let bpm = f64::from(self.tempo.max(8));
+        // Standard MPU-401 Clock-to-Host fires at 24 ticks per quarter note (or timebase/4).
+        let hz = (bpm * 24.0) / 60.0;
+        ((cpu_freq_hz as f64) / hz.max(1.0)).round().max(1000.0) as u64
     }
 
     fn handle_intelligent_data(
@@ -450,52 +491,11 @@ impl Pc98Mpu98ii {
             }
         }
     }
+}
 
-    pub fn on_timer_tick(&mut self, _cpu_cycles: u64, cpu_freq_hz: u64) -> Mpu98iiAction {
-        let mut action = Mpu98iiAction::default();
-        if self.mode == MpuMode::Intelligent && self.clock_to_host {
-            self.push_rx(MPU_CLOCK_TO_HOST, &mut action);
-            action.timer = TimerUpdate::SetInterval(self.clock_to_host_cycles(cpu_freq_hz));
-        } else {
-            action.timer = TimerUpdate::Stop;
-        }
-        action
-    }
-
-    pub fn status_snapshot(&self, enabled: bool) -> Mpu98iiStatusSnapshot {
-        let midi_mode = match self.synth.midi_mode() {
-            MidiMode::Gm => 0,
-            MidiMode::Gs => 1,
-            MidiMode::Xg => 2,
-        };
-        Mpu98iiStatusSnapshot {
-            enabled: u8::from(enabled),
-            irq: self.irq,
-            uart_mode: u8::from(self.mode == MpuMode::Uart),
-            midi_mode,
-            irq_asserted: u8::from(self.irq_asserted),
-            clock_to_host: u8::from(self.clock_to_host),
-            base_port: self.base_port,
-            tempo: self.tempo,
-            sf2_loaded: u8::from(self.synth.soundfont_metadata().is_some()),
-            timebase: self.timebase,
-            rx_fifo_len: self.rx_fifo.len().min(u16::MAX as usize) as u16,
-            _pad: 0,
-        }
-    }
-
-    pub fn debug_summary(&self) -> String {
-        format!(
-            "port=0x{:04X} irq={} mode={:?} std={} sf2={}",
-            self.base_port,
-            self.irq,
-            self.mode,
-            self.synth.midi_mode().label(),
-            self.synth
-                .soundfont_metadata()
-                .map(|m| m.name.as_str())
-                .unwrap_or("(none)")
-        )
+impl Default for Pc98Mpu98ii {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

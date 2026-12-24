@@ -15,33 +15,51 @@
 // MAME (`src/lib/formats/nfd_dsk.cpp`, `dcp_dsk.cpp`, `dip_dsk.cpp`, `pc98_dsk.cpp`).
 
 use crate::types::generate_temp_path_in;
+
 use anyhow::{bail, Context, Result};
+
 use std::fs;
+
 use std::path::{Path, PathBuf};
 
 const D88_HEADER_MIN: usize = 0x2A0; // 32B header + 160 * 4B minimum track table (standard 164 = 0x2B0)
+
 const MAX_TRACKS: usize = 164;
+
 const D88_SEC_HEADER_SIZE: usize = 16;
 
 const NFD_HEADER_COMMON_SIZE: usize = 0x120;
+
 const NFD_R0_SIG: &[u8; 14] = b"T98FDDIMAGE.R0";
+
 const NFD_R1_SIG: &[u8; 14] = b"T98FDDIMAGE.R1";
+
 const NFD_R0_MAX_TRACKS: usize = 163;
+
 const NFD_R0_SECTORS_PER_TRACK: usize = 26;
 
 const DCU_HEADER_SIZE: usize = 0xA2; // 162 bytes
+
 const DIP_HEADER_SIZE: usize = 0x100; // 256 bytes
+
 const FIM_HEADER_SIZE: usize = 0x100; // 256 bytes
 
 const VFD_HEADER_SIZE: usize = 0xC3FC; // 50,172 bytes
+
 const VFD_MAP_OFFSET: usize = 0xDC;
+
 const VFD_MAX_TRACKS: usize = 160;
+
 const VFD_SECTORS_PER_TRACK: usize = 26;
+
 const VFD_ENTRY_SIZE: usize = 12;
 
 const FIX_HEADER_MIN: usize = 0x502; // 256B header + 256 * 4B track table + 0xFFFF sentinel
+
 const FIX_TRACK_DESC_SIZE: usize = 292;
+
 const FIX_SEC_ENTRY_SIZE: usize = 32;
+
 const FIX_CMD_PREFIX: &[u8; 6] = &[0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,40 +87,6 @@ pub enum FddError {
 }
 
 #[derive(Debug, Clone)]
-struct TrackSectorEntry {
-    c: u8,
-    h: u8,
-    r: u8,
-    n: u8,
-    density: u8, // 0x00=MFM, 0x40=FM
-    deleted: u8,
-    status: u8,
-    data_offset: usize,
-    data_size: usize,
-    /// For Virtual98 `.FDD` (`VFD1.00`/`VFD1.01`) fill-byte sectors (`data_offset == 0xFFFFFFFF`).
-    fill_byte: Option<u8>,
-    /// Offset of the 12-byte VFD sector map entry in `self.data` so writes can update or materialize it.
-    vfd_entry_offset: Option<usize>,
-}
-
-#[derive(Debug, Clone)]
-enum ImageFormat {
-    Flat {
-        header_size: usize,
-        cylinders: u8,
-        surfaces: u8,
-        sectors_per_track: u8,
-        sector_size: usize,
-        n: u8,
-    },
-    /// Generic track/sector indexed format used by D88, NFD (R0/R1), VFD (FDD), FIX, sparse/HDB DCU, and HDB raw.
-    IndexedTracks {
-        tracks: Vec<Vec<TrackSectorEntry>>, // len = MAX_TRACKS (164)
-        double_step_2d: bool,
-    },
-}
-
-#[derive(Debug, Clone)]
 pub struct FloppyDiskImage {
     data: Vec<u8>,
     path: Option<PathBuf>,
@@ -110,117 +94,6 @@ pub struct FloppyDiskImage {
     write_protected: bool,
     dirty: bool,
     format: ImageFormat,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RawGeometry {
-    cylinders: u8,
-    sectors_per_track: u8,
-    sector_size: usize,
-    n: u8,
-    media_type: DiskMediaType,
-}
-
-fn match_raw_geometry(body_len: usize) -> Option<RawGeometry> {
-    let (cylinders, sectors_per_track, sector_size, n, media_type) = match body_len {
-        1_261_568 => (77u8, 8u8, 1024usize, 3u8, DiskMediaType::Disk2HD), // 1.25MB 2HD (HDM/IMG/FLP/BIN)
-        1_228_800 => (80, 15, 512, 2, DiskMediaType::Disk2HD),            // 1.2MB 2HD (2HC)
-        1_474_560 => (80, 18, 512, 2, DiskMediaType::Disk2HD),            // 1.44MB 2HD (2HQ)
-        655_360 => (80, 8, 512, 2, DiskMediaType::Disk2DD),               // 640KB 2DD
-        737_280 => (80, 9, 512, 2, DiskMediaType::Disk2DD),               // 720KB 2DD
-        327_680 => (40, 8, 512, 2, DiskMediaType::Disk2D),                // 320KB 2D
-        368_640 => (40, 9, 512, 2, DiskMediaType::Disk2D),                // 360KB 2D
-        _ => return None,
-    };
-    Some(RawGeometry {
-        cylinders,
-        sectors_per_track,
-        sector_size,
-        n,
-        media_type,
-    })
-}
-
-fn media_type_from_pda(pda: u8) -> Option<DiskMediaType> {
-    match pda & 0xF0 {
-        0x10 | 0x70 | 0xF0 => Some(DiskMediaType::Disk2DD),
-        0x50 | 0xD0 => Some(DiskMediaType::Disk2D),
-        0x30 | 0x90 | 0xB0 => Some(DiskMediaType::Disk2HD),
-        _ => None,
-    }
-}
-
-fn infer_media_type_from_tracks(tracks: &[Vec<TrackSectorEntry>]) -> DiskMediaType {
-    let mut max_track = 0usize;
-    let mut max_sec_size = 0usize;
-    let mut max_spt = 0usize;
-    for (tidx, secs) in tracks.iter().enumerate() {
-        if !secs.is_empty() {
-            max_track = tidx;
-            max_spt = max_spt.max(secs.len());
-            for s in secs {
-                max_sec_size = max_sec_size.max(s.data_size);
-            }
-        }
-    }
-    if max_sec_size >= 1024 || max_spt >= 15 {
-        DiskMediaType::Disk2HD
-    } else if max_track < 84 {
-        DiskMediaType::Disk2D
-    } else {
-        DiskMediaType::Disk2DD
-    }
-}
-
-/// Builds a 77-cylinder N88-BASIC 2HD (`.HDB`) track layout starting at `body_offset`:
-/// - Track 0 Head 0: 26 sectors × 128B (FM, density=0x40, N=0)
-/// - Track 0 Head 1 .. Track 76 Head 1: 26 sectors × 256B (MFM, density=0x00, N=1)
-fn build_hdb_tracks(
-    body_offset: usize,
-    data_len: usize,
-    track_map: Option<&[u8]>,
-) -> Option<Vec<Vec<TrackSectorEntry>>> {
-    let mut tracks = vec![Vec::new(); MAX_TRACKS];
-    let mut cursor = body_offset;
-    for (tidx, track) in tracks.iter_mut().enumerate().take(154usize) {
-        if let Some(map) = track_map {
-            if map.get(tidx).copied().unwrap_or(0) == 0 {
-                continue;
-            }
-        }
-        let cyl = (tidx / 2) as u8;
-        let head = (tidx % 2) as u8;
-        let (sec_size, n, density) = if tidx == 0 {
-            (128usize, 0u8, 0x40u8) // FM
-        } else {
-            (256usize, 1u8, 0x00u8) // MFM
-        };
-        let mut secs = Vec::with_capacity(26);
-        for r in 1..=26u8 {
-            if cursor.checked_add(sec_size)? > data_len {
-                return None;
-            }
-            secs.push(TrackSectorEntry {
-                c: cyl,
-                h: head,
-                r,
-                n,
-                density,
-                deleted: 0,
-                status: 0,
-                data_offset: cursor,
-                data_size: sec_size,
-                fill_byte: None,
-                vfd_entry_offset: None,
-            });
-            cursor += sec_size;
-        }
-        *track = secs;
-    }
-    if cursor != data_len {
-        return None;
-    }
-    Some(tracks)
 }
 
 impl FloppyDiskImage {
@@ -262,6 +135,334 @@ impl FloppyDiskImage {
             data.len(),
             path
         );
+    }
+
+    pub fn media_type(&self) -> DiskMediaType {
+        self.media_type
+    }
+
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected
+    }
+
+    pub fn set_write_protected(&mut self, protected: bool) {
+        self.write_protected = protected;
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn seek_check(&self, cyl: u8, ctrl_media: DiskMediaType) -> bool {
+        if !self.media_matches(ctrl_media) {
+            return false;
+        }
+        match &self.format {
+            ImageFormat::Flat { cylinders, .. } => cyl < *cylinders,
+            ImageFormat::IndexedTracks { double_step_2d, .. } => {
+                self.indexed_track_index(cyl, 0, *double_step_2d).is_some()
+            }
+        }
+    }
+
+    pub fn sector_exists(
+        &self,
+        cyl: u8,
+        head: u8,
+        id: SectorId,
+        ctrl_media: DiskMediaType,
+    ) -> bool {
+        if !self.media_matches(ctrl_media) {
+            return false;
+        }
+        match &self.format {
+            ImageFormat::Flat {
+                cylinders,
+                sectors_per_track,
+                n,
+                ..
+            } => cyl < *cylinders && id.r >= 1 && id.r <= *sectors_per_track && id.n == *n,
+            ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d,
+            } => {
+                let Some(tidx) = self.indexed_track_index(cyl, head, *double_step_2d) else {
+                    return false;
+                };
+                tracks[tidx]
+                    .iter()
+                    .any(|s| s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n)
+            }
+        }
+    }
+
+    pub fn read_sector(
+        &self,
+        cyl: u8,
+        head: u8,
+        id: SectorId,
+        mfm: bool,
+        ctrl_media: DiskMediaType,
+        out: &mut [u8],
+    ) -> std::result::Result<usize, FddError> {
+        if !self.media_matches(ctrl_media) {
+            return Err(FddError::MediaMismatch);
+        }
+        match &self.format {
+            ImageFormat::Flat {
+                header_size,
+                cylinders,
+                surfaces,
+                sectors_per_track,
+                sector_size,
+                n,
+            } => {
+                if !mfm || cyl >= *cylinders || head >= *surfaces {
+                    return Err(FddError::SectorNotFound);
+                }
+                if id.r == 0 || id.r > *sectors_per_track || id.n != *n {
+                    return Err(FddError::SectorNotFound);
+                }
+                let lba = (((cyl as usize) * (*surfaces as usize)) + (head as usize))
+                    * (*sectors_per_track as usize)
+                    + (id.r as usize - 1);
+                let off = *header_size + lba * *sector_size;
+                if off + *sector_size > self.data.len() || *sector_size > out.len() {
+                    return Err(FddError::IoError);
+                }
+                out[..*sector_size].copy_from_slice(&self.data[off..off + *sector_size]);
+                Ok(*sector_size)
+            }
+            ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d,
+            } => {
+                let tidx = self
+                    .indexed_track_index(cyl, head, *double_step_2d)
+                    .ok_or(FddError::SectorNotFound)?;
+                let sec = tracks[tidx]
+                    .iter()
+                    .find(|s| {
+                        let sec_is_fm = (s.density & 0x40) != 0;
+                        let density_ok = sec_is_fm != mfm;
+                        s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n && density_ok
+                    })
+                    .ok_or(FddError::SectorNotFound)?;
+                let req_size = 128usize << (id.n.min(7));
+                if req_size > out.len() {
+                    return Err(FddError::IoError);
+                }
+                if let Some(fb) = sec.fill_byte {
+                    out[..req_size].fill(fb);
+                } else {
+                    let copy_len = req_size.min(sec.data_size);
+                    out[..copy_len]
+                        .copy_from_slice(&self.data[sec.data_offset..sec.data_offset + copy_len]);
+                    if copy_len < req_size {
+                        out[copy_len..req_size].fill(0);
+                    }
+                }
+                let _ = (sec.deleted, sec.status);
+                Ok(req_size)
+            }
+        }
+    }
+
+    pub fn write_sector(
+        &mut self,
+        cyl: u8,
+        head: u8,
+        id: SectorId,
+        mfm: bool,
+        ctrl_media: DiskMediaType,
+        src: &[u8],
+    ) -> std::result::Result<(), FddError> {
+        if self.write_protected {
+            return Err(FddError::WriteProtected);
+        }
+        if !self.media_matches(ctrl_media) {
+            return Err(FddError::MediaMismatch);
+        }
+        let media_type = self.media_type;
+        match &mut self.format {
+            ImageFormat::Flat {
+                header_size,
+                cylinders,
+                surfaces,
+                sectors_per_track,
+                sector_size,
+                n,
+            } => {
+                if !mfm || cyl >= *cylinders || head >= *surfaces {
+                    return Err(FddError::SectorNotFound);
+                }
+                if id.r == 0 || id.r > *sectors_per_track || id.n != *n {
+                    return Err(FddError::SectorNotFound);
+                }
+                let lba = (((cyl as usize) * (*surfaces as usize)) + (head as usize))
+                    * (*sectors_per_track as usize)
+                    + (id.r as usize - 1);
+                let off = *header_size + lba * *sector_size;
+                if off + *sector_size > self.data.len() || src.len() < *sector_size {
+                    return Err(FddError::IoError);
+                }
+                self.data[off..off + *sector_size].copy_from_slice(&src[..*sector_size]);
+                self.dirty = true;
+                Ok(())
+            }
+            ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d,
+            } => {
+                let mut tidx = ((cyl as usize) << 1) | ((head as usize) & 1);
+                if *double_step_2d && media_type == DiskMediaType::Disk2D {
+                    if (tidx & 2) != 0 {
+                        return Err(FddError::SectorNotFound);
+                    }
+                    tidx = ((tidx >> 1) & !1) | (tidx & 1);
+                }
+                if tidx >= MAX_TRACKS {
+                    return Err(FddError::SectorNotFound);
+                }
+                let sec = tracks[tidx]
+                    .iter_mut()
+                    .find(|s| {
+                        let sec_is_fm = (s.density & 0x40) != 0;
+                        let density_ok = sec_is_fm != mfm;
+                        s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n && density_ok
+                    })
+                    .ok_or(FddError::SectorNotFound)?;
+                let req_size = 128usize << (id.n.min(7));
+                if sec.fill_byte.is_some() {
+                    let mut buf = vec![0u8; req_size];
+                    let copy_len = req_size.min(src.len());
+                    buf[..copy_len].copy_from_slice(&src[..copy_len]);
+                    let first = buf[0];
+                    if buf.iter().all(|&b| b == first) {
+                        if let Some(eh) = sec.vfd_entry_offset {
+                            self.data[eh + 4] = first;
+                        }
+                        sec.fill_byte = Some(first);
+                    } else {
+                        let new_off = self.data.len();
+                        let new_off_u32 = u32::try_from(new_off).map_err(|_| FddError::IoError)?;
+                        self.data.extend_from_slice(&buf);
+                        if let Some(eh) = sec.vfd_entry_offset {
+                            self.data[eh + 4] = 0xFF;
+                            self.data[eh + 8..eh + 12].copy_from_slice(&new_off_u32.to_le_bytes());
+                        }
+                        sec.data_offset = new_off;
+                        sec.data_size = req_size;
+                        sec.fill_byte = None;
+                    }
+                } else {
+                    let copy_len = req_size.min(sec.data_size).min(src.len());
+                    self.data[sec.data_offset..sec.data_offset + copy_len]
+                        .copy_from_slice(&src[..copy_len]);
+                }
+                self.dirty = true;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn read_id(
+        &self,
+        cyl: u8,
+        head: u8,
+        index: usize,
+        mfm: bool,
+        ctrl_media: DiskMediaType,
+    ) -> std::result::Result<(SectorId, usize), FddError> {
+        if !self.media_matches(ctrl_media) {
+            return Err(FddError::MediaMismatch);
+        }
+        match &self.format {
+            ImageFormat::Flat {
+                cylinders,
+                surfaces,
+                sectors_per_track,
+                n,
+                ..
+            } => {
+                if !mfm || cyl >= *cylinders || head >= *surfaces || *sectors_per_track == 0 {
+                    return Err(FddError::SectorNotFound);
+                }
+                let total = *sectors_per_track as usize;
+                let r = ((index % total) + 1) as u8;
+                Ok((
+                    SectorId {
+                        c: cyl,
+                        h: head,
+                        r,
+                        n: *n,
+                    },
+                    total,
+                ))
+            }
+            ImageFormat::IndexedTracks {
+                tracks,
+                double_step_2d,
+            } => {
+                let tidx = self
+                    .indexed_track_index(cyl, head, *double_step_2d)
+                    .ok_or(FddError::SectorNotFound)?;
+                let matching: Vec<&TrackSectorEntry> = tracks[tidx]
+                    .iter()
+                    .filter(|s| ((s.density & 0x40) != 0) != mfm)
+                    .collect();
+                if matching.is_empty() {
+                    return Err(FddError::SectorNotFound);
+                }
+                let sec = matching[index % matching.len()];
+                Ok((
+                    SectorId {
+                        c: sec.c,
+                        h: sec.h,
+                        r: sec.r,
+                        n: sec.n,
+                    },
+                    matching.len(),
+                ))
+            }
+        }
+    }
+
+    pub fn format_sector(
+        &mut self,
+        cyl: u8,
+        head: u8,
+        id: SectorId,
+        fill_byte: u8,
+        mfm: bool,
+        ctrl_media: DiskMediaType,
+    ) -> std::result::Result<(), FddError> {
+        let size = 128usize << (id.n.min(7));
+        let buf = vec![fill_byte; size];
+        self.write_sector(cyl, head, id, mfm, ctrl_media, &buf)
+    }
+
+    pub fn flush_to_disk(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let tmp = generate_temp_path_in(parent, "fdd");
+        fs::write(&tmp, &self.data)
+            .with_context(|| format!("Failed to write temp FDD image: {}", tmp.display()))?;
+        fs::rename(&tmp, path).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace FDD image: {}", path.display())
+        })?;
+        self.dirty = false;
+        Ok(())
     }
 
     fn try_parse_nfd(data: &[u8], path: Option<PathBuf>) -> Option<Self> {
@@ -1130,26 +1331,6 @@ impl FloppyDiskImage {
         })
     }
 
-    pub fn media_type(&self) -> DiskMediaType {
-        self.media_type
-    }
-
-    pub fn is_write_protected(&self) -> bool {
-        self.write_protected
-    }
-
-    pub fn set_write_protected(&mut self, protected: bool) {
-        self.write_protected = protected;
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
     fn media_matches(&self, ctrl_media: DiskMediaType) -> bool {
         match self.media_type {
             DiskMediaType::Disk2HD => ctrl_media == DiskMediaType::Disk2HD,
@@ -1171,314 +1352,151 @@ impl FloppyDiskImage {
             None
         }
     }
+}
 
-    pub fn seek_check(&self, cyl: u8, ctrl_media: DiskMediaType) -> bool {
-        if !self.media_matches(ctrl_media) {
-            return false;
-        }
-        match &self.format {
-            ImageFormat::Flat { cylinders, .. } => cyl < *cylinders,
-            ImageFormat::IndexedTracks { double_step_2d, .. } => {
-                self.indexed_track_index(cyl, 0, *double_step_2d).is_some()
+#[derive(Debug, Clone)]
+struct TrackSectorEntry {
+    c: u8,
+    h: u8,
+    r: u8,
+    n: u8,
+    density: u8, // 0x00=MFM, 0x40=FM
+    deleted: u8,
+    status: u8,
+    data_offset: usize,
+    data_size: usize,
+    /// For Virtual98 `.FDD` (`VFD1.00`/`VFD1.01`) fill-byte sectors (`data_offset == 0xFFFFFFFF`).
+    fill_byte: Option<u8>,
+    /// Offset of the 12-byte VFD sector map entry in `self.data` so writes can update or materialize it.
+    vfd_entry_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum ImageFormat {
+    Flat {
+        header_size: usize,
+        cylinders: u8,
+        surfaces: u8,
+        sectors_per_track: u8,
+        sector_size: usize,
+        n: u8,
+    },
+    /// Generic track/sector indexed format used by D88, NFD (R0/R1), VFD (FDD), FIX, sparse/HDB DCU, and HDB raw.
+    IndexedTracks {
+        tracks: Vec<Vec<TrackSectorEntry>>, // len = MAX_TRACKS (164)
+        double_step_2d: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawGeometry {
+    cylinders: u8,
+    sectors_per_track: u8,
+    sector_size: usize,
+    n: u8,
+    media_type: DiskMediaType,
+}
+
+fn match_raw_geometry(body_len: usize) -> Option<RawGeometry> {
+    let (cylinders, sectors_per_track, sector_size, n, media_type) = match body_len {
+        1_261_568 => (77u8, 8u8, 1024usize, 3u8, DiskMediaType::Disk2HD), // 1.25MB 2HD (HDM/IMG/FLP/BIN)
+        1_228_800 => (80, 15, 512, 2, DiskMediaType::Disk2HD),            // 1.2MB 2HD (2HC)
+        1_474_560 => (80, 18, 512, 2, DiskMediaType::Disk2HD),            // 1.44MB 2HD (2HQ)
+        655_360 => (80, 8, 512, 2, DiskMediaType::Disk2DD),               // 640KB 2DD
+        737_280 => (80, 9, 512, 2, DiskMediaType::Disk2DD),               // 720KB 2DD
+        327_680 => (40, 8, 512, 2, DiskMediaType::Disk2D),                // 320KB 2D
+        368_640 => (40, 9, 512, 2, DiskMediaType::Disk2D),                // 360KB 2D
+        _ => return None,
+    };
+    Some(RawGeometry {
+        cylinders,
+        sectors_per_track,
+        sector_size,
+        n,
+        media_type,
+    })
+}
+
+fn media_type_from_pda(pda: u8) -> Option<DiskMediaType> {
+    match pda & 0xF0 {
+        0x10 | 0x70 | 0xF0 => Some(DiskMediaType::Disk2DD),
+        0x50 | 0xD0 => Some(DiskMediaType::Disk2D),
+        0x30 | 0x90 | 0xB0 => Some(DiskMediaType::Disk2HD),
+        _ => None,
+    }
+}
+
+fn infer_media_type_from_tracks(tracks: &[Vec<TrackSectorEntry>]) -> DiskMediaType {
+    let mut max_track = 0usize;
+    let mut max_sec_size = 0usize;
+    let mut max_spt = 0usize;
+    for (tidx, secs) in tracks.iter().enumerate() {
+        if !secs.is_empty() {
+            max_track = tidx;
+            max_spt = max_spt.max(secs.len());
+            for s in secs {
+                max_sec_size = max_sec_size.max(s.data_size);
             }
         }
     }
-
-    pub fn sector_exists(
-        &self,
-        cyl: u8,
-        head: u8,
-        id: SectorId,
-        ctrl_media: DiskMediaType,
-    ) -> bool {
-        if !self.media_matches(ctrl_media) {
-            return false;
-        }
-        match &self.format {
-            ImageFormat::Flat {
-                cylinders,
-                sectors_per_track,
-                n,
-                ..
-            } => cyl < *cylinders && id.r >= 1 && id.r <= *sectors_per_track && id.n == *n,
-            ImageFormat::IndexedTracks {
-                tracks,
-                double_step_2d,
-            } => {
-                let Some(tidx) = self.indexed_track_index(cyl, head, *double_step_2d) else {
-                    return false;
-                };
-                tracks[tidx]
-                    .iter()
-                    .any(|s| s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n)
-            }
-        }
+    if max_sec_size >= 1024 || max_spt >= 15 {
+        DiskMediaType::Disk2HD
+    } else if max_track < 84 {
+        DiskMediaType::Disk2D
+    } else {
+        DiskMediaType::Disk2DD
     }
+}
 
-    pub fn read_sector(
-        &self,
-        cyl: u8,
-        head: u8,
-        id: SectorId,
-        mfm: bool,
-        ctrl_media: DiskMediaType,
-        out: &mut [u8],
-    ) -> std::result::Result<usize, FddError> {
-        if !self.media_matches(ctrl_media) {
-            return Err(FddError::MediaMismatch);
-        }
-        match &self.format {
-            ImageFormat::Flat {
-                header_size,
-                cylinders,
-                surfaces,
-                sectors_per_track,
-                sector_size,
-                n,
-            } => {
-                if !mfm || cyl >= *cylinders || head >= *surfaces {
-                    return Err(FddError::SectorNotFound);
-                }
-                if id.r == 0 || id.r > *sectors_per_track || id.n != *n {
-                    return Err(FddError::SectorNotFound);
-                }
-                let lba = (((cyl as usize) * (*surfaces as usize)) + (head as usize))
-                    * (*sectors_per_track as usize)
-                    + (id.r as usize - 1);
-                let off = *header_size + lba * *sector_size;
-                if off + *sector_size > self.data.len() || *sector_size > out.len() {
-                    return Err(FddError::IoError);
-                }
-                out[..*sector_size].copy_from_slice(&self.data[off..off + *sector_size]);
-                Ok(*sector_size)
-            }
-            ImageFormat::IndexedTracks {
-                tracks,
-                double_step_2d,
-            } => {
-                let tidx = self
-                    .indexed_track_index(cyl, head, *double_step_2d)
-                    .ok_or(FddError::SectorNotFound)?;
-                let sec = tracks[tidx]
-                    .iter()
-                    .find(|s| {
-                        let sec_is_fm = (s.density & 0x40) != 0;
-                        let density_ok = sec_is_fm != mfm;
-                        s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n && density_ok
-                    })
-                    .ok_or(FddError::SectorNotFound)?;
-                let req_size = 128usize << (id.n.min(7));
-                if req_size > out.len() {
-                    return Err(FddError::IoError);
-                }
-                if let Some(fb) = sec.fill_byte {
-                    out[..req_size].fill(fb);
-                } else {
-                    let copy_len = req_size.min(sec.data_size);
-                    out[..copy_len]
-                        .copy_from_slice(&self.data[sec.data_offset..sec.data_offset + copy_len]);
-                    if copy_len < req_size {
-                        out[copy_len..req_size].fill(0);
-                    }
-                }
-                let _ = (sec.deleted, sec.status);
-                Ok(req_size)
+/// Builds a 77-cylinder N88-BASIC 2HD (`.HDB`) track layout starting at `body_offset`:
+/// - Track 0 Head 0: 26 sectors × 128B (FM, density=0x40, N=0)
+/// - Track 0 Head 1 .. Track 76 Head 1: 26 sectors × 256B (MFM, density=0x00, N=1)
+fn build_hdb_tracks(
+    body_offset: usize,
+    data_len: usize,
+    track_map: Option<&[u8]>,
+) -> Option<Vec<Vec<TrackSectorEntry>>> {
+    let mut tracks = vec![Vec::new(); MAX_TRACKS];
+    let mut cursor = body_offset;
+    for (tidx, track) in tracks.iter_mut().enumerate().take(154usize) {
+        if let Some(map) = track_map {
+            if map.get(tidx).copied().unwrap_or(0) == 0 {
+                continue;
             }
         }
-    }
-
-    pub fn write_sector(
-        &mut self,
-        cyl: u8,
-        head: u8,
-        id: SectorId,
-        mfm: bool,
-        ctrl_media: DiskMediaType,
-        src: &[u8],
-    ) -> std::result::Result<(), FddError> {
-        if self.write_protected {
-            return Err(FddError::WriteProtected);
-        }
-        if !self.media_matches(ctrl_media) {
-            return Err(FddError::MediaMismatch);
-        }
-        let media_type = self.media_type;
-        match &mut self.format {
-            ImageFormat::Flat {
-                header_size,
-                cylinders,
-                surfaces,
-                sectors_per_track,
-                sector_size,
-                n,
-            } => {
-                if !mfm || cyl >= *cylinders || head >= *surfaces {
-                    return Err(FddError::SectorNotFound);
-                }
-                if id.r == 0 || id.r > *sectors_per_track || id.n != *n {
-                    return Err(FddError::SectorNotFound);
-                }
-                let lba = (((cyl as usize) * (*surfaces as usize)) + (head as usize))
-                    * (*sectors_per_track as usize)
-                    + (id.r as usize - 1);
-                let off = *header_size + lba * *sector_size;
-                if off + *sector_size > self.data.len() || src.len() < *sector_size {
-                    return Err(FddError::IoError);
-                }
-                self.data[off..off + *sector_size].copy_from_slice(&src[..*sector_size]);
-                self.dirty = true;
-                Ok(())
-            }
-            ImageFormat::IndexedTracks {
-                tracks,
-                double_step_2d,
-            } => {
-                let mut tidx = ((cyl as usize) << 1) | ((head as usize) & 1);
-                if *double_step_2d && media_type == DiskMediaType::Disk2D {
-                    if (tidx & 2) != 0 {
-                        return Err(FddError::SectorNotFound);
-                    }
-                    tidx = ((tidx >> 1) & !1) | (tidx & 1);
-                }
-                if tidx >= MAX_TRACKS {
-                    return Err(FddError::SectorNotFound);
-                }
-                let sec = tracks[tidx]
-                    .iter_mut()
-                    .find(|s| {
-                        let sec_is_fm = (s.density & 0x40) != 0;
-                        let density_ok = sec_is_fm != mfm;
-                        s.c == id.c && s.h == id.h && s.r == id.r && s.n == id.n && density_ok
-                    })
-                    .ok_or(FddError::SectorNotFound)?;
-                let req_size = 128usize << (id.n.min(7));
-                if sec.fill_byte.is_some() {
-                    let mut buf = vec![0u8; req_size];
-                    let copy_len = req_size.min(src.len());
-                    buf[..copy_len].copy_from_slice(&src[..copy_len]);
-                    let first = buf[0];
-                    if buf.iter().all(|&b| b == first) {
-                        if let Some(eh) = sec.vfd_entry_offset {
-                            self.data[eh + 4] = first;
-                        }
-                        sec.fill_byte = Some(first);
-                    } else {
-                        let new_off = self.data.len();
-                        let new_off_u32 = u32::try_from(new_off).map_err(|_| FddError::IoError)?;
-                        self.data.extend_from_slice(&buf);
-                        if let Some(eh) = sec.vfd_entry_offset {
-                            self.data[eh + 4] = 0xFF;
-                            self.data[eh + 8..eh + 12].copy_from_slice(&new_off_u32.to_le_bytes());
-                        }
-                        sec.data_offset = new_off;
-                        sec.data_size = req_size;
-                        sec.fill_byte = None;
-                    }
-                } else {
-                    let copy_len = req_size.min(sec.data_size).min(src.len());
-                    self.data[sec.data_offset..sec.data_offset + copy_len]
-                        .copy_from_slice(&src[..copy_len]);
-                }
-                self.dirty = true;
-                Ok(())
-            }
-        }
-    }
-
-    pub fn read_id(
-        &self,
-        cyl: u8,
-        head: u8,
-        index: usize,
-        mfm: bool,
-        ctrl_media: DiskMediaType,
-    ) -> std::result::Result<(SectorId, usize), FddError> {
-        if !self.media_matches(ctrl_media) {
-            return Err(FddError::MediaMismatch);
-        }
-        match &self.format {
-            ImageFormat::Flat {
-                cylinders,
-                surfaces,
-                sectors_per_track,
-                n,
-                ..
-            } => {
-                if !mfm || cyl >= *cylinders || head >= *surfaces || *sectors_per_track == 0 {
-                    return Err(FddError::SectorNotFound);
-                }
-                let total = *sectors_per_track as usize;
-                let r = ((index % total) + 1) as u8;
-                Ok((
-                    SectorId {
-                        c: cyl,
-                        h: head,
-                        r,
-                        n: *n,
-                    },
-                    total,
-                ))
-            }
-            ImageFormat::IndexedTracks {
-                tracks,
-                double_step_2d,
-            } => {
-                let tidx = self
-                    .indexed_track_index(cyl, head, *double_step_2d)
-                    .ok_or(FddError::SectorNotFound)?;
-                let matching: Vec<&TrackSectorEntry> = tracks[tidx]
-                    .iter()
-                    .filter(|s| ((s.density & 0x40) != 0) != mfm)
-                    .collect();
-                if matching.is_empty() {
-                    return Err(FddError::SectorNotFound);
-                }
-                let sec = matching[index % matching.len()];
-                Ok((
-                    SectorId {
-                        c: sec.c,
-                        h: sec.h,
-                        r: sec.r,
-                        n: sec.n,
-                    },
-                    matching.len(),
-                ))
-            }
-        }
-    }
-
-    pub fn format_sector(
-        &mut self,
-        cyl: u8,
-        head: u8,
-        id: SectorId,
-        fill_byte: u8,
-        mfm: bool,
-        ctrl_media: DiskMediaType,
-    ) -> std::result::Result<(), FddError> {
-        let size = 128usize << (id.n.min(7));
-        let buf = vec![fill_byte; size];
-        self.write_sector(cyl, head, id, mfm, ctrl_media, &buf)
-    }
-
-    pub fn flush_to_disk(&mut self) -> Result<()> {
-        if !self.dirty {
-            return Ok(());
-        }
-        let Some(ref path) = self.path else {
-            return Ok(());
+        let cyl = (tidx / 2) as u8;
+        let head = (tidx % 2) as u8;
+        let (sec_size, n, density) = if tidx == 0 {
+            (128usize, 0u8, 0x40u8) // FM
+        } else {
+            (256usize, 1u8, 0x00u8) // MFM
         };
-        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let tmp = generate_temp_path_in(parent, "fdd");
-        fs::write(&tmp, &self.data)
-            .with_context(|| format!("Failed to write temp FDD image: {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed to replace FDD image: {}", path.display())
-        })?;
-        self.dirty = false;
-        Ok(())
+        let mut secs = Vec::with_capacity(26);
+        for r in 1..=26u8 {
+            if cursor.checked_add(sec_size)? > data_len {
+                return None;
+            }
+            secs.push(TrackSectorEntry {
+                c: cyl,
+                h: head,
+                r,
+                n,
+                density,
+                deleted: 0,
+                status: 0,
+                data_offset: cursor,
+                data_size: sec_size,
+                fill_byte: None,
+                vfd_entry_offset: None,
+            });
+            cursor += sec_size;
+        }
+        *track = secs;
     }
+    if cursor != data_len {
+        return None;
+    }
+    Some(tracks)
 }
 
 #[cfg(test)]

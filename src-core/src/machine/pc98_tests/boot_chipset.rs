@@ -2,7 +2,7 @@
 
 use super::make_pc98_machine;
 use crate::{
-    machine::{cpu::REG_CS, Machine, MachineConfig, Pc98Config},
+    machine::{cpu::REG_CS, Machine, MachineConfig, Pc98Config, ResetKind},
     types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE},
 };
 use std::collections::VecDeque;
@@ -151,8 +151,6 @@ fn pc98_p14_bus_mouse_ports_nibbles_and_irq15h() {
 
 #[test]
 fn pc98_p12_soft_and_hard_reset_behavior() {
-    use crate::machine::ResetKind;
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -210,8 +208,6 @@ fn pc98_p13_clock_fixed_bounds_clamp_and_live_update() {
 
 #[test]
 fn pc98_p13_memsw_persistence_and_hard_reset() {
-    use crate::machine::ResetKind;
-
     let custom_memsw = [0x4A, 0x05, 0x04, 0x01, 0x02, 0x00, 0x00, 0x6E];
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];

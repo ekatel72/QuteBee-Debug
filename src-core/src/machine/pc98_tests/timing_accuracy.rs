@@ -2,7 +2,10 @@
 
 use super::make_pc98_machine;
 use crate::{
-    machine::{Machine, MachineConfig, Pc98Config},
+    machine::{
+        modules::disk::hdd::{HddImage, SASI_SPECS},
+        Machine, MachineConfig, Pc98Config, RtcClockSource, RtcDateTime,
+    },
     types::{PC98_BIOS_ROM_SIZE, PC98_ITF_ROM_SIZE},
 };
 
@@ -120,8 +123,6 @@ fn p21_io_wait_out_5fh_and_toggle_on_off() {
 
 #[test]
 fn p21_dmac_bus_hold_cycles_charged_on_sasi_transfer() {
-    use crate::machine::modules::disk::hdd::{HddImage, SASI_SPECS};
-
     let bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     let itf = vec![0x90; PC98_ITF_ROM_SIZE];
     let mut m = make_pc98_machine(bios, itf);
@@ -196,8 +197,6 @@ fn p21_gdc_vsync_hsync_raster_phase_and_frame_rate_sync() {
 
 #[test]
 fn p21_rtc_deterministic_mode_reproducible_across_instances() {
-    use crate::machine::{RtcClockSource, RtcDateTime};
-
     let read_rtc = |m: &mut Machine| -> [u8; 6] {
         // Time Read (0x03) -> Register Shift (0x01) -> shift out 48 bits via port 0x33 bit0
         m.data_bus.write_port_u8(0x20, 0x03);

@@ -689,57 +689,6 @@ pub const PC98_KEY_CATALOG: &[Pc98KeyDef] = &[
     },
 ];
 
-pub fn pc98_key_def(id: &str) -> Option<&'static Pc98KeyDef> {
-    PC98_KEY_CATALOG.iter().find(|d| d.id == id)
-}
-
-pub fn pc98_label_by_scan(scan_code: u8) -> &'static str {
-    PC98_KEY_CATALOG
-        .iter()
-        .find(|d| d.scan_code == scan_code)
-        .map(|d| d.label)
-        .unwrap_or("Unknown")
-}
-
-/// Canonical string name for a host `egui::Key` used in TOML serialization.
-pub fn host_key_name(key: egui::Key) -> &'static str {
-    key.name()
-}
-
-/// Parses a serialized host key name back to `egui::Key` with guaranteed round-trip over `Key::ALL`.
-pub fn parse_host_key(name: &str) -> Option<egui::Key> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    egui::Key::ALL
-        .iter()
-        .copied()
-        .find(|k| k.name().eq_ignore_ascii_case(trimmed))
-        .or_else(|| egui::Key::from_name(trimmed))
-}
-
-/// Canonicalizes a list of host key names (dropping invalid/duplicate entries).
-pub fn normalize_host_key_list(names: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in names {
-        if let Some(key) = parse_host_key(raw) {
-            let canon = host_key_name(key).to_string();
-            if !out.contains(&canon) {
-                out.push(canon);
-            }
-        }
-    }
-    out
-}
-
-/// Standalone `.toml` file container for export/import.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
-struct KeyMapFile {
-    bindings: BTreeMap<String, Vec<String>>,
-}
-
 /// Data-driven host `egui::Key` -> PC-98 make scan code (`0x00..=0x74`) mapping.
 #[derive(Debug, Clone)]
 pub struct KeyMapConfig {
@@ -747,20 +696,6 @@ pub struct KeyMapConfig {
     pub bindings: BTreeMap<String, Vec<String>>,
     /// Fast reverse lookup table rebuilt whenever `bindings` changes.
     reverse: HashMap<egui::Key, u8>,
-}
-
-impl PartialEq for KeyMapConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.bindings == other.bindings
-    }
-}
-
-impl Eq for KeyMapConfig {}
-
-impl Default for KeyMapConfig {
-    fn default() -> Self {
-        Self::default_pc98()
-    }
 }
 
 impl KeyMapConfig {
@@ -1084,6 +1019,71 @@ impl KeyMapConfig {
         cfg.rebuild_lookup();
         Ok(cfg)
     }
+}
+
+impl PartialEq for KeyMapConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.bindings == other.bindings
+    }
+}
+
+impl Eq for KeyMapConfig {}
+
+impl Default for KeyMapConfig {
+    fn default() -> Self {
+        Self::default_pc98()
+    }
+}
+
+/// Standalone `.toml` file container for export/import.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct KeyMapFile {
+    bindings: BTreeMap<String, Vec<String>>,
+}
+
+pub fn pc98_key_def(id: &str) -> Option<&'static Pc98KeyDef> {
+    PC98_KEY_CATALOG.iter().find(|d| d.id == id)
+}
+
+pub fn pc98_label_by_scan(scan_code: u8) -> &'static str {
+    PC98_KEY_CATALOG
+        .iter()
+        .find(|d| d.scan_code == scan_code)
+        .map(|d| d.label)
+        .unwrap_or("Unknown")
+}
+
+/// Canonical string name for a host `egui::Key` used in TOML serialization.
+pub fn host_key_name(key: egui::Key) -> &'static str {
+    key.name()
+}
+
+/// Parses a serialized host key name back to `egui::Key` with guaranteed round-trip over `Key::ALL`.
+pub fn parse_host_key(name: &str) -> Option<egui::Key> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    egui::Key::ALL
+        .iter()
+        .copied()
+        .find(|k| k.name().eq_ignore_ascii_case(trimmed))
+        .or_else(|| egui::Key::from_name(trimmed))
+}
+
+/// Canonicalizes a list of host key names (dropping invalid/duplicate entries).
+pub fn normalize_host_key_list(names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in names {
+        if let Some(key) = parse_host_key(raw) {
+            let canon = host_key_name(key).to_string();
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

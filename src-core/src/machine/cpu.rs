@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 mod cpu_state;
 mod i286_pm;
 mod i286_types;
@@ -13,6 +15,7 @@ mod i286_tests;
 mod v30_tests;
 
 pub use cpu_state::*;
-pub(crate) use i286_types::CpuFault;
 pub use i286_types::CpuModel;
 pub use instruction_set::BYTE_REG_TABLE;
+
+pub(crate) use i286_types::CpuFault;

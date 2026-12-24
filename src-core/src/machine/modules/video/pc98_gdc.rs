@@ -7,9 +7,6 @@
 use crate::machine::snapshot::{EgcSnapshot, GdcSnapshot, GdcUnitSnapshot, GrcgSnapshot};
 use std::collections::VecDeque;
 
-const GDC_FIFO_MAX: usize = 16;
-const GDC_PARA_LEN: usize = 64;
-
 pub const GDC_SYNC: usize = 0; // 8 bytes
 pub const GDC_ZOOM: usize = 8; // 1 byte
 pub const GDC_CSRFORM: usize = 9; // 3 bytes
@@ -23,6 +20,9 @@ pub const GDC_MASK: usize = 54; // 2 bytes
 pub const GDC_CSRR: usize = 56; // 5 bytes
 pub const GDC_WRITE: usize = 61; // 1 byte
 pub const GDC_CODE: usize = 62; // 2 bytes
+
+const GDC_FIFO_MAX: usize = 16;
+const GDC_PARA_LEN: usize = 64;
 
 const DEFSYNC_M24: [u8; 8] = [0x10, 0x4E, 0x07, 0x25, 0x07, 0x07, 0x90, 0x65];
 const DEFSYNC_S24: [u8; 8] = [0x06, 0x26, 0x03, 0x11, 0x83, 0x07, 0x90, 0x65];
@@ -153,12 +153,6 @@ pub struct GdcUnit {
     sync_dirty: bool,
 }
 
-impl Default for GdcUnit {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GdcUnit {
     pub fn new() -> Self {
         Self {
@@ -223,26 +217,6 @@ impl GdcUnit {
         }
     }
 
-    #[inline]
-    fn estimate_draw_busy_cycles(op: &SlaveDrawOp, cpu_freq: u64) -> u64 {
-        let gdc_clocks: u64 = match *op {
-            SlaveDrawOp::VectE { vect, .. } | SlaveDrawOp::TextE { vect, .. } => {
-                let dc = u16::from_le_bytes([vect[1], vect[2]]) & 0x3FFF;
-                ((dc as u64) + 1).saturating_mul(4).clamp(16, 4096)
-            }
-            SlaveDrawOp::WDat { dc, .. } => {
-                let count = (dc & 0x3FFF) as u64;
-                (count + 1).saturating_mul(2).clamp(8, 2048)
-            }
-        };
-        if cpu_freq == 0 {
-            return gdc_clocks;
-        }
-        ((gdc_clocks as f64) * (cpu_freq as f64 / GDC_SLAVE_DRAW_CLK))
-            .ceil()
-            .max(1.0) as u64
-    }
-
     pub fn write_cmd(&mut self, value: u8) {
         if self.fifo.len() < GDC_FIFO_MAX {
             self.fifo.push_back(0x0100 | value as u16);
@@ -276,39 +250,6 @@ impl GdcUnit {
         on_draw: &mut impl FnMut(SlaveDrawOp),
     ) -> u8 {
         self.read_status_with(vsync, hsync, true, cpu_cycles, cpu_freq, on_draw)
-    }
-
-    fn read_status_with(
-        &mut self,
-        vsync: bool,
-        hsync: bool,
-        is_slave: bool,
-        cpu_cycles: u64,
-        cpu_freq: u64,
-        on_draw: &mut impl FnMut(SlaveDrawOp),
-    ) -> u8 {
-        let mut status = 0x80u8;
-        if hsync {
-            status |= 0x40;
-        }
-        if vsync {
-            status |= 0x20;
-        }
-        if is_slave && cpu_cycles < self.drawing_until_cycle {
-            status |= 0x08; // DRAWING in progress
-        }
-        if self.snd > 0 {
-            status |= 0x01;
-        }
-        if self.fifo.len() >= GDC_FIFO_MAX {
-            status |= 0x02;
-        }
-        if self.fifo.is_empty() {
-            status |= 0x04;
-        } else {
-            self.process_fifo_with(is_slave, cpu_cycles, cpu_freq, on_draw);
-        }
-        status
     }
 
     pub fn take_sync_dirty(&mut self) -> bool {
@@ -477,29 +418,6 @@ impl GdcUnit {
         }
     }
 
-    fn decode_cmd(cmd: u8) -> (usize, u8, u8) {
-        match cmd {
-            0x0E | 0x0F => (GDC_SYNC, 8, 0),
-            0x46 => (GDC_ZOOM, 1, 0),
-            0x47 => (GDC_PITCH, 1, 0),
-            0x49 => (GDC_CSRW, 3, 0),
-            0x4A => (GDC_MASK, 2, 0),
-            0x4B => (GDC_CSRFORM, 3, 0),
-            0x4C => (GDC_VECTW, 11, 0),
-            0x70..=0x77 => {
-                let off = (cmd - 0x70) as usize;
-                (GDC_SCROLL + off, (16 - off) as u8, 0)
-            }
-            0x78..=0x7F => {
-                let off = (cmd - 0x78) as usize;
-                (GDC_TEXTW + off, (8 - off) as u8, 0)
-            }
-            0xC0 => (GDC_LPEN, 0, 3),
-            0xE0 => (GDC_CSRR, 0, 5),
-            _ => (0, 0, 0),
-        }
-    }
-
     #[inline]
     pub fn pitch(&self) -> usize {
         (self.para[GDC_PITCH] & 0xFE) as usize
@@ -575,6 +493,88 @@ impl GdcUnit {
             self.csrw_u32(),
         )
     }
+
+    #[inline]
+    fn estimate_draw_busy_cycles(op: &SlaveDrawOp, cpu_freq: u64) -> u64 {
+        let gdc_clocks: u64 = match *op {
+            SlaveDrawOp::VectE { vect, .. } | SlaveDrawOp::TextE { vect, .. } => {
+                let dc = u16::from_le_bytes([vect[1], vect[2]]) & 0x3FFF;
+                ((dc as u64) + 1).saturating_mul(4).clamp(16, 4096)
+            }
+            SlaveDrawOp::WDat { dc, .. } => {
+                let count = (dc & 0x3FFF) as u64;
+                (count + 1).saturating_mul(2).clamp(8, 2048)
+            }
+        };
+        if cpu_freq == 0 {
+            return gdc_clocks;
+        }
+        ((gdc_clocks as f64) * (cpu_freq as f64 / GDC_SLAVE_DRAW_CLK))
+            .ceil()
+            .max(1.0) as u64
+    }
+
+    fn read_status_with(
+        &mut self,
+        vsync: bool,
+        hsync: bool,
+        is_slave: bool,
+        cpu_cycles: u64,
+        cpu_freq: u64,
+        on_draw: &mut impl FnMut(SlaveDrawOp),
+    ) -> u8 {
+        let mut status = 0x80u8;
+        if hsync {
+            status |= 0x40;
+        }
+        if vsync {
+            status |= 0x20;
+        }
+        if is_slave && cpu_cycles < self.drawing_until_cycle {
+            status |= 0x08; // DRAWING in progress
+        }
+        if self.snd > 0 {
+            status |= 0x01;
+        }
+        if self.fifo.len() >= GDC_FIFO_MAX {
+            status |= 0x02;
+        }
+        if self.fifo.is_empty() {
+            status |= 0x04;
+        } else {
+            self.process_fifo_with(is_slave, cpu_cycles, cpu_freq, on_draw);
+        }
+        status
+    }
+
+    fn decode_cmd(cmd: u8) -> (usize, u8, u8) {
+        match cmd {
+            0x0E | 0x0F => (GDC_SYNC, 8, 0),
+            0x46 => (GDC_ZOOM, 1, 0),
+            0x47 => (GDC_PITCH, 1, 0),
+            0x49 => (GDC_CSRW, 3, 0),
+            0x4A => (GDC_MASK, 2, 0),
+            0x4B => (GDC_CSRFORM, 3, 0),
+            0x4C => (GDC_VECTW, 11, 0),
+            0x70..=0x77 => {
+                let off = (cmd - 0x70) as usize;
+                (GDC_SCROLL + off, (16 - off) as u8, 0)
+            }
+            0x78..=0x7F => {
+                let off = (cmd - 0x78) as usize;
+                (GDC_TEXTW + off, (8 - off) as u8, 0)
+            }
+            0xC0 => (GDC_LPEN, 0, 3),
+            0xE0 => (GDC_CSRR, 0, 5),
+            _ => (0, 0, 0),
+        }
+    }
+}
+
+impl Default for GdcUnit {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -582,12 +582,6 @@ pub struct Pc98Palette {
     pub pal_index: u8,
     pub degpal: [u8; 4],
     pub anapal_grb: [[u8; 3]; 16], // [index][0=G, 1=R, 2=B] (0..=15)
-}
-
-impl Default for Pc98Palette {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Palette {
@@ -685,6 +679,12 @@ impl Pc98Palette {
     }
 }
 
+impl Default for Pc98Palette {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GdcWriteEffect {
     pub analog_16color: Option<bool>,
@@ -712,12 +712,6 @@ pub struct Pc98Gdc {
     frame_cycle_frac: f64,
     vsync_irq_armed: bool,
     pub vsync_count: u32,
-}
-
-impl Default for Pc98Gdc {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98Gdc {
@@ -1113,6 +1107,12 @@ impl Pc98Gdc {
             pal_nonzero,
             self.palette.degpal,
         )
+    }
+}
+
+impl Default for Pc98Gdc {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

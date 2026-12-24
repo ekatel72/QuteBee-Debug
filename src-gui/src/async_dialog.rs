@@ -71,20 +71,6 @@ impl<T> PendingFileDialog<T> {
         self.start_future(ctx, tag, Box::pin(dialog.save_file()));
     }
 
-    fn start_future(&mut self, ctx: &egui::Context, tag: T, mut fut: DialogFuture) {
-        let waker = Waker::from(Arc::new(RepaintWaker(ctx.clone())));
-        let mut cx = Context::from_waker(&waker);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(handle) => {
-                self.ready = Some((tag, handle.map(|h| h.path().to_path_buf())));
-                ctx.request_repaint();
-            }
-            Poll::Pending => {
-                self.active = Some((tag, fut));
-            }
-        }
-    }
-
     /// Polls the active dialog; returns `Some((tag, picked_path))` when the dialog completes
     /// (with `None` path if the user cancelled).
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<(T, Option<PathBuf>)> {
@@ -99,6 +85,20 @@ impl<T> PendingFileDialog<T> {
             Poll::Pending => {
                 self.active = Some((tag, fut));
                 None
+            }
+        }
+    }
+
+    fn start_future(&mut self, ctx: &egui::Context, tag: T, mut fut: DialogFuture) {
+        let waker = Waker::from(Arc::new(RepaintWaker(ctx.clone())));
+        let mut cx = Context::from_waker(&waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(handle) => {
+                self.ready = Some((tag, handle.map(|h| h.path().to_path_buf())));
+                ctx.request_repaint();
+            }
+            Poll::Pending => {
+                self.active = Some((tag, fut));
             }
         }
     }

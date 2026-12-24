@@ -3,25 +3,9 @@
 use crate::machine::Timing;
 use crate::types::{PC98_CLOCK_MAX_MHZ, PC98_CLOCK_MIN_MHZ, PC98_DEFAULT_SPEED};
 
-/// Clamps `clock_mhz` into the fixed safe emulator range `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
-pub fn clamp_clock_mhz(clock_mhz: f64) -> f64 {
-    let base = if clock_mhz.is_finite() {
-        clock_mhz
-    } else {
-        PC98_DEFAULT_SPEED
-    };
-    base.clamp(PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ)
-}
-
 pub struct SpeedControl {
     max_cycles_per_sec: u64,
     clock_mhz: f64,
-}
-
-impl Default for SpeedControl {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl SpeedControl {
@@ -63,6 +47,22 @@ impl SpeedControl {
     pub fn clock_mhz(&self) -> f64 {
         self.clock_mhz
     }
+}
+
+impl Default for SpeedControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clamps `clock_mhz` into the fixed safe emulator range `[PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ]`.
+pub fn clamp_clock_mhz(clock_mhz: f64) -> f64 {
+    let base = if clock_mhz.is_finite() {
+        clock_mhz
+    } else {
+        PC98_DEFAULT_SPEED
+    };
+    base.clamp(PC98_CLOCK_MIN_MHZ, PC98_CLOCK_MAX_MHZ)
 }
 
 #[cfg(test)]

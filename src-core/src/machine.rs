@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+pub mod modules;
+pub mod observer;
+pub mod snapshot;
+
 mod cbus;
 mod chipset;
 mod cpu;
@@ -6,13 +12,11 @@ mod debug_probe;
 mod machine_definition;
 mod machine_impl;
 mod memory_map;
-pub mod modules;
-pub mod observer;
+mod ports;
+mod timing;
+
 #[cfg(test)]
 mod pc98_tests;
-mod ports;
-pub mod snapshot;
-mod timing;
 
 pub use cbus::{CbusAction, CbusDevice, CbusDeviceKind, CbusIoCtx, CbusSlotId, CbusSlotInfo};
 pub use chipset::pc98_sys::PC98_DEFAULT_DIPSW;

@@ -13,146 +13,6 @@ use crate::{
 };
 
 impl DataBus {
-    /// Bus-hold CPU cycles per DMA byte transferred (~0.8us = 4-5 DMAC clocks, min 4 cycles).
-    #[inline]
-    fn dma_cycles_per_byte(&self) -> u64 {
-        if !self.io_wait_enabled {
-            return 0;
-        }
-        self.wait_cycles_for_ns(800, 4)
-    }
-
-    fn read_dma_u8(&mut self, addr24: u32) -> u8 {
-        match self.mem_map.read_phys(addr24) {
-            Ok((value, is_vram)) => {
-                if is_vram {
-                    let addr = addr24 & 0x0F_FFFF;
-                    if (0xA4000..0xA5000).contains(&addr) {
-                        return self.pc98_video.read_cg_window(addr24);
-                    }
-                    return self.pc98_video.read_gram_u8(addr24);
-                }
-                value
-            }
-            Err(_) => 0xFF,
-        }
-    }
-
-    fn write_dma_u8(&mut self, addr24: u32, value: u8) {
-        if let Ok(true) = self.mem_map.write_phys(addr24, value) {
-            let addr = addr24 & 0x0F_FFFF;
-            if (0xA4000..0xA5000).contains(&addr) {
-                self.pc98_video.write_cg_window(addr24, value);
-            } else {
-                self.pc98_video.write_gram_u8(addr24, value);
-            }
-        }
-    }
-
-    pub(super) fn sync_pc98_fdc_dreq_and_irq(&mut self) {
-        let ch = self.pc98_fdc.active_dma_channel();
-        let other = if ch == 2 { 3 } else { 2 };
-        self.i8237.set_dreq(other, false);
-        self.i8237.set_dreq(ch, self.pc98_fdc.dma_ready());
-
-        if self.pc98_fdc.take_irq_schedule().is_some() {
-            if let Some(id) = self.pc98_fdc_timer_id {
-                self.timing.schedule_after(id, PC98_FDC_INT_DELAY_CYCLES);
-            }
-        }
-    }
-
-    pub(super) fn pump_pc98_fdc_dma(&mut self) {
-        self.sync_pc98_fdc_dreq_and_irq();
-        let ch = self.pc98_fdc.active_dma_channel();
-        let mut transferred = 0usize;
-        while self.pc98_fdc.dma_ready() && self.i8237.can_transfer(ch) && transferred < 0x1_0000 {
-            let mode = self.i8237.channel_mode(ch) & 0x0C;
-            let (addr, is_tc) = self.i8237.next_address(ch);
-            if is_tc {
-                self.pc98_fdc.set_tc();
-            }
-            let (byte_val, dir) = match mode {
-                0x00 => (self.pc98_fdc.dma_read_byte(), DmaDirection::Verify),
-                0x04 => {
-                    let byte = self.pc98_fdc.dma_read_byte();
-                    self.write_dma_u8(addr, byte);
-                    (byte, DmaDirection::WriteToMemory)
-                }
-                _ => {
-                    let byte = self.read_dma_u8(addr);
-                    self.pc98_fdc.dma_write_byte(byte);
-                    (byte, DmaDirection::ReadFromMemory)
-                }
-            };
-            if (self.observe_mask & OBS_DMA) != 0 {
-                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
-                    ch,
-                    phys_addr24: addr & 0xFF_FFFF,
-                    byte_val,
-                    dir,
-                    is_tc,
-                }));
-            }
-            transferred += 1;
-        }
-        if transferred > 0 {
-            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
-            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
-        }
-        self.sync_pc98_fdc_dreq_and_irq();
-    }
-
-    pub(super) fn sync_pc98_sasi_dreq_and_irq(&mut self) {
-        self.i8237
-            .set_dreq(SASI_DMACH, self.cbus.sasi().dma_ready());
-        if self.cbus.sasi_mut().take_irq_schedule() {
-            if let Some(id) = self.pc98_sasi_timer_id {
-                self.timing.schedule_after(id, PC98_SASI_INT_DELAY_CYCLES);
-            }
-        }
-    }
-
-    pub(super) fn pump_pc98_sasi_dma(&mut self) {
-        self.sync_pc98_sasi_dreq_and_irq();
-        let mut transferred = 0usize;
-        while self.cbus.sasi().dma_ready()
-            && self.i8237.can_transfer(SASI_DMACH)
-            && transferred < 0x1_0000
-        {
-            let mode = self.i8237.channel_mode(SASI_DMACH) & 0x0C;
-            let (addr, is_tc) = self.i8237.next_address(SASI_DMACH);
-            let (byte_val, dir) = match mode {
-                0x00 => (self.cbus.sasi_mut().dma_read_byte(), DmaDirection::Verify),
-                0x04 => {
-                    let byte = self.cbus.sasi_mut().dma_read_byte();
-                    self.write_dma_u8(addr, byte);
-                    (byte, DmaDirection::WriteToMemory)
-                }
-                _ => {
-                    let byte = self.read_dma_u8(addr);
-                    self.cbus.sasi_mut().dma_write_byte(byte);
-                    (byte, DmaDirection::ReadFromMemory)
-                }
-            };
-            if (self.observe_mask & OBS_DMA) != 0 {
-                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
-                    ch: SASI_DMACH,
-                    phys_addr24: addr & 0xFF_FFFF,
-                    byte_val,
-                    dir,
-                    is_tc,
-                }));
-            }
-            transferred += 1;
-        }
-        if transferred > 0 {
-            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
-            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
-        }
-        self.sync_pc98_sasi_dreq_and_irq();
-    }
-
     /// Executes SASI `INT 1Bh` BIOS call trapped from `DEFAULT_SASI_BIOS_ROM` (`0x07EF`).
     /// Stack layout at `SS:BP` matches PC-98 BIOS `INT 1Bh` (`bios_ux.rom` 0xFF282 / NP2 `B1BREG`).
     pub fn exec_pc98_sasi_bios(&mut self, ss: u16, bp: u16) {
@@ -343,5 +203,145 @@ impl DataBus {
             flags_lo &= !0x01;
         }
         self.write8(stack_addr(0x16), flags_lo);
+    }
+
+    pub(super) fn sync_pc98_fdc_dreq_and_irq(&mut self) {
+        let ch = self.pc98_fdc.active_dma_channel();
+        let other = if ch == 2 { 3 } else { 2 };
+        self.i8237.set_dreq(other, false);
+        self.i8237.set_dreq(ch, self.pc98_fdc.dma_ready());
+
+        if self.pc98_fdc.take_irq_schedule().is_some() {
+            if let Some(id) = self.pc98_fdc_timer_id {
+                self.timing.schedule_after(id, PC98_FDC_INT_DELAY_CYCLES);
+            }
+        }
+    }
+
+    pub(super) fn pump_pc98_fdc_dma(&mut self) {
+        self.sync_pc98_fdc_dreq_and_irq();
+        let ch = self.pc98_fdc.active_dma_channel();
+        let mut transferred = 0usize;
+        while self.pc98_fdc.dma_ready() && self.i8237.can_transfer(ch) && transferred < 0x1_0000 {
+            let mode = self.i8237.channel_mode(ch) & 0x0C;
+            let (addr, is_tc) = self.i8237.next_address(ch);
+            if is_tc {
+                self.pc98_fdc.set_tc();
+            }
+            let (byte_val, dir) = match mode {
+                0x00 => (self.pc98_fdc.dma_read_byte(), DmaDirection::Verify),
+                0x04 => {
+                    let byte = self.pc98_fdc.dma_read_byte();
+                    self.write_dma_u8(addr, byte);
+                    (byte, DmaDirection::WriteToMemory)
+                }
+                _ => {
+                    let byte = self.read_dma_u8(addr);
+                    self.pc98_fdc.dma_write_byte(byte);
+                    (byte, DmaDirection::ReadFromMemory)
+                }
+            };
+            if (self.observe_mask & OBS_DMA) != 0 {
+                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
+                    ch,
+                    phys_addr24: addr & 0xFF_FFFF,
+                    byte_val,
+                    dir,
+                    is_tc,
+                }));
+            }
+            transferred += 1;
+        }
+        if transferred > 0 {
+            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
+            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
+        }
+        self.sync_pc98_fdc_dreq_and_irq();
+    }
+
+    pub(super) fn sync_pc98_sasi_dreq_and_irq(&mut self) {
+        self.i8237
+            .set_dreq(SASI_DMACH, self.cbus.sasi().dma_ready());
+        if self.cbus.sasi_mut().take_irq_schedule() {
+            if let Some(id) = self.pc98_sasi_timer_id {
+                self.timing.schedule_after(id, PC98_SASI_INT_DELAY_CYCLES);
+            }
+        }
+    }
+
+    pub(super) fn pump_pc98_sasi_dma(&mut self) {
+        self.sync_pc98_sasi_dreq_and_irq();
+        let mut transferred = 0usize;
+        while self.cbus.sasi().dma_ready()
+            && self.i8237.can_transfer(SASI_DMACH)
+            && transferred < 0x1_0000
+        {
+            let mode = self.i8237.channel_mode(SASI_DMACH) & 0x0C;
+            let (addr, is_tc) = self.i8237.next_address(SASI_DMACH);
+            let (byte_val, dir) = match mode {
+                0x00 => (self.cbus.sasi_mut().dma_read_byte(), DmaDirection::Verify),
+                0x04 => {
+                    let byte = self.cbus.sasi_mut().dma_read_byte();
+                    self.write_dma_u8(addr, byte);
+                    (byte, DmaDirection::WriteToMemory)
+                }
+                _ => {
+                    let byte = self.read_dma_u8(addr);
+                    self.cbus.sasi_mut().dma_write_byte(byte);
+                    (byte, DmaDirection::ReadFromMemory)
+                }
+            };
+            if (self.observe_mask & OBS_DMA) != 0 {
+                self.observed_events.push(BusEvent::Dma(DmaTransferEvent {
+                    ch: SASI_DMACH,
+                    phys_addr24: addr & 0xFF_FFFF,
+                    byte_val,
+                    dir,
+                    is_tc,
+                }));
+            }
+            transferred += 1;
+        }
+        if transferred > 0 {
+            let hold = (transferred as u64).saturating_mul(self.dma_cycles_per_byte());
+            self.pending_bus_cycles = self.pending_bus_cycles.saturating_add(hold);
+        }
+        self.sync_pc98_sasi_dreq_and_irq();
+    }
+
+    /// Bus-hold CPU cycles per DMA byte transferred (~0.8us = 4-5 DMAC clocks, min 4 cycles).
+    #[inline]
+    fn dma_cycles_per_byte(&self) -> u64 {
+        if !self.io_wait_enabled {
+            return 0;
+        }
+        self.wait_cycles_for_ns(800, 4)
+    }
+
+    fn read_dma_u8(&mut self, addr24: u32) -> u8 {
+        match self.mem_map.read_phys(addr24) {
+            Ok((value, is_vram)) => {
+                if is_vram {
+                    let addr = addr24 & 0x0F_FFFF;
+                    if (0xA4000..0xA5000).contains(&addr) {
+                        return self.pc98_video.read_cg_window(addr24);
+                    }
+                    return self.pc98_video.read_gram_u8(addr24);
+                }
+                value
+            }
+            Err(_) => 0xFF,
+        }
+    }
+
+    fn write_dma_u8(&mut self, addr24: u32, value: u8) {
+        if let Ok(true) = self.mem_map.write_phys(addr24, value) {
+            let addr = addr24 & 0x0F_FFFF;
+            if (0xA4000..0xA5000).contains(&addr) {
+                self.pc98_video.write_cg_window(addr24, value);
+            } else {
+                self.pc98_video.write_gram_u8(addr24, value);
+            }
+        }
     }
 }

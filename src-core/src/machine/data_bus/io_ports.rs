@@ -16,25 +16,6 @@ use crate::machine::{
 };
 
 impl DataBus {
-    #[inline]
-    fn classify_io_target(callee: Option<PortsCalleeId>) -> IoTarget {
-        match callee {
-            Some(PortsCalleeId::Pc98CbusRead(slot)) | Some(PortsCalleeId::Pc98CbusWrite(slot)) => {
-                IoTarget::Cbus(slot.0)
-            }
-            Some(_) => IoTarget::Onboard,
-            None => IoTarget::Unmapped,
-        }
-    }
-
-    #[inline]
-    fn cbus_io_ctx(&self) -> CbusIoCtx {
-        CbusIoCtx {
-            cpu_cycles: self.timing.cycles(),
-            cpu_freq: self.timing.freq(),
-        }
-    }
-
     pub fn read_port_u8(&mut self, portnum: u16) -> u8 {
         let callee = self.ports.callee_id_r8(portnum);
         self.pending_bus_cycles = self
@@ -51,85 +32,6 @@ impl DataBus {
             }));
         }
         val
-    }
-
-    fn read_port_u8_inner(&mut self, portnum: u16) -> u8 {
-        if let Some(id) = self.ports.callee_id_r8(portnum) {
-            match id {
-                PortsCalleeId::Pc98PicRead => return self.pic_pc98.read(portnum),
-                PortsCalleeId::Pc98PitRead => {
-                    return self.pit8253.read(portnum, self.timing.cycles());
-                }
-                PortsCalleeId::Pc98DmacReadPort => return self.i8237.read_port(portnum),
-                PortsCalleeId::Pc98DmacReadPage => return self.i8237.read_page(portnum),
-                PortsCalleeId::Pc98SysPortRead => {
-                    return self.sysport_pc98.read_port(
-                        portnum,
-                        &self.pc98_sys.dipsw.sw,
-                        self.upd4990.cdat(),
-                        self.pc98_sys.stubs.rs232c_stat(),
-                    );
-                }
-                PortsCalleeId::Pc98PrinterRead => {
-                    return self
-                        .printer_pc98
-                        .read_port(portnum, &self.pc98_sys.dipsw.sw);
-                }
-                PortsCalleeId::Pc98CpuCtrlRead => {
-                    return self
-                        .pc98_sys
-                        .cpu_ctrl
-                        .read(portnum, self.pc98_sys.nmi.enabled);
-                }
-                PortsCalleeId::Pc98DipSwRead => return self.pc98_sys.dipsw.read(portnum),
-                PortsCalleeId::Pc98NecIoRead => return self.pc98_sys.necio.read(portnum),
-                PortsCalleeId::Pc98ArticRead => {
-                    return self.pc98_sys.artic.read(
-                        portnum,
-                        self.timing.cycles(),
-                        self.timing.freq(),
-                    );
-                }
-                PortsCalleeId::Pc98GdcRead => {
-                    return self.pc98_video.read_gdc_port(
-                        portnum,
-                        self.timing.cycles(),
-                        self.timing.freq(),
-                    );
-                }
-                PortsCalleeId::Pc98GrcgRead => return self.pc98_video.read_grcg_port(portnum),
-                PortsCalleeId::Pc98CgRomRead => return self.pc98_video.read_cgrom_port(portnum),
-                PortsCalleeId::Pc98KbdRead => {
-                    let (val, clear_irq1) = self.pc98_kbd.read_port(portnum);
-                    if clear_irq1 {
-                        self.pic_pc98.clear_irq(1);
-                    }
-                    return val;
-                }
-                PortsCalleeId::Pc98MouseRead => {
-                    return self.pc98_mouse.read_port(
-                        portnum,
-                        self.timing.cycles(),
-                        self.timing.freq(),
-                        &self.pc98_sys.dipsw.sw,
-                    );
-                }
-                PortsCalleeId::Pc98Rs232cStubRead => {
-                    return self.pc98_sys.stubs.read_rs232c(portnum);
-                }
-                PortsCalleeId::Pc98FdcRead => {
-                    return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
-                }
-                PortsCalleeId::Pc98CbusRead(slot) => {
-                    let ctx = self.cbus_io_ctx();
-                    let (val, action) = self.cbus.read_io8(slot, portnum, ctx);
-                    self.apply_cbus_action(slot, action);
-                    return val;
-                }
-                _ => {}
-            }
-        }
-        0xFF
     }
 
     pub fn read_port_u16(&mut self, portnum: u16) -> u16 {
@@ -365,50 +267,6 @@ impl DataBus {
         cycles.max(min_cycles)
     }
 
-    /// Computes I/O wait cycles for an 8-bit or native 16-bit port access.
-    #[inline]
-    fn io_wait_cycles(&self, portnum: u16, is_write: bool, callee: Option<PortsCalleeId>) -> u64 {
-        if !self.io_wait_enabled {
-            return 0;
-        }
-        // PC-9801 dedicated ~0.6us hardware wait port (`OUT 5Fh, AL`)
-        if is_write && portnum == 0x005F {
-            return self.wait_cycles_for_ns(600, 1);
-        }
-        match callee {
-            // C-Bus expansion slot (~0.6us external bus cycle, minimum 4 cycles)
-            Some(PortsCalleeId::Pc98CbusRead(_)) | Some(PortsCalleeId::Pc98CbusWrite(_)) => {
-                self.wait_cycles_for_ns(600, 4)
-            }
-            // Fast CPU/A20/ITF/memory-bank control ports
-            Some(PortsCalleeId::Pc98CpuCtrlRead)
-            | Some(PortsCalleeId::Pc98CpuCtrlWrite)
-            | Some(PortsCalleeId::Pc98NecIoRead)
-            | Some(PortsCalleeId::Pc98NecIoWrite) => self.wait_cycles_for_ns(200, 1),
-            // Onboard peripheral chips and unmapped I/O port probes
-            Some(_) | None => self.wait_cycles_for_ns(400, 2),
-        }
-    }
-
-    fn apply_pc98_sound86_timer(&mut self, timer_id: Option<u32>, upd: TimerUpdate) {
-        let Some(id) = timer_id else {
-            return;
-        };
-        match upd {
-            TimerUpdate::None => {}
-            TimerUpdate::Start(cycles) => {
-                self.timing.update_interval(id, cycles.max(1));
-                self.timing.enable_timer(id);
-            }
-            TimerUpdate::SetInterval(cycles) => {
-                self.timing.update_interval(id, cycles.max(1));
-            }
-            TimerUpdate::Stop => {
-                self.timing.disable_timer(id);
-            }
-        }
-    }
-
     pub(super) fn apply_pc98_sound86_action(&mut self, action: Sound86Action) {
         self.apply_pc98_sound86_timer(self.pc98_opna_timer_a_id, action.timer_a);
         self.apply_pc98_sound86_timer(self.pc98_opna_timer_b_id, action.timer_b);
@@ -464,6 +322,148 @@ impl DataBus {
             1 => 0.33,
             2 => 0.67,
             _ => 1.0,
+        }
+    }
+
+    #[inline]
+    fn classify_io_target(callee: Option<PortsCalleeId>) -> IoTarget {
+        match callee {
+            Some(PortsCalleeId::Pc98CbusRead(slot)) | Some(PortsCalleeId::Pc98CbusWrite(slot)) => {
+                IoTarget::Cbus(slot.0)
+            }
+            Some(_) => IoTarget::Onboard,
+            None => IoTarget::Unmapped,
+        }
+    }
+
+    #[inline]
+    fn cbus_io_ctx(&self) -> CbusIoCtx {
+        CbusIoCtx {
+            cpu_cycles: self.timing.cycles(),
+            cpu_freq: self.timing.freq(),
+        }
+    }
+
+    fn read_port_u8_inner(&mut self, portnum: u16) -> u8 {
+        if let Some(id) = self.ports.callee_id_r8(portnum) {
+            match id {
+                PortsCalleeId::Pc98PicRead => return self.pic_pc98.read(portnum),
+                PortsCalleeId::Pc98PitRead => {
+                    return self.pit8253.read(portnum, self.timing.cycles());
+                }
+                PortsCalleeId::Pc98DmacReadPort => return self.i8237.read_port(portnum),
+                PortsCalleeId::Pc98DmacReadPage => return self.i8237.read_page(portnum),
+                PortsCalleeId::Pc98SysPortRead => {
+                    return self.sysport_pc98.read_port(
+                        portnum,
+                        &self.pc98_sys.dipsw.sw,
+                        self.upd4990.cdat(),
+                        self.pc98_sys.stubs.rs232c_stat(),
+                    );
+                }
+                PortsCalleeId::Pc98PrinterRead => {
+                    return self
+                        .printer_pc98
+                        .read_port(portnum, &self.pc98_sys.dipsw.sw);
+                }
+                PortsCalleeId::Pc98CpuCtrlRead => {
+                    return self
+                        .pc98_sys
+                        .cpu_ctrl
+                        .read(portnum, self.pc98_sys.nmi.enabled);
+                }
+                PortsCalleeId::Pc98DipSwRead => return self.pc98_sys.dipsw.read(portnum),
+                PortsCalleeId::Pc98NecIoRead => return self.pc98_sys.necio.read(portnum),
+                PortsCalleeId::Pc98ArticRead => {
+                    return self.pc98_sys.artic.read(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                }
+                PortsCalleeId::Pc98GdcRead => {
+                    return self.pc98_video.read_gdc_port(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                    );
+                }
+                PortsCalleeId::Pc98GrcgRead => return self.pc98_video.read_grcg_port(portnum),
+                PortsCalleeId::Pc98CgRomRead => return self.pc98_video.read_cgrom_port(portnum),
+                PortsCalleeId::Pc98KbdRead => {
+                    let (val, clear_irq1) = self.pc98_kbd.read_port(portnum);
+                    if clear_irq1 {
+                        self.pic_pc98.clear_irq(1);
+                    }
+                    return val;
+                }
+                PortsCalleeId::Pc98MouseRead => {
+                    return self.pc98_mouse.read_port(
+                        portnum,
+                        self.timing.cycles(),
+                        self.timing.freq(),
+                        &self.pc98_sys.dipsw.sw,
+                    );
+                }
+                PortsCalleeId::Pc98Rs232cStubRead => {
+                    return self.pc98_sys.stubs.read_rs232c(portnum);
+                }
+                PortsCalleeId::Pc98FdcRead => {
+                    return self.pc98_fdc.read_port(portnum, self.pc98_sys.dipsw.sw[0]);
+                }
+                PortsCalleeId::Pc98CbusRead(slot) => {
+                    let ctx = self.cbus_io_ctx();
+                    let (val, action) = self.cbus.read_io8(slot, portnum, ctx);
+                    self.apply_cbus_action(slot, action);
+                    return val;
+                }
+                _ => {}
+            }
+        }
+        0xFF
+    }
+
+    /// Computes I/O wait cycles for an 8-bit or native 16-bit port access.
+    #[inline]
+    fn io_wait_cycles(&self, portnum: u16, is_write: bool, callee: Option<PortsCalleeId>) -> u64 {
+        if !self.io_wait_enabled {
+            return 0;
+        }
+        // PC-9801 dedicated ~0.6us hardware wait port (`OUT 5Fh, AL`)
+        if is_write && portnum == 0x005F {
+            return self.wait_cycles_for_ns(600, 1);
+        }
+        match callee {
+            // C-Bus expansion slot (~0.6us external bus cycle, minimum 4 cycles)
+            Some(PortsCalleeId::Pc98CbusRead(_)) | Some(PortsCalleeId::Pc98CbusWrite(_)) => {
+                self.wait_cycles_for_ns(600, 4)
+            }
+            // Fast CPU/A20/ITF/memory-bank control ports
+            Some(PortsCalleeId::Pc98CpuCtrlRead)
+            | Some(PortsCalleeId::Pc98CpuCtrlWrite)
+            | Some(PortsCalleeId::Pc98NecIoRead)
+            | Some(PortsCalleeId::Pc98NecIoWrite) => self.wait_cycles_for_ns(200, 1),
+            // Onboard peripheral chips and unmapped I/O port probes
+            Some(_) | None => self.wait_cycles_for_ns(400, 2),
+        }
+    }
+
+    fn apply_pc98_sound86_timer(&mut self, timer_id: Option<u32>, upd: TimerUpdate) {
+        let Some(id) = timer_id else {
+            return;
+        };
+        match upd {
+            TimerUpdate::None => {}
+            TimerUpdate::Start(cycles) => {
+                self.timing.update_interval(id, cycles.max(1));
+                self.timing.enable_timer(id);
+            }
+            TimerUpdate::SetInterval(cycles) => {
+                self.timing.update_interval(id, cycles.max(1));
+            }
+            TimerUpdate::Stop => {
+                self.timing.disable_timer(id);
+            }
         }
     }
 

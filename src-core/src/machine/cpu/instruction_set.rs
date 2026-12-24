@@ -122,6 +122,70 @@ impl Cpu {
         val
     }
 
+    #[inline]
+    pub(crate) fn inc_reg16(&mut self, reg: usize) {
+        let old_cf = self.cf;
+        let res = self.alu_add16(self.regs[reg], 1);
+        self.cf = old_cf;
+        self.regs[reg] = res;
+        self.add_cycles_type(TimingType::IncdecR16);
+    }
+
+    #[inline]
+    pub(crate) fn dec_reg16(&mut self, reg: usize) {
+        let old_cf = self.cf;
+        let res = self.alu_sub16(self.regs[reg], 1);
+        self.cf = old_cf;
+        self.regs[reg] = res;
+        self.add_cycles_type(TimingType::IncdecR16);
+    }
+
+    #[inline]
+    pub(crate) fn push_reg16(&mut self, databus: &mut DataBus, reg: usize) {
+        let val = if reg == REG_SP && !self.is_i286() {
+            // 8086/V30: PUSH SP pushes the decremented SP value (SP - 2)
+            self.regs[REG_SP].wrapping_sub(2)
+        } else {
+            // 80286+: PUSH SP pushes the original SP value before decrementing
+            self.regs[reg]
+        };
+        self.push(databus, val);
+        self.add_cycles_type(TimingType::PushR16);
+    }
+
+    #[inline]
+    pub(crate) fn pop_reg16(&mut self, databus: &mut DataBus, reg: usize) {
+        let val = self.pop(databus);
+        if !self.faulted {
+            self.regs[reg] = val;
+        }
+        self.add_cycles_type(TimingType::PopR16);
+    }
+
+    #[inline]
+    pub(crate) fn xchg_ax_reg16(&mut self, reg: usize) {
+        self.regs.swap(REG_AX, reg);
+        self.add_cycles_type(TimingType::XchgAr16);
+    }
+
+    #[inline]
+    pub(crate) fn mov_reg8_imm(&mut self, databus: &mut DataBus, reg: usize) {
+        let imm = self.fetch_code_u8(databus);
+        if !self.faulted {
+            self.set_reg8(reg, imm);
+        }
+        self.add_cycles_type(TimingType::MovRi8);
+    }
+
+    #[inline]
+    pub(crate) fn mov_reg16_imm(&mut self, databus: &mut DataBus, reg: usize) {
+        let imm = self.fetch_code_u16(databus);
+        if !self.faulted {
+            self.regs[reg] = imm;
+        }
+        self.add_cycles_type(TimingType::MovRi16);
+    }
+
     /// Computes the 16-bit segment-relative effective address offset from ModRM/disp16.
     pub(super) fn calc_ea_offset(&self, rm_val: u8) -> u16 {
         let disp = self.disp_16;
@@ -500,17 +564,6 @@ impl Cpu {
         (s & 0xFF) as u8
     }
 
-    #[inline]
-    fn raise_divide_error(&mut self, data_bus: &mut DataBus) {
-        if self.is_i286() {
-            // Intel 80286: #DE (INT 0) is a fault pushing `first_ip`.
-            self.raise_fault(data_bus, CpuFault::de());
-        } else {
-            // NEC V30: pushes next IP.
-            self.int_call(data_bus, 0);
-        }
-    }
-
     pub(super) fn op_idiv_8(&mut self, data_bus: &mut DataBus, val_div: u16, divisor: u8) {
         if divisor == 0 {
             self.raise_divide_error(data_bus);
@@ -701,70 +754,6 @@ impl Cpu {
     }
 
     #[inline]
-    pub(crate) fn inc_reg16(&mut self, reg: usize) {
-        let old_cf = self.cf;
-        let res = self.alu_add16(self.regs[reg], 1);
-        self.cf = old_cf;
-        self.regs[reg] = res;
-        self.add_cycles_type(TimingType::IncdecR16);
-    }
-
-    #[inline]
-    pub(crate) fn dec_reg16(&mut self, reg: usize) {
-        let old_cf = self.cf;
-        let res = self.alu_sub16(self.regs[reg], 1);
-        self.cf = old_cf;
-        self.regs[reg] = res;
-        self.add_cycles_type(TimingType::IncdecR16);
-    }
-
-    #[inline]
-    pub(crate) fn push_reg16(&mut self, databus: &mut DataBus, reg: usize) {
-        let val = if reg == REG_SP && !self.is_i286() {
-            // 8086/V30: PUSH SP pushes the decremented SP value (SP - 2)
-            self.regs[REG_SP].wrapping_sub(2)
-        } else {
-            // 80286+: PUSH SP pushes the original SP value before decrementing
-            self.regs[reg]
-        };
-        self.push(databus, val);
-        self.add_cycles_type(TimingType::PushR16);
-    }
-
-    #[inline]
-    pub(crate) fn pop_reg16(&mut self, databus: &mut DataBus, reg: usize) {
-        let val = self.pop(databus);
-        if !self.faulted {
-            self.regs[reg] = val;
-        }
-        self.add_cycles_type(TimingType::PopR16);
-    }
-
-    #[inline]
-    pub(crate) fn xchg_ax_reg16(&mut self, reg: usize) {
-        self.regs.swap(REG_AX, reg);
-        self.add_cycles_type(TimingType::XchgAr16);
-    }
-
-    #[inline]
-    pub(crate) fn mov_reg8_imm(&mut self, databus: &mut DataBus, reg: usize) {
-        let imm = self.fetch_code_u8(databus);
-        if !self.faulted {
-            self.set_reg8(reg, imm);
-        }
-        self.add_cycles_type(TimingType::MovRi8);
-    }
-
-    #[inline]
-    pub(crate) fn mov_reg16_imm(&mut self, databus: &mut DataBus, reg: usize) {
-        let imm = self.fetch_code_u16(databus);
-        if !self.faulted {
-            self.regs[reg] = imm;
-        }
-        self.add_cycles_type(TimingType::MovRi16);
-    }
-
-    #[inline]
     pub(super) fn alu_rm8_r8(&mut self, databus: &mut DataBus, op: fn(&mut Self, u8, u8) -> u8) {
         self.mod_reg_rm(databus);
         let lhs = self.read_rm_8(databus, self.rm);
@@ -918,5 +907,16 @@ impl Cpu {
             next_ip: self.ip,
         });
         self.ip = self.first_ip;
+    }
+
+    #[inline]
+    fn raise_divide_error(&mut self, data_bus: &mut DataBus) {
+        if self.is_i286() {
+            // Intel 80286: #DE (INT 0) is a fault pushing `first_ip`.
+            self.raise_fault(data_bus, CpuFault::de());
+        } else {
+            // NEC V30: pushes next IP.
+            self.int_call(data_bus, 0);
+        }
     }
 }

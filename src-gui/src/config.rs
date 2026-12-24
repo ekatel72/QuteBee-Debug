@@ -12,6 +12,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+pub const MIN_WINDOW_WIDTH: u32 = 320;
+pub const MIN_WINDOW_HEIGHT: u32 = 200;
+pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
+pub const MIN_WINDOW_COORD: i32 = -16_000;
+pub const MAX_WINDOW_COORD: i32 = 16_000;
+
 const CONFIG_FILE_NAME: &str = "config.toml";
 const APP_DIRS_QUALIFIER: &str = "";
 const APP_DIRS_ORGANIZATION: &str = "";
@@ -19,12 +25,6 @@ const APP_DIRS_APPLICATION: &str = "qutebee-debug";
 const CLI_HINT: &str = "Use -c/--config <PATH> to specify the config file explicitly.";
 const CONFIG_HEADER_COMMENT: &str =
     "# QuteBee-Debug PC-9801VX configuration. Paths are relative to this config file.\n\n";
-
-pub const MIN_WINDOW_WIDTH: u32 = 320;
-pub const MIN_WINDOW_HEIGHT: u32 = 200;
-pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
-pub const MIN_WINDOW_COORD: i32 = -16_000;
-pub const MAX_WINDOW_COORD: i32 = 16_000;
 
 /// Main window outer position and inner size in logical points.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -128,23 +128,6 @@ pub struct UiConfig {
     pub window_height: Option<u32>,
 }
 
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            language: UiLanguage::Eng,
-            mouse_sensitivity: default_mouse_sensitivity(),
-            mouse_input_mode: MouseInputMode::Auto,
-            soft_keyboard_physical_input: false,
-            keymap_file: None,
-            keymap: BTreeMap::new(),
-            window_x: None,
-            window_y: None,
-            window_width: None,
-            window_height: None,
-        }
-    }
-}
-
 impl UiConfig {
     pub fn window_geometry(&self) -> WindowGeometry {
         WindowGeometry {
@@ -162,6 +145,23 @@ impl UiConfig {
         self.window_y = g.y;
         self.window_width = g.width;
         self.window_height = g.height;
+    }
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: UiLanguage::Eng,
+            mouse_sensitivity: default_mouse_sensitivity(),
+            mouse_input_mode: MouseInputMode::Auto,
+            soft_keyboard_physical_input: false,
+            keymap_file: None,
+            keymap: BTreeMap::new(),
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+        }
     }
 }
 
@@ -213,38 +213,12 @@ impl ConfigChangeSection {
     }
 }
 
-fn default_mouse_sensitivity() -> f32 {
-    0.55
-}
-
 /// Serializable, editable application configuration (`[machine]` + `[ui]`).
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct EditableConfig {
     pub machine: MachineConfig,
     pub ui: UiConfig,
-}
-
-fn round2_f64(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-fn round2_f32(v: f32) -> f32 {
-    (v * 100.0).round() / 100.0
-}
-
-fn approx_eq_f64(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1e-4
-}
-
-fn approx_eq_f32(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-3
-}
-
-fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
-    opt.as_ref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 impl EditableConfig {
@@ -535,21 +509,6 @@ impl ConfigStore {
         Ok(())
     }
 
-    fn write_content_atomic(config_path: &Path, content: &str) -> Result<()> {
-        let parent = Self::config_base_dir(config_path);
-        fs::create_dir_all(&parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
-
-        let tmp = generate_temp_path_in(&parent, "config");
-        fs::write(&tmp, content)
-            .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
-        fs::rename(&tmp, config_path).with_context(|| {
-            let _ = fs::remove_file(&tmp);
-            format!("Failed to replace config file: {}", config_path.display())
-        })?;
-        Ok(())
-    }
-
     /// Loads ROM binaries, rhythm WAVs, initial FDD/HDD images, and SF2 path referenced by `editable`.
     pub fn materialize_machine_config(
         config_path: &Path,
@@ -598,6 +557,21 @@ impl ConfigStore {
         }
     }
 
+    fn write_content_atomic(config_path: &Path, content: &str) -> Result<()> {
+        let parent = Self::config_base_dir(config_path);
+        fs::create_dir_all(&parent)
+            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+
+        let tmp = generate_temp_path_in(&parent, "config");
+        fs::write(&tmp, content)
+            .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
+        fs::rename(&tmp, config_path).with_context(|| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace config file: {}", config_path.display())
+        })?;
+        Ok(())
+    }
+
     fn user_config_dir() -> Option<PathBuf> {
         ProjectDirs::from(
             APP_DIRS_QUALIFIER,
@@ -636,6 +610,24 @@ impl ConfigStore {
     }
 }
 
+fn choose_default_save_path(
+    cwd: Option<&Path>,
+    exe_path: Option<&Path>,
+    user_config_dir: Option<&Path>,
+    cwd_writable: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
+    let user_cfg = user_config_dir.map(|d| d.join(CONFIG_FILE_NAME));
+    let in_app_bundle = exe_path.is_some_and(is_macos_app_bundle_exe);
+    if !in_app_bundle {
+        if let Some(dir) = cwd {
+            if dir.parent().is_some() && cwd_writable(dir) {
+                return dir.join(CONFIG_FILE_NAME);
+            }
+        }
+    }
+    user_cfg.unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME))
+}
+
 fn is_macos_app_bundle_exe(exe_path: &Path) -> bool {
     let comps: Vec<_> = exe_path
         .components()
@@ -661,162 +653,6 @@ fn is_dir_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-fn choose_default_save_path(
-    cwd: Option<&Path>,
-    exe_path: Option<&Path>,
-    user_config_dir: Option<&Path>,
-    cwd_writable: impl FnOnce(&Path) -> bool,
-) -> PathBuf {
-    let user_cfg = user_config_dir.map(|d| d.join(CONFIG_FILE_NAME));
-    let in_app_bundle = exe_path.is_some_and(is_macos_app_bundle_exe);
-    if !in_app_bundle {
-        if let Some(dir) = cwd {
-            if dir.parent().is_some() && cwd_writable(dir) {
-                return dir.join(CONFIG_FILE_NAME);
-            }
-        }
-    }
-    user_cfg.unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME))
-}
-
-fn ensure_subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
-    if !parent.get(key).is_some_and(Item::is_table) {
-        parent.insert(key, Item::Table(Table::new()));
-    }
-    parent
-        .get_mut(key)
-        .and_then(Item::as_table_mut)
-        .expect("subtable must exist")
-}
-
-/// Updates an existing key's value in place while preserving leading/trailing comments.
-fn set_value_preserving_decor(table: &mut Table, key: &str, mut new_val: Value) {
-    if let Some(slot) = table.get_mut(key) {
-        if let Some(existing_val) = slot.as_value() {
-            *new_val.decor_mut() = existing_val.decor().clone();
-        }
-        *slot = Item::Value(new_val);
-    } else {
-        table.insert(key, Item::Value(new_val));
-    }
-}
-
-/// Removes `key` from `table` while preserving any comment lines attached to its leading decor.
-fn remove_key_preserving_comments(table: &mut Table, key: &str) {
-    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
-    let Some(idx) = keys.iter().position(|k| k == key) else {
-        return;
-    };
-    let prev_key = idx.checked_sub(1).and_then(|i| keys.get(i)).cloned();
-    let next_key = keys.get(idx + 1).cloned();
-
-    let Some((removed_key, _)) = table.remove_entry(key) else {
-        return;
-    };
-    let Some(prefix) = removed_key
-        .leaf_decor()
-        .prefix()
-        .and_then(|raw| raw.as_str())
-        .map(str::to_string)
-    else {
-        return;
-    };
-    if !prefix.contains('#') {
-        return;
-    }
-
-    if let Some(nk) = next_key {
-        if let Some(mut next_key_mut) = table.key_mut(&nk) {
-            let existing = next_key_mut
-                .leaf_decor()
-                .prefix()
-                .and_then(|raw| raw.as_str())
-                .unwrap_or("");
-            let merged = format!("{prefix}{existing}");
-            next_key_mut.leaf_decor_mut().set_prefix(merged);
-        }
-    } else if let Some(pk) = prev_key {
-        if let Some(prev_val) = table.get_mut(&pk).and_then(Item::as_value_mut) {
-            let existing = prev_val
-                .decor()
-                .suffix()
-                .and_then(|raw| raw.as_str())
-                .unwrap_or("");
-            let trimmed = prefix.trim_end_matches('\n');
-            let merged = format!("{existing}\n{trimmed}");
-            prev_val.decor_mut().set_suffix(merged);
-        }
-    }
-}
-
-fn set_opt_string(table: &mut Table, key: &str, value: &Option<String>) {
-    match value {
-        Some(s) => set_value_preserving_decor(table, key, Value::from(s.as_str())),
-        None => remove_key_preserving_comments(table, key),
-    }
-}
-
-fn set_opt_i32(table: &mut Table, key: &str, value: Option<i32>) {
-    match value {
-        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
-        None => remove_key_preserving_comments(table, key),
-    }
-}
-
-fn set_opt_u32(table: &mut Table, key: &str, value: Option<u32>) {
-    match value {
-        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
-        None => remove_key_preserving_comments(table, key),
-    }
-}
-
-fn apply_window_geometry_to_ui_table(ui_tbl: &mut Table, geometry: WindowGeometry) {
-    let g = geometry.normalized();
-    set_opt_i32(ui_tbl, "window_x", g.x);
-    set_opt_i32(ui_tbl, "window_y", g.y);
-    set_opt_u32(ui_tbl, "window_width", g.width);
-    set_opt_u32(ui_tbl, "window_height", g.height);
-}
-
-fn array_matches_bytes(val: &Value, expected: &[u8]) -> bool {
-    let Some(arr) = val.as_array() else {
-        return false;
-    };
-    if arr.len() != expected.len() {
-        return false;
-    }
-    arr.iter()
-        .zip(expected.iter())
-        .all(|(v, &b)| v.as_integer() == Some(i64::from(b)))
-}
-
-fn set_hex_byte_array(table: &mut Table, key: &str, bytes: &[u8]) {
-    if let Some(existing_val) = table.get(key).and_then(Item::as_value) {
-        if array_matches_bytes(existing_val, bytes) {
-            return;
-        }
-    }
-    let formatted = bytes
-        .iter()
-        .map(|b| format!("0x{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let val: Value = format!("[{formatted}]")
-        .parse()
-        .expect("valid TOML hex byte array");
-    set_value_preserving_decor(table, key, val);
-}
-
-fn set_hex_u16(table: &mut Table, key: &str, val: u16) {
-    if let Some(existing) = table.get(key).and_then(Item::as_value) {
-        if existing.as_integer() == Some(i64::from(val)) {
-            return;
-        }
-    }
-    let parsed: Value = format!("0x{val:04X}").parse().expect("valid TOML hex u16");
-    set_value_preserving_decor(table, key, parsed);
 }
 
 fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
@@ -946,6 +782,170 @@ fn apply_editable_to_doc(doc: &mut DocumentMut, cfg: &EditableConfig) {
             set_value_preserving_decor(km_tbl, pc98_id, Value::Array(arr));
         }
     }
+}
+
+fn apply_window_geometry_to_ui_table(ui_tbl: &mut Table, geometry: WindowGeometry) {
+    let g = geometry.normalized();
+    set_opt_i32(ui_tbl, "window_x", g.x);
+    set_opt_i32(ui_tbl, "window_y", g.y);
+    set_opt_u32(ui_tbl, "window_width", g.width);
+    set_opt_u32(ui_tbl, "window_height", g.height);
+}
+
+fn ensure_subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
+    if !parent.get(key).is_some_and(Item::is_table) {
+        parent.insert(key, Item::Table(Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_mut)
+        .expect("subtable must exist")
+}
+
+fn set_opt_string(table: &mut Table, key: &str, value: &Option<String>) {
+    match value {
+        Some(s) => set_value_preserving_decor(table, key, Value::from(s.as_str())),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn set_opt_i32(table: &mut Table, key: &str, value: Option<i32>) {
+    match value {
+        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn set_opt_u32(table: &mut Table, key: &str, value: Option<u32>) {
+    match value {
+        Some(v) => set_value_preserving_decor(table, key, Value::from(i64::from(v))),
+        None => remove_key_preserving_comments(table, key),
+    }
+}
+
+fn set_hex_byte_array(table: &mut Table, key: &str, bytes: &[u8]) {
+    if let Some(existing_val) = table.get(key).and_then(Item::as_value) {
+        if array_matches_bytes(existing_val, bytes) {
+            return;
+        }
+    }
+    let formatted = bytes
+        .iter()
+        .map(|b| format!("0x{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let val: Value = format!("[{formatted}]")
+        .parse()
+        .expect("valid TOML hex byte array");
+    set_value_preserving_decor(table, key, val);
+}
+
+fn array_matches_bytes(val: &Value, expected: &[u8]) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    if arr.len() != expected.len() {
+        return false;
+    }
+    arr.iter()
+        .zip(expected.iter())
+        .all(|(v, &b)| v.as_integer() == Some(i64::from(b)))
+}
+
+fn set_hex_u16(table: &mut Table, key: &str, val: u16) {
+    if let Some(existing) = table.get(key).and_then(Item::as_value) {
+        if existing.as_integer() == Some(i64::from(val)) {
+            return;
+        }
+    }
+    let parsed: Value = format!("0x{val:04X}").parse().expect("valid TOML hex u16");
+    set_value_preserving_decor(table, key, parsed);
+}
+
+/// Updates an existing key's value in place while preserving leading/trailing comments.
+fn set_value_preserving_decor(table: &mut Table, key: &str, mut new_val: Value) {
+    if let Some(slot) = table.get_mut(key) {
+        if let Some(existing_val) = slot.as_value() {
+            *new_val.decor_mut() = existing_val.decor().clone();
+        }
+        *slot = Item::Value(new_val);
+    } else {
+        table.insert(key, Item::Value(new_val));
+    }
+}
+
+/// Removes `key` from `table` while preserving any comment lines attached to its leading decor.
+fn remove_key_preserving_comments(table: &mut Table, key: &str) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    let Some(idx) = keys.iter().position(|k| k == key) else {
+        return;
+    };
+    let prev_key = idx.checked_sub(1).and_then(|i| keys.get(i)).cloned();
+    let next_key = keys.get(idx + 1).cloned();
+
+    let Some((removed_key, _)) = table.remove_entry(key) else {
+        return;
+    };
+    let Some(prefix) = removed_key
+        .leaf_decor()
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if !prefix.contains('#') {
+        return;
+    }
+
+    if let Some(nk) = next_key {
+        if let Some(mut next_key_mut) = table.key_mut(&nk) {
+            let existing = next_key_mut
+                .leaf_decor()
+                .prefix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("");
+            let merged = format!("{prefix}{existing}");
+            next_key_mut.leaf_decor_mut().set_prefix(merged);
+        }
+    } else if let Some(pk) = prev_key {
+        if let Some(prev_val) = table.get_mut(&pk).and_then(Item::as_value_mut) {
+            let existing = prev_val
+                .decor()
+                .suffix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("");
+            let trimmed = prefix.trim_end_matches('\n');
+            let merged = format!("{existing}\n{trimmed}");
+            prev_val.decor_mut().set_suffix(merged);
+        }
+    }
+}
+
+fn default_mouse_sensitivity() -> f32 {
+    0.55
+}
+
+fn round2_f64(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round2_f32(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn approx_eq_f64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+fn approx_eq_f32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn normalize_opt_path(opt: &Option<String>) -> Option<String> {
+    opt.as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

@@ -10,68 +10,6 @@ thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn clear_last_error() {
-    LAST_ERROR.with(|cell| {
-        if cell.borrow().is_some() {
-            *cell.borrow_mut() = None;
-        }
-    });
-}
-
-pub(crate) fn set_last_error(msg: impl AsRef<str>) {
-    // Strip interior NUL bytes so CString::new never fails.
-    let sanitized = msg.as_ref().replace('\0', " ");
-    let cstr = CString::new(sanitized).unwrap_or_else(|_| CString::new("FFI error").unwrap());
-    LAST_ERROR.with(|cell| {
-        *cell.borrow_mut() = Some(cstr);
-    });
-}
-
-fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
-}
-
-/// Executes an FFI body inside a panic-safe boundary, mapping Rust errors and panics
-/// into `QbStatus` + thread-local `qb_last_error_message()`.
-pub(crate) fn ffi_guard<F>(f: F) -> QbStatus
-where
-    F: FnOnce() -> Result<(), (QbStatus, String)>,
-{
-    clear_last_error();
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => QbStatus::QB_OK,
-        Ok(Err((code, msg))) => {
-            set_last_error(msg);
-            code
-        }
-        Err(payload) => {
-            let msg = extract_panic_message(payload);
-            set_last_error(format!("Rust panic across FFI boundary: {msg}"));
-            QbStatus::QB_ERR_INTERNAL_PANIC
-        }
-    }
-}
-
-/// Classifies an `anyhow::Error` chain into `QB_ERR_IO` vs a fallback status (e.g. `QB_ERR_CONFIG`).
-pub(crate) fn classify_anyhow_error(err: &anyhow::Error, fallback: QbStatus) -> QbStatus {
-    for cause in err.chain() {
-        if cause.is::<std::io::Error>() {
-            return QbStatus::QB_ERR_IO;
-        }
-    }
-    let text = format!("{err:#}");
-    if text.contains("not found") || text.contains("No such file") {
-        return QbStatus::QB_ERR_IO;
-    }
-    fallback
-}
-
 /// Returns a pointer to the thread-local UTF-8 NUL-terminated error message from the last
 /// failed FFI call on the calling thread (or `""` if the last call succeeded).
 ///
@@ -147,5 +85,67 @@ pub unsafe extern "C" fn qb_last_error_copy(
             set_last_error(format!("Rust panic across FFI boundary: {msg}"));
             QbStatus::QB_ERR_INTERNAL_PANIC
         }
+    }
+}
+
+/// Executes an FFI body inside a panic-safe boundary, mapping Rust errors and panics
+/// into `QbStatus` + thread-local `qb_last_error_message()`.
+pub(crate) fn ffi_guard<F>(f: F) -> QbStatus
+where
+    F: FnOnce() -> Result<(), (QbStatus, String)>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => QbStatus::QB_OK,
+        Ok(Err((code, msg))) => {
+            set_last_error(msg);
+            code
+        }
+        Err(payload) => {
+            let msg = extract_panic_message(payload);
+            set_last_error(format!("Rust panic across FFI boundary: {msg}"));
+            QbStatus::QB_ERR_INTERNAL_PANIC
+        }
+    }
+}
+
+/// Classifies an `anyhow::Error` chain into `QB_ERR_IO` vs a fallback status (e.g. `QB_ERR_CONFIG`).
+pub(crate) fn classify_anyhow_error(err: &anyhow::Error, fallback: QbStatus) -> QbStatus {
+    for cause in err.chain() {
+        if cause.is::<std::io::Error>() {
+            return QbStatus::QB_ERR_IO;
+        }
+    }
+    let text = format!("{err:#}");
+    if text.contains("not found") || text.contains("No such file") {
+        return QbStatus::QB_ERR_IO;
+    }
+    fallback
+}
+
+pub(crate) fn clear_last_error() {
+    LAST_ERROR.with(|cell| {
+        if cell.borrow().is_some() {
+            *cell.borrow_mut() = None;
+        }
+    });
+}
+
+pub(crate) fn set_last_error(msg: impl AsRef<str>) {
+    // Strip interior NUL bytes so CString::new never fails.
+    let sanitized = msg.as_ref().replace('\0', " ");
+    let cstr = CString::new(sanitized).unwrap_or_else(|_| CString::new("FFI error").unwrap());
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = Some(cstr);
+    });
+}
+
+fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }

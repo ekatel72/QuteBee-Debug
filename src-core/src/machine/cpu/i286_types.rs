@@ -5,30 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CpuModel {
-    #[default]
-    V30,
-    I286,
-}
-
-impl CpuModel {
-    pub fn label(self) -> &'static str {
-        match self {
-            CpuModel::V30 => "NEC V30",
-            CpuModel::I286 => "Intel 80286",
-        }
-    }
-
-    pub fn config_str(self) -> &'static str {
-        match self {
-            CpuModel::V30 => "v30",
-            CpuModel::I286 => "i286",
-        }
-    }
-}
-
 // --- 80286 Machine Status Word (MSW) bits ---
 pub const MSW_PE: u16 = 0x0001; // Protection Enable (cannot be cleared by LMSW)
 pub const MSW_MP: u16 = 0x0002; // Monitor Processor Extension
@@ -70,6 +46,97 @@ pub const V30_PREFETCH_LEN: usize = PREFETCH_QUEUE_LEN;
 /// Intel 80286 Prefetch Instruction Queue capacity (6 bytes).
 #[allow(unused)]
 pub const I286_PREFETCH_LEN: usize = PREFETCH_QUEUE_LEN;
+
+/// Intel 80286 instruction cycle timings (matching `TimingType` index order in `cpu_state.rs`).
+/// Referenced from Intel iAPX 286 Programmer's Reference Manual & MAME `i86/i286.cpp`.
+pub(super) const CYCLES_286: [u64; 212] = [
+    23, 17, /* exception, IRET */
+    0, 0, 3, 2, /* INT3 (+23), INT imm (+23), INTO nt (3), INTO t (+23) */
+    0, /* segment / REP / LOCK prefix overrides (absorbed in 286 decoder, 1 min in loop) */
+    2, 2, 2, /* flag operations, LAHF, SAHF */
+    3, 3, 16, 14, /* arithmetic adjusts: AAA, AAS, AAM, AAD */
+    3, 3, /* decimal adjusts: DAA, DAS */
+    2, 2, /* sign extension: CBW, CWD */
+    2, 7, 3, 3, 3, 5, /* misc: HLT, LES/LDS, LEA, NOP, WAIT, XLAT */
+    7, 7, 11, /* direct JMPs: short, near, far */
+    7, 11, 15, /* indirect JMPs: r16, m16, m32 */
+    7, 13, /* direct CALLs: near, far */
+    7, 11, 16, /* indirect CALLs: r16, m16, m32 */
+    11, 15, 11, 15, /* returns: RET near, RET far, RET near imm, RET far imm */
+    3, 7, 4, 8, /* conditional JMPs: Jcc nt/t, JCXZ nt/t */
+    4, 8, 4, 8, /* loops: LOOP nt/t, LOOPE/LOOPNE nt/t */
+    5, 5, 5, 5, /* port reads: IN imm8/16, IN DX 8/16 */
+    3, 3, 3, 3, /* port writes: OUT imm8/16, OUT DX 8/16 */
+    2, 5, 3, /* move, 8-bit: r<-r, r<-m, m<-r */
+    2, 3, /* move, 8-bit immediate: r<-i, m<-i */
+    2, 5, 3, /* move, 16-bit: r<-r, r<-m, m<-r */
+    2, 3, /* move, 16-bit immediate: r<-i, m<-i */
+    5, 5, 3, 3, /* move, AL/AX memory: AL<-m, AX<-m, m<-AL, m<-AX */
+    2, 5, 2, 3, /* move, segment registers: s<-r, s<-m, r<-s, m<-s */
+    3, 5, /* exchange, 8-bit: r<->r, r<->m */
+    3, 5, 3, /* exchange, 16-bit: r<->r, r<->m, AX<->r */
+    3, 5, 3, 3, /* pushes: r16, m16, seg, flags */
+    5, 5, 5, 5, /* pops: r16, m16, seg, flags */
+    2, 7, 7, /* ALU ops, 8-bit: r<-r, r<-m, m<-r */
+    3, 7, 6, /* ALU ops, 8-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
+    2, 7, 7, /* ALU ops, 16-bit: r<-r, r<-m, m<-r */
+    3, 7, 6, /* ALU ops, 16-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
+    3, 7, 6, /* ALU ops, 16-bit w/8-bit immediate: r<-i8, m<-i8, m<-i8(CMP) */
+    13, 21, 16, 24, /* MUL: r8, r16, m8, m16 */
+    13, 21, 16, 24, /* IMUL: r8, r16, m8, m16 */
+    14, 22, 17, 25, /* DIV: r8, r16, m8, m16 */
+    17, 25, 20, 28, /* IDIV: r8, r16, m8, m16 */
+    2, 2, 7, 7, /* INC/DEC: r8, r16, m8, m16 */
+    2, 2, 7, 7, /* NEG/NOT: r8, r16, m8, m16 */
+    2, 5, 1, /* reg shift/rotate: 1, base, per-bit */
+    7, 8, 1, /* m8 shift/rotate: 1, base, per-bit */
+    7, 8, 1, /* m16 shift/rotate: 1, base, per-bit */
+    8, 5, 9, /* CMPS 8-bit: single, REP base, REP per-iter */
+    8, 5, 9, /* CMPS 16-bit */
+    7, 5, 8, /* SCAS 8-bit */
+    7, 5, 8, /* SCAS 16-bit */
+    5, 5, 4, /* LODS 8-bit */
+    5, 5, 4, /* LODS 16-bit */
+    3, 4, 3, /* STOS 8-bit */
+    3, 4, 3, /* STOS 16-bit */
+    5, 5, 4, /* MOVS 8-bit */
+    5, 5, 4, /* MOVS 16-bit */
+    5, 5, 4, /* INS 8-bit */
+    5, 5, 4, /* INS 16-bit */
+    5, 5, 4, /* OUTS 8-bit */
+    5, 5, 4, /* OUTS 16-bit */
+    3, 17, 19, /* PUSH immediate, PUSHA, POPA */
+    21, 24, /* IMUL immediate 8-bit: r, m */
+    21, 24, /* IMUL immediate 16-bit: r, m */
+    11, 15, 16, 4, 5,  /* ENTER 0/1/base/per-level, LEAVE */
+    13, /* BOUND */
+    /* Unused V30 0x0F slots (kept for identical array length) */
+    3, 12, 4, 13, 5, 14, 6, 15, 4, 14, 5, 15, 7, 19, 13, 28, 17, 32, 113, 87, 55, 44, 50,
+];
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuModel {
+    #[default]
+    V30,
+    I286,
+}
+
+impl CpuModel {
+    pub fn label(self) -> &'static str {
+        match self {
+            CpuModel::V30 => "NEC V30",
+            CpuModel::I286 => "Intel 80286",
+        }
+    }
+
+    pub fn config_str(self) -> &'static str {
+        match self {
+            CpuModel::V30 => "v30",
+            CpuModel::I286 => "i286",
+        }
+    }
+}
 
 /// Fault raised during 80286 instruction fetch, decode, or execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,12 +222,6 @@ pub struct SegmentCache {
     pub access: u8,
     /// False for null selectors in Protected Mode or unloaded `LDTR`/`TR`.
     pub valid: bool,
-}
-
-impl Default for SegmentCache {
-    fn default() -> Self {
-        Self::real_mode(0)
-    }
 }
 
 impl SegmentCache {
@@ -252,6 +313,12 @@ impl SegmentCache {
         } else {
             end <= (self.limit as u32)
         }
+    }
+}
+
+impl Default for SegmentCache {
+    fn default() -> Self {
+        Self::real_mode(0)
     }
 }
 
@@ -364,12 +431,6 @@ pub struct PrefetchQueue {
     cs_base: u32,
     cs_limit: u16,
     synced: bool,
-}
-
-impl Default for PrefetchQueue {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl PrefetchQueue {
@@ -495,69 +556,8 @@ impl PrefetchQueue {
     }
 }
 
-/// Intel 80286 instruction cycle timings (matching `TimingType` index order in `cpu_state.rs`).
-/// Referenced from Intel iAPX 286 Programmer's Reference Manual & MAME `i86/i286.cpp`.
-pub(super) const CYCLES_286: [u64; 212] = [
-    23, 17, /* exception, IRET */
-    0, 0, 3, 2, /* INT3 (+23), INT imm (+23), INTO nt (3), INTO t (+23) */
-    0, /* segment / REP / LOCK prefix overrides (absorbed in 286 decoder, 1 min in loop) */
-    2, 2, 2, /* flag operations, LAHF, SAHF */
-    3, 3, 16, 14, /* arithmetic adjusts: AAA, AAS, AAM, AAD */
-    3, 3, /* decimal adjusts: DAA, DAS */
-    2, 2, /* sign extension: CBW, CWD */
-    2, 7, 3, 3, 3, 5, /* misc: HLT, LES/LDS, LEA, NOP, WAIT, XLAT */
-    7, 7, 11, /* direct JMPs: short, near, far */
-    7, 11, 15, /* indirect JMPs: r16, m16, m32 */
-    7, 13, /* direct CALLs: near, far */
-    7, 11, 16, /* indirect CALLs: r16, m16, m32 */
-    11, 15, 11, 15, /* returns: RET near, RET far, RET near imm, RET far imm */
-    3, 7, 4, 8, /* conditional JMPs: Jcc nt/t, JCXZ nt/t */
-    4, 8, 4, 8, /* loops: LOOP nt/t, LOOPE/LOOPNE nt/t */
-    5, 5, 5, 5, /* port reads: IN imm8/16, IN DX 8/16 */
-    3, 3, 3, 3, /* port writes: OUT imm8/16, OUT DX 8/16 */
-    2, 5, 3, /* move, 8-bit: r<-r, r<-m, m<-r */
-    2, 3, /* move, 8-bit immediate: r<-i, m<-i */
-    2, 5, 3, /* move, 16-bit: r<-r, r<-m, m<-r */
-    2, 3, /* move, 16-bit immediate: r<-i, m<-i */
-    5, 5, 3, 3, /* move, AL/AX memory: AL<-m, AX<-m, m<-AL, m<-AX */
-    2, 5, 2, 3, /* move, segment registers: s<-r, s<-m, r<-s, m<-s */
-    3, 5, /* exchange, 8-bit: r<->r, r<->m */
-    3, 5, 3, /* exchange, 16-bit: r<->r, r<->m, AX<->r */
-    3, 5, 3, 3, /* pushes: r16, m16, seg, flags */
-    5, 5, 5, 5, /* pops: r16, m16, seg, flags */
-    2, 7, 7, /* ALU ops, 8-bit: r<-r, r<-m, m<-r */
-    3, 7, 6, /* ALU ops, 8-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
-    2, 7, 7, /* ALU ops, 16-bit: r<-r, r<-m, m<-r */
-    3, 7, 6, /* ALU ops, 16-bit immediate: r<-i, m<-i, m<-i(CMP/TEST) */
-    3, 7, 6, /* ALU ops, 16-bit w/8-bit immediate: r<-i8, m<-i8, m<-i8(CMP) */
-    13, 21, 16, 24, /* MUL: r8, r16, m8, m16 */
-    13, 21, 16, 24, /* IMUL: r8, r16, m8, m16 */
-    14, 22, 17, 25, /* DIV: r8, r16, m8, m16 */
-    17, 25, 20, 28, /* IDIV: r8, r16, m8, m16 */
-    2, 2, 7, 7, /* INC/DEC: r8, r16, m8, m16 */
-    2, 2, 7, 7, /* NEG/NOT: r8, r16, m8, m16 */
-    2, 5, 1, /* reg shift/rotate: 1, base, per-bit */
-    7, 8, 1, /* m8 shift/rotate: 1, base, per-bit */
-    7, 8, 1, /* m16 shift/rotate: 1, base, per-bit */
-    8, 5, 9, /* CMPS 8-bit: single, REP base, REP per-iter */
-    8, 5, 9, /* CMPS 16-bit */
-    7, 5, 8, /* SCAS 8-bit */
-    7, 5, 8, /* SCAS 16-bit */
-    5, 5, 4, /* LODS 8-bit */
-    5, 5, 4, /* LODS 16-bit */
-    3, 4, 3, /* STOS 8-bit */
-    3, 4, 3, /* STOS 16-bit */
-    5, 5, 4, /* MOVS 8-bit */
-    5, 5, 4, /* MOVS 16-bit */
-    5, 5, 4, /* INS 8-bit */
-    5, 5, 4, /* INS 16-bit */
-    5, 5, 4, /* OUTS 8-bit */
-    5, 5, 4, /* OUTS 16-bit */
-    3, 17, 19, /* PUSH immediate, PUSHA, POPA */
-    21, 24, /* IMUL immediate 8-bit: r, m */
-    21, 24, /* IMUL immediate 16-bit: r, m */
-    11, 15, 16, 4, 5,  /* ENTER 0/1/base/per-level, LEAVE */
-    13, /* BOUND */
-    /* Unused V30 0x0F slots (kept for identical array length) */
-    3, 12, 4, 13, 5, 14, 6, 15, 4, 14, 5, 15, 7, 19, 13, 28, 17, 32, 113, 87, 55, 44, 50,
-];
+impl Default for PrefetchQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}

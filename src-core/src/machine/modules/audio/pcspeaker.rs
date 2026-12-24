@@ -6,204 +6,52 @@
 use std::collections::VecDeque;
 
 use crate::machine::chipset::pit8253::Transition;
+
 use crate::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, SAMPLE_RATE};
 
 #[cfg(debug_assertions)]
 #[allow(unused)]
 use crate::types::LOGGING_ENABLED;
+
 #[cfg(debug_assertions)]
 #[allow(unused)]
 use std::sync::atomic::Ordering;
 
 pub const PC_SPEAKER_GATE_TIMER2: u8 = 1;
+
 pub const PC_SPEAKER_USE_TIMER2: u8 = 1;
+
 const PC_SPEAKER_GATE_DIRECT: u8 = 0;
+
 const POSITIVE_AMPLITUDE: f32 = 0.2f32;
+
 const NEGATIVE_AMPLITUDE: f32 = -0.2f32;
+
 const NEUTRAL_AMPLITUDE: f32 = 0.0f32;
+
 const SINC_OVERSAMPLING_FACTOR: usize = 32;
+
 const SINC_FILTER_DURATION_US: usize = 3125; // 3.125 ms
+
 const SINC_FILTER_QUALITY: usize =
     (SAMPLE_RATE as usize * SINC_FILTER_DURATION_US).div_ceil(1_000_000); // =150
+
 const SINC_LUT_SIZE: usize = SINC_FILTER_QUALITY * SINC_OVERSAMPLING_FACTOR; // =4800
+
 const WAVEFORM_HEADROOM: usize = 64;
+
 const WAVEFORM_SIZE: usize =
     MAX_AUDIO_FRAMES_PER_VIDEO_FRAME + SINC_FILTER_QUALITY + WAVEFORM_HEADROOM; // =2614
+
 const SINC_AMPLITUDE_FADE: f32 = 0.999f32;
+
 const REFERENCE_SAMPLE_RATE: f64 = 32000.0;
+
 const REFERENCE_CUTOFF_MARGIN: f64 = 0.2;
+
 const BEEP_HPF_CUTOFF_HZ: f64 = 120.0;
+
 const BEEP_LPF_CUTOFF_HZ: f64 = 4300.0;
-
-#[derive(Debug, Clone, Copy)]
-struct MonoFirstOrderFilter {
-    b0: f32,
-    b1: f32,
-    a1: f32,
-    x1: f32,
-    y1: f32,
-}
-
-impl MonoFirstOrderFilter {
-    fn new_lowpass(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
-        let wc = (std::f64::consts::PI * cutoff_hz / sample_rate_hz).tan();
-        let b0 = (wc / (1.0 + wc)) as f32;
-        let b1 = b0;
-        let a1 = ((wc - 1.0) / (1.0 + wc)) as f32;
-        Self {
-            b0,
-            b1,
-            a1,
-            x1: 0.0,
-            y1: 0.0,
-        }
-    }
-
-    fn new_highpass(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
-        let wc = (std::f64::consts::PI * cutoff_hz / sample_rate_hz).tan();
-        let b0 = (1.0 / (1.0 + wc)) as f32;
-        let b1 = (-1.0 / (1.0 + wc)) as f32;
-        let a1 = ((wc - 1.0) / (1.0 + wc)) as f32;
-        Self {
-            b0,
-            b1,
-            a1,
-            x1: 0.0,
-            y1: 0.0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.y1 = 0.0;
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1;
-        self.x1 = x;
-        self.y1 = y;
-        y
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct MonoBiquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    x1: f32,
-    x2: f32,
-    y1: f32,
-    y2: f32,
-}
-
-impl MonoBiquad {
-    fn new_lowpass(cutoff_hz: f64, sample_rate_hz: f64, q: f64) -> Self {
-        let omega = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate_hz;
-        let sin_o = omega.sin();
-        let cos_o = omega.cos();
-        let alpha = sin_o / (2.0 * q);
-        let b0 = (1.0 - cos_o) / 2.0;
-        let b1 = 1.0 - cos_o;
-        let b2 = (1.0 - cos_o) / 2.0;
-        let a0 = 1.0 + alpha;
-        let a1 = -2.0 * cos_o;
-        let a2 = 1.0 - alpha;
-        Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
-    fn new_highpass(cutoff_hz: f64, sample_rate_hz: f64, q: f64) -> Self {
-        let omega = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate_hz;
-        let sin_o = omega.sin();
-        let cos_o = omega.cos();
-        let alpha = sin_o / (2.0 * q);
-        let b0 = (1.0 + cos_o) / 2.0;
-        let b1 = -(1.0 + cos_o);
-        let b2 = (1.0 + cos_o) / 2.0;
-        let a0 = 1.0 + alpha;
-        let a1 = -2.0 * cos_o;
-        let a2 = 1.0 - alpha;
-        Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.x2 = 0.0;
-        self.y1 = 0.0;
-        self.y2 = 0.0;
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        y
-    }
-}
-
-/// 3rd-order Butterworth-like HPF (120 Hz) + LPF (4300 Hz) for PC-98 BEEP / BEEP PCM demodulation.
-#[derive(Debug, Clone, Copy)]
-struct PcSpeakerOutputFilter {
-    hpf1: MonoFirstOrderFilter,
-    hpf2: MonoBiquad,
-    lpf1: MonoFirstOrderFilter,
-    lpf2: MonoBiquad,
-}
-
-impl PcSpeakerOutputFilter {
-    fn new(sample_rate_hz: f64) -> Self {
-        Self {
-            hpf1: MonoFirstOrderFilter::new_highpass(BEEP_HPF_CUTOFF_HZ, sample_rate_hz),
-            hpf2: MonoBiquad::new_highpass(BEEP_HPF_CUTOFF_HZ, sample_rate_hz, 1.0),
-            lpf1: MonoFirstOrderFilter::new_lowpass(BEEP_LPF_CUTOFF_HZ, sample_rate_hz),
-            lpf2: MonoBiquad::new_lowpass(BEEP_LPF_CUTOFF_HZ, sample_rate_hz, 1.0),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.hpf1.reset();
-        self.hpf2.reset();
-        self.lpf1.reset();
-        self.lpf2.reset();
-    }
-
-    #[inline]
-    fn process(&mut self, mut x: f32) -> f32 {
-        x = self.hpf1.process(x);
-        x = self.hpf2.process(x);
-        x = self.lpf1.process(x);
-        x = self.lpf2.process(x);
-        x
-    }
-}
 
 #[derive(Debug)]
 pub struct PcSpeaker {
@@ -225,12 +73,6 @@ pub struct PcSpeaker {
     volume: f32,
     output_filter_enabled: bool,
     output_filter: PcSpeakerOutputFilter,
-}
-
-impl Default for PcSpeaker {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl PcSpeaker {
@@ -492,6 +334,182 @@ impl PcSpeaker {
             let w_idx = offset_i + k;
             self.waveform[w_idx] += delta * self.sinc_lut[lut_idx];
         }
+    }
+}
+
+impl Default for PcSpeaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonoFirstOrderFilter {
+    b0: f32,
+    b1: f32,
+    a1: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl MonoFirstOrderFilter {
+    fn new_lowpass(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
+        let wc = (std::f64::consts::PI * cutoff_hz / sample_rate_hz).tan();
+        let b0 = (wc / (1.0 + wc)) as f32;
+        let b1 = b0;
+        let a1 = ((wc - 1.0) / (1.0 + wc)) as f32;
+        Self {
+            b0,
+            b1,
+            a1,
+            x1: 0.0,
+            y1: 0.0,
+        }
+    }
+
+    fn new_highpass(cutoff_hz: f64, sample_rate_hz: f64) -> Self {
+        let wc = (std::f64::consts::PI * cutoff_hz / sample_rate_hz).tan();
+        let b0 = (1.0 / (1.0 + wc)) as f32;
+        let b1 = (-1.0 / (1.0 + wc)) as f32;
+        let a1 = ((wc - 1.0) / (1.0 + wc)) as f32;
+        Self {
+            b0,
+            b1,
+            a1,
+            x1: 0.0,
+            y1: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 - self.a1 * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonoBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl MonoBiquad {
+    fn new_lowpass(cutoff_hz: f64, sample_rate_hz: f64, q: f64) -> Self {
+        let omega = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate_hz;
+        let sin_o = omega.sin();
+        let cos_o = omega.cos();
+        let alpha = sin_o / (2.0 * q);
+        let b0 = (1.0 - cos_o) / 2.0;
+        let b1 = 1.0 - cos_o;
+        let b2 = (1.0 - cos_o) / 2.0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_o;
+        let a2 = 1.0 - alpha;
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn new_highpass(cutoff_hz: f64, sample_rate_hz: f64, q: f64) -> Self {
+        let omega = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate_hz;
+        let sin_o = omega.sin();
+        let cos_o = omega.cos();
+        let alpha = sin_o / (2.0 * q);
+        let b0 = (1.0 + cos_o) / 2.0;
+        let b1 = -(1.0 + cos_o);
+        let b2 = (1.0 + cos_o) / 2.0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_o;
+        let a2 = 1.0 - alpha;
+        Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// 3rd-order Butterworth-like HPF (120 Hz) + LPF (4300 Hz) for PC-98 BEEP / BEEP PCM demodulation.
+#[derive(Debug, Clone, Copy)]
+struct PcSpeakerOutputFilter {
+    hpf1: MonoFirstOrderFilter,
+    hpf2: MonoBiquad,
+    lpf1: MonoFirstOrderFilter,
+    lpf2: MonoBiquad,
+}
+
+impl PcSpeakerOutputFilter {
+    fn new(sample_rate_hz: f64) -> Self {
+        Self {
+            hpf1: MonoFirstOrderFilter::new_highpass(BEEP_HPF_CUTOFF_HZ, sample_rate_hz),
+            hpf2: MonoBiquad::new_highpass(BEEP_HPF_CUTOFF_HZ, sample_rate_hz, 1.0),
+            lpf1: MonoFirstOrderFilter::new_lowpass(BEEP_LPF_CUTOFF_HZ, sample_rate_hz),
+            lpf2: MonoBiquad::new_lowpass(BEEP_LPF_CUTOFF_HZ, sample_rate_hz, 1.0),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hpf1.reset();
+        self.hpf2.reset();
+        self.lpf1.reset();
+        self.lpf2.reset();
+    }
+
+    #[inline]
+    fn process(&mut self, mut x: f32) -> f32 {
+        x = self.hpf1.process(x);
+        x = self.hpf2.process(x);
+        x = self.lpf1.process(x);
+        x = self.lpf2.process(x);
+        x
     }
 }
 

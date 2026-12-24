@@ -8,130 +8,6 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::Path;
 
-/// Copies a Rust UTF-8 string (+ NUL terminator) into a caller-supplied C buffer using the
-/// standard two-phase length query / buffer-too-small protocol.
-pub(crate) unsafe fn copy_utf8_to_c_buf(
-    text: &str,
-    dst: *mut u8,
-    dst_cap: u32,
-    out_len: *mut u32,
-) -> Result<(), (QbStatus, String)> {
-    let bytes = text.as_bytes();
-    let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
-        (
-            QbStatus::QB_ERR_INVALID_STATE,
-            "UTF-8 text exceeds u32 length".to_string(),
-        )
-    })?;
-
-    if !out_len.is_null() {
-        // SAFETY: caller promised `out_len` is valid for writes.
-        unsafe {
-            *out_len = len_u32;
-        }
-    }
-
-    if dst.is_null() {
-        if dst_cap == 0 && !out_len.is_null() {
-            return Ok(());
-        }
-        return Err((
-            QbStatus::QB_ERR_NULL_PTR,
-            "dst must not be NULL unless dst_cap == 0 with non-NULL out_len".to_string(),
-        ));
-    }
-
-    let needed = bytes.len().saturating_add(1);
-    if (dst_cap as usize) < needed {
-        return Err((
-            QbStatus::QB_ERR_BUFFER_TOO_SMALL,
-            format!("Buffer too small: need {needed} bytes (including NUL), got {dst_cap}"),
-        ));
-    }
-
-    // SAFETY: caller promised `dst` is writable for `dst_cap >= needed` bytes.
-    unsafe {
-        if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        }
-        *dst.add(bytes.len()) = 0;
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn write_borrowed_framebuffer(
-    fb: &FrameBuffer,
-    out_ptr: *mut *const u32,
-    out_width: *mut u32,
-    out_height: *mut u32,
-    out_stride_bytes: *mut u32,
-) -> Result<(), (QbStatus, String)> {
-    if out_ptr.is_null() {
-        return Err((
-            QbStatus::QB_ERR_NULL_PTR,
-            "out_ptr must not be NULL".to_string(),
-        ));
-    }
-
-    let (ptr, w, h, stride) = if fb.pixels.is_empty() || fb.width == 0 || fb.height == 0 {
-        (std::ptr::null(), 0u32, 0u32, 0u32)
-    } else {
-        (fb.pixels.as_ptr(), fb.width, fb.height, fb.stride as u32)
-    };
-
-    // SAFETY: caller promised non-NULL output pointers are valid for writes.
-    unsafe {
-        *out_ptr = ptr;
-        if !out_width.is_null() {
-            *out_width = w;
-        }
-        if !out_height.is_null() {
-            *out_height = h;
-        }
-        if !out_stride_bytes.is_null() {
-            *out_stride_bytes = stride;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) unsafe fn write_borrowed_audio(
-    samples: &[f32],
-    out_ptr: *mut *const f32,
-    out_sample_count: *mut u32,
-    out_sample_rate: *mut u32,
-) -> Result<(), (QbStatus, String)> {
-    if out_ptr.is_null() {
-        return Err((
-            QbStatus::QB_ERR_NULL_PTR,
-            "out_ptr must not be NULL".to_string(),
-        ));
-    }
-    let count = u32::try_from(samples.len()).map_err(|_| {
-        (
-            QbStatus::QB_ERR_INVALID_STATE,
-            "Audio buffer length exceeds u32".to_string(),
-        )
-    })?;
-    let ptr = if samples.is_empty() {
-        std::ptr::null()
-    } else {
-        samples.as_ptr()
-    };
-
-    // SAFETY: caller promised non-NULL output pointers are valid for writes.
-    unsafe {
-        *out_ptr = ptr;
-        if !out_sample_count.is_null() {
-            *out_sample_count = count;
-        }
-        if !out_sample_rate.is_null() {
-            *out_sample_rate = QB_AUDIO_SAMPLE_RATE;
-        }
-    }
-    Ok(())
-}
-
 // --- Input API ---
 
 /// Queues a deterministic PC-98 7-bit keyboard event (`scan_code_7bit` in `0x00..=0x7F`).
@@ -607,4 +483,128 @@ pub unsafe extern "C" fn qb_read_text_screen_utf8(
         };
         unsafe { copy_utf8_to_c_buf(&text, dst_buf, dst_cap, out_len) }
     })
+}
+
+/// Copies a Rust UTF-8 string (+ NUL terminator) into a caller-supplied C buffer using the
+/// standard two-phase length query / buffer-too-small protocol.
+pub(crate) unsafe fn copy_utf8_to_c_buf(
+    text: &str,
+    dst: *mut u8,
+    dst_cap: u32,
+    out_len: *mut u32,
+) -> Result<(), (QbStatus, String)> {
+    let bytes = text.as_bytes();
+    let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+        (
+            QbStatus::QB_ERR_INVALID_STATE,
+            "UTF-8 text exceeds u32 length".to_string(),
+        )
+    })?;
+
+    if !out_len.is_null() {
+        // SAFETY: caller promised `out_len` is valid for writes.
+        unsafe {
+            *out_len = len_u32;
+        }
+    }
+
+    if dst.is_null() {
+        if dst_cap == 0 && !out_len.is_null() {
+            return Ok(());
+        }
+        return Err((
+            QbStatus::QB_ERR_NULL_PTR,
+            "dst must not be NULL unless dst_cap == 0 with non-NULL out_len".to_string(),
+        ));
+    }
+
+    let needed = bytes.len().saturating_add(1);
+    if (dst_cap as usize) < needed {
+        return Err((
+            QbStatus::QB_ERR_BUFFER_TOO_SMALL,
+            format!("Buffer too small: need {needed} bytes (including NUL), got {dst_cap}"),
+        ));
+    }
+
+    // SAFETY: caller promised `dst` is writable for `dst_cap >= needed` bytes.
+    unsafe {
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        *dst.add(bytes.len()) = 0;
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn write_borrowed_framebuffer(
+    fb: &FrameBuffer,
+    out_ptr: *mut *const u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_stride_bytes: *mut u32,
+) -> Result<(), (QbStatus, String)> {
+    if out_ptr.is_null() {
+        return Err((
+            QbStatus::QB_ERR_NULL_PTR,
+            "out_ptr must not be NULL".to_string(),
+        ));
+    }
+
+    let (ptr, w, h, stride) = if fb.pixels.is_empty() || fb.width == 0 || fb.height == 0 {
+        (std::ptr::null(), 0u32, 0u32, 0u32)
+    } else {
+        (fb.pixels.as_ptr(), fb.width, fb.height, fb.stride as u32)
+    };
+
+    // SAFETY: caller promised non-NULL output pointers are valid for writes.
+    unsafe {
+        *out_ptr = ptr;
+        if !out_width.is_null() {
+            *out_width = w;
+        }
+        if !out_height.is_null() {
+            *out_height = h;
+        }
+        if !out_stride_bytes.is_null() {
+            *out_stride_bytes = stride;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn write_borrowed_audio(
+    samples: &[f32],
+    out_ptr: *mut *const f32,
+    out_sample_count: *mut u32,
+    out_sample_rate: *mut u32,
+) -> Result<(), (QbStatus, String)> {
+    if out_ptr.is_null() {
+        return Err((
+            QbStatus::QB_ERR_NULL_PTR,
+            "out_ptr must not be NULL".to_string(),
+        ));
+    }
+    let count = u32::try_from(samples.len()).map_err(|_| {
+        (
+            QbStatus::QB_ERR_INVALID_STATE,
+            "Audio buffer length exceeds u32".to_string(),
+        )
+    })?;
+    let ptr = if samples.is_empty() {
+        std::ptr::null()
+    } else {
+        samples.as_ptr()
+    };
+
+    // SAFETY: caller promised non-NULL output pointers are valid for writes.
+    unsafe {
+        *out_ptr = ptr;
+        if !out_sample_count.is_null() {
+            *out_sample_count = count;
+        }
+        if !out_sample_rate.is_null() {
+            *out_sample_rate = QB_AUDIO_SAMPLE_RATE;
+        }
+    }
+    Ok(())
 }

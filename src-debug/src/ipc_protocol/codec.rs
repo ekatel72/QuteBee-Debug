@@ -60,6 +60,18 @@ pub fn encode_frame_meta(out: &FrameOutput) -> Vec<u8> {
     buf
 }
 
+/// Encodes `RunResult` into 32 bytes matching `CQbRunResult`.
+pub fn encode_run_result(res: RunResult, total_cycles: u64) -> Vec<u8> {
+    let (stop_reason, break_id) = stop_reason_to_wire(res.stop_reason);
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&res.executed_instructions.to_le_bytes());
+    buf.extend_from_slice(&res.executed_cycles.to_le_bytes());
+    buf.extend_from_slice(&total_cycles.to_le_bytes());
+    buf.extend_from_slice(&stop_reason.to_le_bytes());
+    buf.extend_from_slice(&break_id.to_le_bytes());
+    buf
+}
+
 pub(crate) fn encode_empty_frame_meta(session: &DebugSession) -> Vec<u8> {
     let mut buf = Vec::with_capacity(56);
     buf.extend_from_slice(&session.core().frame_number().to_le_bytes());
@@ -70,18 +82,6 @@ pub(crate) fn encode_empty_frame_meta(session: &DebugSession) -> Vec<u8> {
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&[0u8; 8]);
-    buf
-}
-
-/// Encodes `RunResult` into 32 bytes matching `CQbRunResult`.
-pub fn encode_run_result(res: RunResult, total_cycles: u64) -> Vec<u8> {
-    let (stop_reason, break_id) = stop_reason_to_wire(res.stop_reason);
-    let mut buf = Vec::with_capacity(32);
-    buf.extend_from_slice(&res.executed_instructions.to_le_bytes());
-    buf.extend_from_slice(&res.executed_cycles.to_le_bytes());
-    buf.extend_from_slice(&total_cycles.to_le_bytes());
-    buf.extend_from_slice(&stop_reason.to_le_bytes());
-    buf.extend_from_slice(&break_id.to_le_bytes());
     buf
 }
 

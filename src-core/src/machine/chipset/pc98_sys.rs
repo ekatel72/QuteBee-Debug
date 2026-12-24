@@ -6,11 +6,6 @@
 
 pub const PC98_DEFAULT_DIPSW: [u8; 3] = [0x3E, 0xE3, 0x7B];
 
-#[inline]
-fn has_even_parity(v: u8) -> bool {
-    (v.count_ones() & 1) == 0
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct Pc98Nmi {
     pub enabled: bool,
@@ -96,12 +91,6 @@ pub struct Pc98DipSw {
     pub beep_vol: u8,
 }
 
-impl Default for Pc98DipSw {
-    fn default() -> Self {
-        Self::new(PC98_DEFAULT_DIPSW)
-    }
-}
-
 impl Pc98DipSw {
     pub fn new(sw: [u8; 3]) -> Self {
         Self { sw, beep_vol: 3 }
@@ -180,6 +169,12 @@ impl Pc98DipSw {
     }
 }
 
+impl Default for Pc98DipSw {
+    fn default() -> Self {
+        Self::new(PC98_DEFAULT_DIPSW)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Pc98NecIoAction {
     pub itf_bank: Option<bool>,
@@ -198,12 +193,6 @@ pub struct Pc98NecIo {
     pub bank_a0000: u8,
     pub port0467: u8,
     initial_mem_hole_15m: bool,
-}
-
-impl Default for Pc98NecIo {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98NecIo {
@@ -299,19 +288,19 @@ impl Pc98NecIo {
     }
 }
 
+impl Default for Pc98NecIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Pc98Artic;
 
 impl Pc98Artic {
     pub const PC98_PORTS: &'static [u16] = &[0x5C, 0x5D, 0x5E, 0x5F];
-    const ARTIC_HZ: f64 = 307_200.0;
 
-    fn counter(cpu_cycles: u64, cpu_freq: u64) -> u32 {
-        if cpu_freq == 0 {
-            return 0;
-        }
-        ((cpu_cycles as f64 * Self::ARTIC_HZ) / cpu_freq as f64) as u32
-    }
+    const ARTIC_HZ: f64 = 307_200.0;
 
     pub fn read(&self, portnum: u16, cpu_cycles: u64, cpu_freq: u64) -> u8 {
         let cnt = Self::counter(cpu_cycles, cpu_freq);
@@ -324,18 +313,19 @@ impl Pc98Artic {
     }
 
     pub fn write(&mut self, _portnum: u16, _value: u8) {}
+
+    fn counter(cpu_cycles: u64, cpu_freq: u64) -> u32 {
+        if cpu_freq == 0 {
+            return 0;
+        }
+        ((cpu_cycles as f64 * Self::ARTIC_HZ) / cpu_freq as f64) as u32
+    }
 }
 
 /// Minimal RS-232C (8251A) I/O stub (`0x30`/`0x32`).
 #[derive(Debug, Clone)]
 pub struct Pc98P3Stubs {
     rs232c_status: u8,
-}
-
-impl Default for Pc98P3Stubs {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Pc98P3Stubs {
@@ -364,6 +354,12 @@ impl Pc98P3Stubs {
     }
 
     pub fn write_rs232c(&mut self, _portnum: u16, _value: u8) {}
+}
+
+impl Default for Pc98P3Stubs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -395,6 +391,11 @@ impl Pc98SystemIo {
         self.necio.reset();
         self.stubs.reset();
     }
+}
+
+#[inline]
+fn has_even_parity(v: u8) -> bool {
+    (v.count_ones() & 1) == 0
 }
 
 #[cfg(test)]

@@ -12,7 +12,9 @@ use qutebee_core::input_adapter::InputProcessor;
 use qutebee_core::machine::MachineConfig;
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::{EmuInputEvent, EmuInputKind, FrameBuffer, FrameCaptureOptions};
-use qutebee_core::types::{MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, SAMPLE_RATE};
+use qutebee_core::types::{
+    DEBUG2_FIRED, MAX_AUDIO_FRAMES_PER_VIDEO_FRAME, PC98_DEFAULT_SPEED, SAMPLE_RATE,
+};
 use qutebee_debug::ipc_protocol::{
     decode_step_stop_reason, dispatch_session_command, is_stepping_opcode, stop_reason_to_wire,
     IpcControlState, IpcFrame, IPC_ERR_INVALID_ARG, IPC_ERR_INVALID_STATE,
@@ -30,13 +32,12 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(debug_assertions)]
+use qutebee_core::types::LOGGING_ENABLED;
+
 const EMU_THREAD_NAME: &str = "qutebee-emu";
 const AUTO_FLUSH_DELAY: Duration = Duration::from_secs(1);
 const ACTIVITY_HOLD_FRAMES: u8 = 6; // ~100ms LED hold at 60 FPS
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|err| err.into_inner())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunnerControlMode {
@@ -168,19 +169,6 @@ pub struct RemoteBridge {
     egui_ctx: egui::Context,
 }
 
-impl Clone for RemoteBridge {
-    fn clone(&self) -> Self {
-        Self {
-            cmd_tx: self.cmd_tx.clone(),
-            running: Arc::clone(&self.running),
-            remote_shutdown: Arc::clone(&self.remote_shutdown),
-            status: Arc::clone(&self.status),
-            pause_sync: Arc::clone(&self.pause_sync),
-            egui_ctx: self.egui_ctx.clone(),
-        }
-    }
-}
-
 impl RemoteBridge {
     pub fn set_ipc_endpoint(&self, endpoint: Option<String>) {
         lock_unpoisoned(&self.status).ipc_endpoint = endpoint;
@@ -262,6 +250,19 @@ impl RemoteBridge {
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Close);
         self.egui_ctx.request_repaint();
+    }
+}
+
+impl Clone for RemoteBridge {
+    fn clone(&self) -> Self {
+        Self {
+            cmd_tx: self.cmd_tx.clone(),
+            running: Arc::clone(&self.running),
+            remote_shutdown: Arc::clone(&self.remote_shutdown),
+            status: Arc::clone(&self.status),
+            pause_sync: Arc::clone(&self.pause_sync),
+            egui_ctx: self.egui_ctx.clone(),
+        }
     }
 }
 
@@ -505,6 +506,31 @@ impl EmulatorRunner {
         self.push_inputs_inner(events, end_ticks_ms, true);
     }
 
+    pub fn poll_latest_frame(&mut self, ticks_ms: u64) -> Option<FrameBuffer> {
+        let fb = lock_unpoisoned(&self.latest_frame).take();
+        if fb.is_some() {
+            self.input_processor.set_start_ticks(ticks_ms);
+        }
+        fb
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
+        self.running.store(false, Ordering::Relaxed);
+        let (_, cv) = &*self.pause_sync;
+        cv.notify_all();
+        self.audio.take();
+        if let Some(handle) = self.emu_thread.take() {
+            if handle.join().is_err() {
+                log::error!("Emulator thread panicked");
+            }
+        }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
+    }
+
     fn push_inputs_inner(
         &mut self,
         events: Vec<EmuInputEvent>,
@@ -536,14 +562,12 @@ impl EmulatorRunner {
         if self.input_processor.debug1_pressed() {
             #[cfg(debug_assertions)]
             {
-                use qutebee_core::types::LOGGING_ENABLED;
                 let next = !LOGGING_ENABLED.load(Ordering::Relaxed);
                 LOGGING_ENABLED.store(next, Ordering::Relaxed);
                 log::debug!("[EMU] F11 toggled: LOGGING_ENABLED={next}");
             }
         }
         if self.input_processor.debug2_pressed() {
-            use qutebee_core::types::DEBUG2_FIRED;
             DEBUG2_FIRED.store(true, Ordering::Relaxed);
             log::info!("[EMU] F12 probe triggered");
         }
@@ -553,30 +577,11 @@ impl EmulatorRunner {
             lock_unpoisoned(&self.input_events).extend(new_events);
         }
     }
+}
 
-    pub fn poll_latest_frame(&mut self, ticks_ms: u64) -> Option<FrameBuffer> {
-        let fb = lock_unpoisoned(&self.latest_frame).take();
-        if fb.is_some() {
-            self.input_processor.set_start_ticks(ticks_ms);
-        }
-        fb
-    }
-
-    pub fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(EmuCommand::Shutdown);
-        self.running.store(false, Ordering::Relaxed);
-        let (_, cv) = &*self.pause_sync;
-        cv.notify_all();
-        self.audio.take();
-        if let Some(handle) = self.emu_thread.take() {
-            if handle.join().is_err() {
-                log::error!("Emulator thread panicked");
-            }
-        }
-    }
-
-    pub fn quit_requested(&self) -> bool {
-        self.input_processor.quit_requested() || !self.running.load(Ordering::Relaxed)
+impl Drop for EmulatorRunner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -597,39 +602,6 @@ struct CommandEffects {
     status_changed: bool,
     last_error: Option<String>,
     clear_error: bool,
-}
-
-fn update_activity_hold(
-    hold: &mut [(DiskActivityKind, u8); 2],
-    raw: [DiskActivityKind; 2],
-) -> [DiskActivityKind; 2] {
-    let mut out = [DiskActivityKind::Idle; 2];
-    for i in 0..2 {
-        match raw[i] {
-            DiskActivityKind::Write => {
-                hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
-            }
-            DiskActivityKind::Read => {
-                if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
-                    hold[i].1 = hold[i].1.saturating_sub(1);
-                } else {
-                    hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
-                }
-            }
-            DiskActivityKind::Idle => {
-                if hold[i].1 > 0 {
-                    hold[i].1 -= 1;
-                    if hold[i].1 == 0 {
-                        hold[i].0 = DiskActivityKind::Idle;
-                    }
-                } else {
-                    hold[i].0 = DiskActivityKind::Idle;
-                }
-            }
-        }
-        out[i] = hold[i].0;
-    }
-    out
 }
 
 struct EmuThreadState {
@@ -1209,8 +1181,39 @@ impl EmuThreadState {
     }
 }
 
-impl Drop for EmulatorRunner {
-    fn drop(&mut self) {
-        self.shutdown();
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn update_activity_hold(
+    hold: &mut [(DiskActivityKind, u8); 2],
+    raw: [DiskActivityKind; 2],
+) -> [DiskActivityKind; 2] {
+    let mut out = [DiskActivityKind::Idle; 2];
+    for i in 0..2 {
+        match raw[i] {
+            DiskActivityKind::Write => {
+                hold[i] = (DiskActivityKind::Write, ACTIVITY_HOLD_FRAMES);
+            }
+            DiskActivityKind::Read => {
+                if hold[i].0 == DiskActivityKind::Write && hold[i].1 > 0 {
+                    hold[i].1 = hold[i].1.saturating_sub(1);
+                } else {
+                    hold[i] = (DiskActivityKind::Read, ACTIVITY_HOLD_FRAMES);
+                }
+            }
+            DiskActivityKind::Idle => {
+                if hold[i].1 > 0 {
+                    hold[i].1 -= 1;
+                    if hold[i].1 == 0 {
+                        hold[i].0 = DiskActivityKind::Idle;
+                    }
+                } else {
+                    hold[i].0 = DiskActivityKind::Idle;
+                }
+            }
+        }
+        out[i] = hold[i].0;
     }
+    out
 }

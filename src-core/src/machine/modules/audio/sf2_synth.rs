@@ -6,22 +6,35 @@
 // analysis-friendly raw/decoded MIDI trace ring buffers.
 
 use crate::types::SAMPLE_RATE;
+
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+
 use std::collections::{BTreeMap, VecDeque};
+
 use std::fmt;
+
 use std::fs::{self, File};
+
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+
 use std::path::{Path, PathBuf};
+
 use std::sync::{Arc, Mutex, OnceLock};
+
 use std::time::SystemTime;
 
 /// Buffered I/O capacity for streaming large SoundFont 2 files (e.g. 395MB Timbres of Heaven).
 const SF2_READ_BUF_BYTES: usize = 4 * 1024 * 1024;
+
 /// Upper cap for un-drained audio buffer (1 second of stereo 48kHz).
 const MAX_BUFFERED_SAMPLES: usize = (SAMPLE_RATE as usize) * 2;
+
 const MAX_SYNC_FRAMES_PER_CALL: usize = 4800;
+
 const MAX_SYSEX_LEN: usize = 4096;
+
 const MAX_TRACE_RAW_BYTES: usize = 4096;
+
 const MAX_TRACE_EVENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,27 +117,10 @@ impl Sf2Metadata {
     }
 }
 
-struct LoadedSoundFontInner {
-    sound_font: Arc<SoundFont>,
-    metadata: Sf2Metadata,
-    path: Option<PathBuf>,
-}
-
 /// Cloneable handle to a loaded SoundFont 2 bank. Cloning is O(1) (`Arc::clone`).
 #[derive(Clone)]
 pub struct LoadedSoundFont {
     inner: Arc<LoadedSoundFontInner>,
-}
-
-impl fmt::Debug for LoadedSoundFont {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadedSoundFont")
-            .field("name", &self.inner.metadata.name)
-            .field("file_size", &self.inner.metadata.file_size)
-            .field("presets", &self.inner.metadata.preset_count)
-            .field("path", &self.inner.path)
-            .finish()
-    }
 }
 
 impl LoadedSoundFont {
@@ -141,606 +137,15 @@ impl LoadedSoundFont {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Sf2CacheKey {
-    canonical_path: PathBuf,
-    file_size: u64,
-    modified: Option<SystemTime>,
-}
-
-struct Sf2CacheEntry {
-    key: Sf2CacheKey,
-    loaded: LoadedSoundFont,
-}
-
-/// Process-wide single-slot cache so huge SF2 files (e.g. 395MB Timbres of Heaven)
-/// are not re-parsed on emulator Apply & Restart when the file is unchanged.
-fn sf2_cache() -> &'static Mutex<Option<Sf2CacheEntry>> {
-    static CACHE: OnceLock<Mutex<Option<Sf2CacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-/// Clears the process-wide SF2 cache (releasing RAM immediately if no synth holds it).
-pub fn clear_sf2_cache() {
-    if let Ok(mut guard) = sf2_cache().lock() {
-        *guard = None;
+impl fmt::Debug for LoadedSoundFont {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedSoundFont")
+            .field("name", &self.inner.metadata.name)
+            .field("file_size", &self.inner.metadata.file_size)
+            .field("presets", &self.inner.metadata.preset_count)
+            .field("path", &self.inner.path)
+            .finish()
     }
-}
-
-fn read_exact_u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_fourcc<R: Read>(r: &mut R) -> io::Result<[u8; 4]> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(b)
-}
-
-fn parse_c_str(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
-}
-
-/// Fast RIFF/SF2 header + `phdr` probe.
-/// Seeks directly past the `sdta` audio sample pool so even 400MB+ files probe in <1 ms.
-pub fn probe_sf2_file(path: &Path) -> Result<Sf2Metadata, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("Failed to stat SoundFont '{}': {e}", path.display()))?;
-    let file_size = meta.len();
-    if file_size < 12 {
-        return Err("File is too small to be a SoundFont 2 (.sf2)".to_string());
-    }
-
-    let mut file = File::open(path)
-        .map_err(|e| format!("Failed to open SoundFont '{}': {e}", path.display()))?;
-
-    let riff = read_fourcc(&mut file).map_err(|e| format!("I/O error reading RIFF: {e}"))?;
-    let riff_size =
-        read_exact_u32_le(&mut file).map_err(|e| format!("I/O error reading RIFF size: {e}"))?;
-    let form = read_fourcc(&mut file).map_err(|e| format!("I/O error reading form type: {e}"))?;
-    if &riff != b"RIFF" || &form != b"sfbk" {
-        return Err("Not a valid RIFF/sfbk SoundFont 2 file".to_string());
-    }
-
-    let riff_end = (8u64 + u64::from(riff_size)).min(file_size);
-    let mut name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("SoundFont")
-        .to_string();
-    let mut version_major = 2u16;
-    let mut version_minor = 0u16;
-    let mut has_smpl = false;
-    let mut has_sm24 = false;
-    let mut presets = Sf2PresetSet::default();
-
-    while file.stream_position().unwrap_or(riff_end) + 8 <= riff_end {
-        let chunk_start = file
-            .stream_position()
-            .map_err(|e| format!("Seek error: {e}"))?;
-        let ckid = read_fourcc(&mut file).map_err(|e| format!("Read chunk ID failed: {e}"))?;
-        let cksz =
-            read_exact_u32_le(&mut file).map_err(|e| format!("Read chunk size failed: {e}"))?;
-        let next_pos = chunk_start
-            .saturating_add(8)
-            .saturating_add(u64::from(cksz))
-            .saturating_add(u64::from(cksz & 1));
-
-        if &ckid == b"LIST" && cksz >= 4 {
-            let list_type =
-                read_fourcc(&mut file).map_err(|e| format!("Read LIST type failed: {e}"))?;
-            let list_end = (chunk_start + 8 + u64::from(cksz)).min(riff_end);
-
-            match &list_type {
-                b"INFO" => {
-                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
-                        let spos = file.stream_position().unwrap_or(list_end);
-                        let sid = match read_fourcc(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        let ssz = match read_exact_u32_le(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        let snext = spos
-                            .saturating_add(8)
-                            .saturating_add(u64::from(ssz))
-                            .saturating_add(u64::from(ssz & 1));
-                        if &sid == b"ifil" && ssz >= 4 {
-                            let mut v = [0u8; 4];
-                            if file.read_exact(&mut v).is_ok() {
-                                version_major = u16::from_le_bytes([v[0], v[1]]);
-                                version_minor = u16::from_le_bytes([v[2], v[3]]);
-                            }
-                        } else if &sid == b"INAM" && ssz > 0 {
-                            let to_read = (ssz as usize).min(256);
-                            let mut buf = vec![0u8; to_read];
-                            if file.read_exact(&mut buf).is_ok() {
-                                let parsed = parse_c_str(&buf);
-                                if !parsed.is_empty() {
-                                    name = parsed;
-                                }
-                            }
-                        }
-                        if file.seek(SeekFrom::Start(snext)).is_err() {
-                            break;
-                        }
-                    }
-                }
-                b"sdta" => {
-                    // Only inspect subchunk headers; seek past raw PCM bytes without reading them.
-                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
-                        let spos = file.stream_position().unwrap_or(list_end);
-                        let sid = match read_fourcc(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        let ssz = match read_exact_u32_le(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        if &sid == b"smpl" && ssz >= 2 {
-                            has_smpl = true;
-                        } else if &sid == b"sm24" && ssz > 0 {
-                            has_sm24 = true;
-                        }
-                        let snext = spos
-                            .saturating_add(8)
-                            .saturating_add(u64::from(ssz))
-                            .saturating_add(u64::from(ssz & 1));
-                        if file.seek(SeekFrom::Start(snext)).is_err() {
-                            break;
-                        }
-                    }
-                }
-                b"pdta" => {
-                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
-                        let spos = file.stream_position().unwrap_or(list_end);
-                        let sid = match read_fourcc(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        let ssz = match read_exact_u32_le(&mut file) {
-                            Ok(v) => v,
-                            Err(_) => break,
-                        };
-                        let snext = spos
-                            .saturating_add(8)
-                            .saturating_add(u64::from(ssz))
-                            .saturating_add(u64::from(ssz & 1));
-                        if &sid == b"phdr" && ssz >= 76 {
-                            let len = (ssz as usize).min(4 * 1024 * 1024);
-                            let mut phdr = vec![0u8; len];
-                            if file.read_exact(&mut phdr).is_ok() {
-                                let count = phdr.len() / 38;
-                                // Last record is the EOP sentinel.
-                                for i in 0..count.saturating_sub(1) {
-                                    let off = i * 38;
-                                    let preset =
-                                        u16::from_le_bytes([phdr[off + 20], phdr[off + 21]]);
-                                    let bank = u16::from_le_bytes([phdr[off + 22], phdr[off + 23]]);
-                                    let bag0 = u16::from_le_bytes([phdr[off + 24], phdr[off + 25]]);
-                                    let bag1 = u16::from_le_bytes([
-                                        phdr[off + 38 + 24],
-                                        phdr[off + 38 + 25],
-                                    ]);
-                                    if bag1 > bag0 && preset < 128 {
-                                        presets.insert(bank, preset as u8);
-                                    }
-                                }
-                            }
-                        }
-                        if file.seek(SeekFrom::Start(snext)).is_err() {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if next_pos <= chunk_start || file.seek(SeekFrom::Start(next_pos)).is_err() {
-            break;
-        }
-    }
-
-    if !has_smpl {
-        return Err("SoundFont does not contain a valid 16-bit PCM 'smpl' chunk".to_string());
-    }
-    if presets.preset_count() == 0 {
-        return Err("SoundFont contains no usable presets in 'phdr'".to_string());
-    }
-
-    let preset_count = presets.preset_count();
-    let bank_count = presets.bank_count();
-    Ok(Sf2Metadata {
-        name,
-        version_major,
-        version_minor,
-        file_size,
-        preset_count,
-        bank_count,
-        has_sm24,
-        presets,
-    })
-}
-
-/// Zero-copy streaming SF2 sanitizer used ONLY as a fallback if direct `SoundFont::new()`
-/// rejects a quirky SoundFont (e.g. 24-bit `sm24` chunk, empty copyright presets in `phdr`,
-/// ROM flag `0x8000` in `shdr`, or out-of-range loop markers).
-///
-/// The large `smpl` PCM payload is streamed directly from disk via `BufReader<File>`
-/// without ever duplicating it into RAM.
-struct SanitizingSf2Reader {
-    prefix: Vec<u8>,
-    prefix_pos: usize,
-    smpl_reader: BufReader<File>,
-    smpl_remaining: usize,
-    suffix: Vec<u8>,
-    suffix_pos: usize,
-}
-
-impl SanitizingSf2Reader {
-    fn open(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
-        let file_size = meta.len();
-        let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-
-        let riff = read_fourcc(&mut file).map_err(|e| format!("RIFF read failed: {e}"))?;
-        let riff_size =
-            read_exact_u32_le(&mut file).map_err(|e| format!("RIFF size failed: {e}"))?;
-        let form = read_fourcc(&mut file).map_err(|e| format!("form read failed: {e}"))?;
-        if &riff != b"RIFF" || &form != b"sfbk" {
-            return Err("Not a RIFF/sfbk file".to_string());
-        }
-        let riff_end = (8u64 + u64::from(riff_size)).min(file_size);
-
-        let mut info_body: Option<Vec<u8>> = None;
-        let mut smpl_offset: Option<u64> = None;
-        let mut smpl_size: u32 = 0;
-        let mut pdta_subchunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
-
-        while file.stream_position().unwrap_or(riff_end) + 8 <= riff_end {
-            let cpos = file
-                .stream_position()
-                .map_err(|e| format!("seek error: {e}"))?;
-            let ckid = read_fourcc(&mut file).map_err(|e| format!("chunk id error: {e}"))?;
-            let cksz =
-                read_exact_u32_le(&mut file).map_err(|e| format!("chunk size error: {e}"))?;
-            let next = cpos
-                .saturating_add(8)
-                .saturating_add(u64::from(cksz))
-                .saturating_add(u64::from(cksz & 1));
-
-            if &ckid == b"LIST" && cksz >= 4 {
-                let ltype = read_fourcc(&mut file).map_err(|e| format!("LIST type error: {e}"))?;
-                let lend = (cpos + 8 + u64::from(cksz)).min(riff_end);
-                match &ltype {
-                    b"INFO" => {
-                        let body_len = (cksz - 4) as usize;
-                        let mut buf = vec![0u8; body_len];
-                        file.read_exact(&mut buf)
-                            .map_err(|e| format!("INFO read failed: {e}"))?;
-                        info_body = Some(buf);
-                    }
-                    b"sdta" => {
-                        while file.stream_position().unwrap_or(lend) + 8 <= lend {
-                            let spos = file.stream_position().unwrap_or(lend);
-                            let sid = read_fourcc(&mut file)
-                                .map_err(|e| format!("sdta subchunk id error: {e}"))?;
-                            let ssz = read_exact_u32_le(&mut file)
-                                .map_err(|e| format!("sdta subchunk size error: {e}"))?;
-                            if &sid == b"smpl" {
-                                smpl_offset = Some(spos + 8);
-                                smpl_size = ssz & !1; // Ensure even number of bytes for 16-bit samples
-                            }
-                            let snext = spos
-                                .saturating_add(8)
-                                .saturating_add(u64::from(ssz))
-                                .saturating_add(u64::from(ssz & 1));
-                            file.seek(SeekFrom::Start(snext))
-                                .map_err(|e| format!("sdta seek failed: {e}"))?;
-                        }
-                    }
-                    b"pdta" => {
-                        while file.stream_position().unwrap_or(lend) + 8 <= lend {
-                            let spos = file.stream_position().unwrap_or(lend);
-                            let sid = read_fourcc(&mut file)
-                                .map_err(|e| format!("pdta subchunk id error: {e}"))?;
-                            let ssz = read_exact_u32_le(&mut file)
-                                .map_err(|e| format!("pdta subchunk size error: {e}"))?;
-                            let mut data = vec![0u8; ssz as usize];
-                            file.read_exact(&mut data)
-                                .map_err(|e| format!("pdta subchunk read failed: {e}"))?;
-                            pdta_subchunks.push((sid, data));
-                            let snext = spos
-                                .saturating_add(8)
-                                .saturating_add(u64::from(ssz))
-                                .saturating_add(u64::from(ssz & 1));
-                            file.seek(SeekFrom::Start(snext))
-                                .map_err(|e| format!("pdta seek failed: {e}"))?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if next <= cpos {
-                break;
-            }
-            file.seek(SeekFrom::Start(next))
-                .map_err(|e| format!("top-level seek failed: {e}"))?;
-        }
-
-        let Some(smpl_off) = smpl_offset else {
-            return Err("Missing 'smpl' chunk in SoundFont".to_string());
-        };
-        let smpl_samples = smpl_size / 2;
-        let info_data = info_body.unwrap_or_default();
-
-        // Sanitize `phdr` (drop empty presets) and `shdr` (clear ROM bits & clamp loop bounds).
-        for (sid, data) in &mut pdta_subchunks {
-            if sid == b"phdr" && data.len() >= 76 && data.len().is_multiple_of(38) {
-                let n = data.len() / 38;
-                let mut filtered = Vec::with_capacity(data.len());
-                for i in 0..(n - 1) {
-                    let off = i * 38;
-                    let b0 = u16::from_le_bytes([data[off + 24], data[off + 25]]);
-                    let b1 = u16::from_le_bytes([data[off + 38 + 24], data[off + 38 + 25]]);
-                    if b1 > b0 {
-                        filtered.extend_from_slice(&data[off..off + 38]);
-                    }
-                }
-                // Keep trailing EOP sentinel record
-                filtered.extend_from_slice(&data[(n - 1) * 38..]);
-                *data = filtered;
-            } else if sid == b"shdr" && data.len() >= 92 && data.len().is_multiple_of(46) {
-                let n = data.len() / 46;
-                for i in 0..(n - 1) {
-                    let off = i * 46;
-                    let mut st = u32::from_le_bytes([
-                        data[off + 20],
-                        data[off + 21],
-                        data[off + 22],
-                        data[off + 23],
-                    ]);
-                    let mut en = u32::from_le_bytes([
-                        data[off + 24],
-                        data[off + 25],
-                        data[off + 26],
-                        data[off + 27],
-                    ]);
-                    let mut ls = u32::from_le_bytes([
-                        data[off + 28],
-                        data[off + 29],
-                        data[off + 30],
-                        data[off + 31],
-                    ]);
-                    let mut le = u32::from_le_bytes([
-                        data[off + 32],
-                        data[off + 33],
-                        data[off + 34],
-                        data[off + 35],
-                    ]);
-                    let mut sr = u32::from_le_bytes([
-                        data[off + 36],
-                        data[off + 37],
-                        data[off + 38],
-                        data[off + 39],
-                    ]);
-                    let mut stype = u16::from_le_bytes([data[off + 44], data[off + 45]]);
-
-                    if en > smpl_samples {
-                        en = smpl_samples;
-                    }
-                    if st >= en {
-                        st = en.saturating_sub(1);
-                    }
-                    if ls < st || ls > en {
-                        ls = st;
-                    }
-                    if le < ls || le > en {
-                        le = en;
-                    }
-                    if sr == 0 {
-                        sr = 44100;
-                    }
-                    if (stype & 0x8000) != 0 {
-                        stype &= 0x7FFF;
-                    }
-                    if stype == 0 {
-                        stype = 1; // MonoSample
-                    }
-
-                    data[off + 20..off + 24].copy_from_slice(&st.to_le_bytes());
-                    data[off + 24..off + 28].copy_from_slice(&en.to_le_bytes());
-                    data[off + 28..off + 32].copy_from_slice(&ls.to_le_bytes());
-                    data[off + 32..off + 36].copy_from_slice(&le.to_le_bytes());
-                    data[off + 36..off + 40].copy_from_slice(&sr.to_le_bytes());
-                    data[off + 44..off + 46].copy_from_slice(&stype.to_le_bytes());
-                }
-            }
-        }
-
-        // Reassemble `pdta` payload
-        let mut pdta_body = Vec::new();
-        for (sid, data) in &pdta_subchunks {
-            pdta_body.extend_from_slice(sid);
-            pdta_body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            pdta_body.extend_from_slice(data);
-            if (data.len() & 1) != 0 {
-                pdta_body.push(0);
-            }
-        }
-
-        let info_list_size = 4u64 + info_data.len() as u64;
-        let info_padded = info_list_size + (info_list_size & 1);
-        let sdta_list_size = 4u64 + 8u64 + u64::from(smpl_size);
-        let pdta_list_size = 4u64 + pdta_body.len() as u64;
-        let pdta_padded = pdta_list_size + (pdta_list_size & 1);
-        let total_riff_size = 4u64 + (8 + info_padded) + (8 + sdta_list_size) + (8 + pdta_padded);
-        if total_riff_size > u64::from(u32::MAX) {
-            return Err("SoundFont exceeds 4 GiB RIFF size limit".to_string());
-        }
-
-        // Build prefix: RIFF + INFO + sdta header + smpl header
-        let mut prefix = Vec::with_capacity(64 + info_data.len());
-        prefix.extend_from_slice(b"RIFF");
-        prefix.extend_from_slice(&(total_riff_size as u32).to_le_bytes());
-        prefix.extend_from_slice(b"sfbk");
-        prefix.extend_from_slice(b"LIST");
-        prefix.extend_from_slice(&(info_list_size as u32).to_le_bytes());
-        prefix.extend_from_slice(b"INFO");
-        prefix.extend_from_slice(&info_data);
-        if (info_list_size & 1) != 0 {
-            prefix.push(0);
-        }
-        prefix.extend_from_slice(b"LIST");
-        prefix.extend_from_slice(&(sdta_list_size as u32).to_le_bytes());
-        prefix.extend_from_slice(b"sdta");
-        prefix.extend_from_slice(b"smpl");
-        prefix.extend_from_slice(&smpl_size.to_le_bytes());
-
-        // Build suffix: pdta LIST
-        let mut suffix = Vec::with_capacity(16 + pdta_body.len());
-        suffix.extend_from_slice(b"LIST");
-        suffix.extend_from_slice(&(pdta_list_size as u32).to_le_bytes());
-        suffix.extend_from_slice(b"pdta");
-        suffix.extend_from_slice(&pdta_body);
-        if (pdta_list_size & 1) != 0 {
-            suffix.push(0);
-        }
-
-        file.seek(SeekFrom::Start(smpl_off))
-            .map_err(|e| format!("Failed to seek to 'smpl' payload: {e}"))?;
-        let smpl_reader = BufReader::with_capacity(SF2_READ_BUF_BYTES, file);
-
-        Ok(Self {
-            prefix,
-            prefix_pos: 0,
-            smpl_reader,
-            smpl_remaining: smpl_size as usize,
-            suffix,
-            suffix_pos: 0,
-        })
-    }
-}
-
-impl Read for SanitizingSf2Reader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.prefix_pos < self.prefix.len() {
-            let n = (self.prefix.len() - self.prefix_pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
-            self.prefix_pos += n;
-            return Ok(n);
-        }
-        if self.smpl_remaining > 0 {
-            let max_n = self.smpl_remaining.min(buf.len());
-            let n = self.smpl_reader.read(&mut buf[..max_n])?;
-            self.smpl_remaining = self.smpl_remaining.saturating_sub(n);
-            return Ok(n);
-        }
-        if self.suffix_pos < self.suffix.len() {
-            let n = (self.suffix.len() - self.suffix_pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.suffix[self.suffix_pos..self.suffix_pos + n]);
-            self.suffix_pos += n;
-            return Ok(n);
-        }
-        Ok(0)
-    }
-}
-
-/// Loads a SoundFont 2 (`.sf2`) file using a 4 MB buffered reader, reusing the cached
-/// `Arc<SoundFont>` if the same unmodified file is already loaded.
-/// Automatically falls back to zero-copy `SanitizingSf2Reader` if `rustysynth` rejects
-/// minor SF2 quirks (such as `sm24` chunks or ROM sample flags).
-pub fn load_sf2_file(path: &Path) -> Result<LoadedSoundFont, String> {
-    let fs_meta =
-        fs::metadata(path).map_err(|e| format!("SoundFont not found '{}': {e}", path.display()))?;
-    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let cache_key = Sf2CacheKey {
-        canonical_path,
-        file_size: fs_meta.len(),
-        modified: fs_meta.modified().ok(),
-    };
-
-    if let Ok(guard) = sf2_cache().lock() {
-        if let Some(entry) = guard.as_ref() {
-            if entry.key == cache_key {
-                log::info!(
-                    "Reusing cached SoundFont '{}' ({})",
-                    entry.loaded.metadata().name,
-                    entry.loaded.metadata().size_label()
-                );
-                return Ok(entry.loaded.clone());
-            }
-        }
-    }
-
-    let metadata = probe_sf2_file(path)?;
-
-    let sound_font = if metadata.has_sm24 {
-        log::info!(
-            "SoundFont '{}' contains 24-bit 'sm24' chunk; streaming 16-bit view",
-            path.display()
-        );
-        let mut reader = SanitizingSf2Reader::open(path)?;
-        SoundFont::new(&mut reader)
-            .map_err(|e| format!("Failed to parse SoundFont '{}': {e}", path.display()))?
-    } else {
-        let file = File::open(path)
-            .map_err(|e| format!("Failed to open SoundFont '{}': {e}", path.display()))?;
-        let mut reader = BufReader::with_capacity(SF2_READ_BUF_BYTES, file);
-        match SoundFont::new(&mut reader) {
-            Ok(sf) => sf,
-            Err(first_err) => {
-                log::warn!(
-                    "Direct rustysynth parse failed for '{}' ({first_err}); retrying with streaming sanitizer",
-                    path.display()
-                );
-                let mut san = SanitizingSf2Reader::open(path)?;
-                SoundFont::new(&mut san).map_err(|san_err| {
-                    format!(
-                        "Failed to parse SoundFont '{}': {first_err} (sanitized retry: {san_err})",
-                        path.display()
-                    )
-                })?
-            }
-        }
-    };
-
-    log::info!(
-        "Loaded SoundFont '{}' v{}.{} ({}, {} presets across {} banks)",
-        metadata.name,
-        metadata.version_major,
-        metadata.version_minor,
-        metadata.size_label(),
-        metadata.preset_count,
-        metadata.bank_count
-    );
-
-    let loaded = LoadedSoundFont {
-        inner: Arc::new(LoadedSoundFontInner {
-            sound_font: Arc::new(sound_font),
-            metadata,
-            path: Some(path.to_path_buf()),
-        }),
-    };
-
-    if let Ok(mut guard) = sf2_cache().lock() {
-        *guard = Some(Sf2CacheEntry {
-            key: cache_key,
-            loaded: loaded.clone(),
-        });
-    }
-
-    Ok(loaded)
 }
 
 /// Raw MIDI byte recorded for analysis / debugging.
@@ -798,25 +203,6 @@ pub struct MidiEventRecord {
     pub event: MidiDecodedEvent,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ChannelState {
-    bank_msb: u8,
-    bank_lsb: u8,
-    program: u8,
-    is_drum: bool,
-}
-
-impl ChannelState {
-    fn new(is_drum: bool) -> Self {
-        Self {
-            bank_msb: 0,
-            bank_lsb: 0,
-            program: 0,
-            is_drum,
-        }
-    }
-}
-
 pub struct Sf2Synth {
     loaded_sf: Option<LoadedSoundFont>,
     synth: Option<Synthesizer>,
@@ -844,12 +230,6 @@ pub struct Sf2Synth {
     event_trace: VecDeque<MidiEventRecord>,
 }
 
-impl Default for Sf2Synth {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Sf2Synth {
     pub fn new() -> Self {
         Self {
@@ -875,10 +255,6 @@ impl Sf2Synth {
             raw_trace: VecDeque::new(),
             event_trace: VecDeque::new(),
         }
-    }
-
-    fn default_channels() -> [ChannelState; 16] {
-        std::array::from_fn(|ch| ChannelState::new(ch == 9))
     }
 
     pub fn load_soundfont_path(&mut self, path: &Path) -> Result<(), String> {
@@ -993,22 +369,6 @@ impl Sf2Synth {
         self.event_trace.clear();
     }
 
-    fn push_raw_trace(&mut self, cpu_cycles: u64, byte: u8) {
-        if self.raw_trace.len() >= MAX_TRACE_RAW_BYTES {
-            self.raw_trace.pop_front();
-        }
-        self.raw_trace
-            .push_back(MidiRawByteRecord { cpu_cycles, byte });
-    }
-
-    fn push_event_trace(&mut self, cpu_cycles: u64, event: MidiDecodedEvent) {
-        if self.event_trace.len() >= MAX_TRACE_EVENTS {
-            self.event_trace.pop_front();
-        }
-        self.event_trace
-            .push_back(MidiEventRecord { cpu_cycles, event });
-    }
-
     /// Feeds one raw MIDI byte from MPU-PC98II into the parser and synthesizer.
     pub fn write_midi_byte(&mut self, byte: u8, cpu_cycles: u64, cpu_freq_hz: u64) {
         self.push_raw_trace(cpu_cycles, byte);
@@ -1108,6 +468,59 @@ impl Sf2Synth {
                 self.expected_data = 0;
             }
         }
+    }
+
+    /// Synchronizes SF2 synthesis up to `cpu_cycles`.
+    pub fn sync(&mut self, cpu_cycles: u64, cpu_freq_hz: u64) {
+        if cpu_freq_hz == 0 {
+            self.last_audio_cycle = cpu_cycles;
+            return;
+        }
+        let elapsed = cpu_cycles.saturating_sub(self.last_audio_cycle);
+        self.last_audio_cycle = cpu_cycles;
+        let exact = (elapsed as f64 / cpu_freq_hz as f64) * SAMPLE_RATE + self.sample_frac;
+        let frames = exact.floor() as usize;
+        self.sample_frac = exact - frames as f64;
+        if frames == 0 {
+            return;
+        }
+        let capped = frames.min(MAX_SYNC_FRAMES_PER_CALL);
+        self.render_frames(capped);
+    }
+
+    /// Catches up synthesis to `cpu_cycles` and mixes interleaved stereo `f32` samples into `out`.
+    pub fn mix_into_samples(&mut self, cpu_cycles: u64, cpu_freq_hz: u64, out: &mut Vec<f32>) {
+        self.sync(cpu_cycles, cpu_freq_hz);
+        if self.sample_buffer.is_empty() {
+            return;
+        }
+        let midi_samples = std::mem::take(&mut self.sample_buffer);
+        if out.len() < midi_samples.len() {
+            out.resize(midi_samples.len(), 0.0);
+        }
+        for (dst, &src) in out.iter_mut().zip(midi_samples.iter()) {
+            *dst = (*dst + src).clamp(-1.0, 1.0);
+        }
+    }
+
+    fn default_channels() -> [ChannelState; 16] {
+        std::array::from_fn(|ch| ChannelState::new(ch == 9))
+    }
+
+    fn push_raw_trace(&mut self, cpu_cycles: u64, byte: u8) {
+        if self.raw_trace.len() >= MAX_TRACE_RAW_BYTES {
+            self.raw_trace.pop_front();
+        }
+        self.raw_trace
+            .push_back(MidiRawByteRecord { cpu_cycles, byte });
+    }
+
+    fn push_event_trace(&mut self, cpu_cycles: u64, event: MidiDecodedEvent) {
+        if self.event_trace.len() >= MAX_TRACE_EVENTS {
+            self.event_trace.pop_front();
+        }
+        self.event_trace
+            .push_back(MidiEventRecord { cpu_cycles, event });
     }
 
     fn reset_midi_state(&mut self, mode: MidiMode) {
@@ -1451,39 +864,639 @@ impl Sf2Synth {
             self.sample_buffer.push((right[i] * gain).clamp(-1.0, 1.0));
         }
     }
+}
 
-    /// Synchronizes SF2 synthesis up to `cpu_cycles`.
-    pub fn sync(&mut self, cpu_cycles: u64, cpu_freq_hz: u64) {
-        if cpu_freq_hz == 0 {
-            self.last_audio_cycle = cpu_cycles;
-            return;
+impl Default for Sf2Synth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct LoadedSoundFontInner {
+    sound_font: Arc<SoundFont>,
+    metadata: Sf2Metadata,
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Sf2CacheKey {
+    canonical_path: PathBuf,
+    file_size: u64,
+    modified: Option<SystemTime>,
+}
+
+struct Sf2CacheEntry {
+    key: Sf2CacheKey,
+    loaded: LoadedSoundFont,
+}
+
+/// Zero-copy streaming SF2 sanitizer used ONLY as a fallback if direct `SoundFont::new()`
+/// rejects a quirky SoundFont (e.g. 24-bit `sm24` chunk, empty copyright presets in `phdr`,
+/// ROM flag `0x8000` in `shdr`, or out-of-range loop markers).
+///
+/// The large `smpl` PCM payload is streamed directly from disk via `BufReader<File>`
+/// without ever duplicating it into RAM.
+struct SanitizingSf2Reader {
+    prefix: Vec<u8>,
+    prefix_pos: usize,
+    smpl_reader: BufReader<File>,
+    smpl_remaining: usize,
+    suffix: Vec<u8>,
+    suffix_pos: usize,
+}
+
+impl SanitizingSf2Reader {
+    fn open(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
+        let file_size = meta.len();
+        let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+
+        let riff = read_fourcc(&mut file).map_err(|e| format!("RIFF read failed: {e}"))?;
+        let riff_size =
+            read_exact_u32_le(&mut file).map_err(|e| format!("RIFF size failed: {e}"))?;
+        let form = read_fourcc(&mut file).map_err(|e| format!("form read failed: {e}"))?;
+        if &riff != b"RIFF" || &form != b"sfbk" {
+            return Err("Not a RIFF/sfbk file".to_string());
         }
-        let elapsed = cpu_cycles.saturating_sub(self.last_audio_cycle);
-        self.last_audio_cycle = cpu_cycles;
-        let exact = (elapsed as f64 / cpu_freq_hz as f64) * SAMPLE_RATE + self.sample_frac;
-        let frames = exact.floor() as usize;
-        self.sample_frac = exact - frames as f64;
-        if frames == 0 {
-            return;
+        let riff_end = (8u64 + u64::from(riff_size)).min(file_size);
+
+        let mut info_body: Option<Vec<u8>> = None;
+        let mut smpl_offset: Option<u64> = None;
+        let mut smpl_size: u32 = 0;
+        let mut pdta_subchunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+        while file.stream_position().unwrap_or(riff_end) + 8 <= riff_end {
+            let cpos = file
+                .stream_position()
+                .map_err(|e| format!("seek error: {e}"))?;
+            let ckid = read_fourcc(&mut file).map_err(|e| format!("chunk id error: {e}"))?;
+            let cksz =
+                read_exact_u32_le(&mut file).map_err(|e| format!("chunk size error: {e}"))?;
+            let next = cpos
+                .saturating_add(8)
+                .saturating_add(u64::from(cksz))
+                .saturating_add(u64::from(cksz & 1));
+
+            if &ckid == b"LIST" && cksz >= 4 {
+                let ltype = read_fourcc(&mut file).map_err(|e| format!("LIST type error: {e}"))?;
+                let lend = (cpos + 8 + u64::from(cksz)).min(riff_end);
+                match &ltype {
+                    b"INFO" => {
+                        let body_len = (cksz - 4) as usize;
+                        let mut buf = vec![0u8; body_len];
+                        file.read_exact(&mut buf)
+                            .map_err(|e| format!("INFO read failed: {e}"))?;
+                        info_body = Some(buf);
+                    }
+                    b"sdta" => {
+                        while file.stream_position().unwrap_or(lend) + 8 <= lend {
+                            let spos = file.stream_position().unwrap_or(lend);
+                            let sid = read_fourcc(&mut file)
+                                .map_err(|e| format!("sdta subchunk id error: {e}"))?;
+                            let ssz = read_exact_u32_le(&mut file)
+                                .map_err(|e| format!("sdta subchunk size error: {e}"))?;
+                            if &sid == b"smpl" {
+                                smpl_offset = Some(spos + 8);
+                                smpl_size = ssz & !1; // Ensure even number of bytes for 16-bit samples
+                            }
+                            let snext = spos
+                                .saturating_add(8)
+                                .saturating_add(u64::from(ssz))
+                                .saturating_add(u64::from(ssz & 1));
+                            file.seek(SeekFrom::Start(snext))
+                                .map_err(|e| format!("sdta seek failed: {e}"))?;
+                        }
+                    }
+                    b"pdta" => {
+                        while file.stream_position().unwrap_or(lend) + 8 <= lend {
+                            let spos = file.stream_position().unwrap_or(lend);
+                            let sid = read_fourcc(&mut file)
+                                .map_err(|e| format!("pdta subchunk id error: {e}"))?;
+                            let ssz = read_exact_u32_le(&mut file)
+                                .map_err(|e| format!("pdta subchunk size error: {e}"))?;
+                            let mut data = vec![0u8; ssz as usize];
+                            file.read_exact(&mut data)
+                                .map_err(|e| format!("pdta subchunk read failed: {e}"))?;
+                            pdta_subchunks.push((sid, data));
+                            let snext = spos
+                                .saturating_add(8)
+                                .saturating_add(u64::from(ssz))
+                                .saturating_add(u64::from(ssz & 1));
+                            file.seek(SeekFrom::Start(snext))
+                                .map_err(|e| format!("pdta seek failed: {e}"))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if next <= cpos {
+                break;
+            }
+            file.seek(SeekFrom::Start(next))
+                .map_err(|e| format!("top-level seek failed: {e}"))?;
         }
-        let capped = frames.min(MAX_SYNC_FRAMES_PER_CALL);
-        self.render_frames(capped);
+
+        let Some(smpl_off) = smpl_offset else {
+            return Err("Missing 'smpl' chunk in SoundFont".to_string());
+        };
+        let smpl_samples = smpl_size / 2;
+        let info_data = info_body.unwrap_or_default();
+
+        // Sanitize `phdr` (drop empty presets) and `shdr` (clear ROM bits & clamp loop bounds).
+        for (sid, data) in &mut pdta_subchunks {
+            if sid == b"phdr" && data.len() >= 76 && data.len().is_multiple_of(38) {
+                let n = data.len() / 38;
+                let mut filtered = Vec::with_capacity(data.len());
+                for i in 0..(n - 1) {
+                    let off = i * 38;
+                    let b0 = u16::from_le_bytes([data[off + 24], data[off + 25]]);
+                    let b1 = u16::from_le_bytes([data[off + 38 + 24], data[off + 38 + 25]]);
+                    if b1 > b0 {
+                        filtered.extend_from_slice(&data[off..off + 38]);
+                    }
+                }
+                // Keep trailing EOP sentinel record
+                filtered.extend_from_slice(&data[(n - 1) * 38..]);
+                *data = filtered;
+            } else if sid == b"shdr" && data.len() >= 92 && data.len().is_multiple_of(46) {
+                let n = data.len() / 46;
+                for i in 0..(n - 1) {
+                    let off = i * 46;
+                    let mut st = u32::from_le_bytes([
+                        data[off + 20],
+                        data[off + 21],
+                        data[off + 22],
+                        data[off + 23],
+                    ]);
+                    let mut en = u32::from_le_bytes([
+                        data[off + 24],
+                        data[off + 25],
+                        data[off + 26],
+                        data[off + 27],
+                    ]);
+                    let mut ls = u32::from_le_bytes([
+                        data[off + 28],
+                        data[off + 29],
+                        data[off + 30],
+                        data[off + 31],
+                    ]);
+                    let mut le = u32::from_le_bytes([
+                        data[off + 32],
+                        data[off + 33],
+                        data[off + 34],
+                        data[off + 35],
+                    ]);
+                    let mut sr = u32::from_le_bytes([
+                        data[off + 36],
+                        data[off + 37],
+                        data[off + 38],
+                        data[off + 39],
+                    ]);
+                    let mut stype = u16::from_le_bytes([data[off + 44], data[off + 45]]);
+
+                    if en > smpl_samples {
+                        en = smpl_samples;
+                    }
+                    if st >= en {
+                        st = en.saturating_sub(1);
+                    }
+                    if ls < st || ls > en {
+                        ls = st;
+                    }
+                    if le < ls || le > en {
+                        le = en;
+                    }
+                    if sr == 0 {
+                        sr = 44100;
+                    }
+                    if (stype & 0x8000) != 0 {
+                        stype &= 0x7FFF;
+                    }
+                    if stype == 0 {
+                        stype = 1; // MonoSample
+                    }
+
+                    data[off + 20..off + 24].copy_from_slice(&st.to_le_bytes());
+                    data[off + 24..off + 28].copy_from_slice(&en.to_le_bytes());
+                    data[off + 28..off + 32].copy_from_slice(&ls.to_le_bytes());
+                    data[off + 32..off + 36].copy_from_slice(&le.to_le_bytes());
+                    data[off + 36..off + 40].copy_from_slice(&sr.to_le_bytes());
+                    data[off + 44..off + 46].copy_from_slice(&stype.to_le_bytes());
+                }
+            }
+        }
+
+        // Reassemble `pdta` payload
+        let mut pdta_body = Vec::new();
+        for (sid, data) in &pdta_subchunks {
+            pdta_body.extend_from_slice(sid);
+            pdta_body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            pdta_body.extend_from_slice(data);
+            if (data.len() & 1) != 0 {
+                pdta_body.push(0);
+            }
+        }
+
+        let info_list_size = 4u64 + info_data.len() as u64;
+        let info_padded = info_list_size + (info_list_size & 1);
+        let sdta_list_size = 4u64 + 8u64 + u64::from(smpl_size);
+        let pdta_list_size = 4u64 + pdta_body.len() as u64;
+        let pdta_padded = pdta_list_size + (pdta_list_size & 1);
+        let total_riff_size = 4u64 + (8 + info_padded) + (8 + sdta_list_size) + (8 + pdta_padded);
+        if total_riff_size > u64::from(u32::MAX) {
+            return Err("SoundFont exceeds 4 GiB RIFF size limit".to_string());
+        }
+
+        // Build prefix: RIFF + INFO + sdta header + smpl header
+        let mut prefix = Vec::with_capacity(64 + info_data.len());
+        prefix.extend_from_slice(b"RIFF");
+        prefix.extend_from_slice(&(total_riff_size as u32).to_le_bytes());
+        prefix.extend_from_slice(b"sfbk");
+        prefix.extend_from_slice(b"LIST");
+        prefix.extend_from_slice(&(info_list_size as u32).to_le_bytes());
+        prefix.extend_from_slice(b"INFO");
+        prefix.extend_from_slice(&info_data);
+        if (info_list_size & 1) != 0 {
+            prefix.push(0);
+        }
+        prefix.extend_from_slice(b"LIST");
+        prefix.extend_from_slice(&(sdta_list_size as u32).to_le_bytes());
+        prefix.extend_from_slice(b"sdta");
+        prefix.extend_from_slice(b"smpl");
+        prefix.extend_from_slice(&smpl_size.to_le_bytes());
+
+        // Build suffix: pdta LIST
+        let mut suffix = Vec::with_capacity(16 + pdta_body.len());
+        suffix.extend_from_slice(b"LIST");
+        suffix.extend_from_slice(&(pdta_list_size as u32).to_le_bytes());
+        suffix.extend_from_slice(b"pdta");
+        suffix.extend_from_slice(&pdta_body);
+        if (pdta_list_size & 1) != 0 {
+            suffix.push(0);
+        }
+
+        file.seek(SeekFrom::Start(smpl_off))
+            .map_err(|e| format!("Failed to seek to 'smpl' payload: {e}"))?;
+        let smpl_reader = BufReader::with_capacity(SF2_READ_BUF_BYTES, file);
+
+        Ok(Self {
+            prefix,
+            prefix_pos: 0,
+            smpl_reader,
+            smpl_remaining: smpl_size as usize,
+            suffix,
+            suffix_pos: 0,
+        })
+    }
+}
+
+impl Read for SanitizingSf2Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.prefix_pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.prefix_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        if self.smpl_remaining > 0 {
+            let max_n = self.smpl_remaining.min(buf.len());
+            let n = self.smpl_reader.read(&mut buf[..max_n])?;
+            self.smpl_remaining = self.smpl_remaining.saturating_sub(n);
+            return Ok(n);
+        }
+        if self.suffix_pos < self.suffix.len() {
+            let n = (self.suffix.len() - self.suffix_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.suffix[self.suffix_pos..self.suffix_pos + n]);
+            self.suffix_pos += n;
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChannelState {
+    bank_msb: u8,
+    bank_lsb: u8,
+    program: u8,
+    is_drum: bool,
+}
+
+impl ChannelState {
+    fn new(is_drum: bool) -> Self {
+        Self {
+            bank_msb: 0,
+            bank_lsb: 0,
+            program: 0,
+            is_drum,
+        }
+    }
+}
+
+/// Clears the process-wide SF2 cache (releasing RAM immediately if no synth holds it).
+pub fn clear_sf2_cache() {
+    if let Ok(mut guard) = sf2_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Fast RIFF/SF2 header + `phdr` probe.
+/// Seeks directly past the `sdta` audio sample pool so even 400MB+ files probe in <1 ms.
+pub fn probe_sf2_file(path: &Path) -> Result<Sf2Metadata, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to stat SoundFont '{}': {e}", path.display()))?;
+    let file_size = meta.len();
+    if file_size < 12 {
+        return Err("File is too small to be a SoundFont 2 (.sf2)".to_string());
     }
 
-    /// Catches up synthesis to `cpu_cycles` and mixes interleaved stereo `f32` samples into `out`.
-    pub fn mix_into_samples(&mut self, cpu_cycles: u64, cpu_freq_hz: u64, out: &mut Vec<f32>) {
-        self.sync(cpu_cycles, cpu_freq_hz);
-        if self.sample_buffer.is_empty() {
-            return;
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open SoundFont '{}': {e}", path.display()))?;
+
+    let riff = read_fourcc(&mut file).map_err(|e| format!("I/O error reading RIFF: {e}"))?;
+    let riff_size =
+        read_exact_u32_le(&mut file).map_err(|e| format!("I/O error reading RIFF size: {e}"))?;
+    let form = read_fourcc(&mut file).map_err(|e| format!("I/O error reading form type: {e}"))?;
+    if &riff != b"RIFF" || &form != b"sfbk" {
+        return Err("Not a valid RIFF/sfbk SoundFont 2 file".to_string());
+    }
+
+    let riff_end = (8u64 + u64::from(riff_size)).min(file_size);
+    let mut name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SoundFont")
+        .to_string();
+    let mut version_major = 2u16;
+    let mut version_minor = 0u16;
+    let mut has_smpl = false;
+    let mut has_sm24 = false;
+    let mut presets = Sf2PresetSet::default();
+
+    while file.stream_position().unwrap_or(riff_end) + 8 <= riff_end {
+        let chunk_start = file
+            .stream_position()
+            .map_err(|e| format!("Seek error: {e}"))?;
+        let ckid = read_fourcc(&mut file).map_err(|e| format!("Read chunk ID failed: {e}"))?;
+        let cksz =
+            read_exact_u32_le(&mut file).map_err(|e| format!("Read chunk size failed: {e}"))?;
+        let next_pos = chunk_start
+            .saturating_add(8)
+            .saturating_add(u64::from(cksz))
+            .saturating_add(u64::from(cksz & 1));
+
+        if &ckid == b"LIST" && cksz >= 4 {
+            let list_type =
+                read_fourcc(&mut file).map_err(|e| format!("Read LIST type failed: {e}"))?;
+            let list_end = (chunk_start + 8 + u64::from(cksz)).min(riff_end);
+
+            match &list_type {
+                b"INFO" => {
+                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
+                        let spos = file.stream_position().unwrap_or(list_end);
+                        let sid = match read_fourcc(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let ssz = match read_exact_u32_le(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let snext = spos
+                            .saturating_add(8)
+                            .saturating_add(u64::from(ssz))
+                            .saturating_add(u64::from(ssz & 1));
+                        if &sid == b"ifil" && ssz >= 4 {
+                            let mut v = [0u8; 4];
+                            if file.read_exact(&mut v).is_ok() {
+                                version_major = u16::from_le_bytes([v[0], v[1]]);
+                                version_minor = u16::from_le_bytes([v[2], v[3]]);
+                            }
+                        } else if &sid == b"INAM" && ssz > 0 {
+                            let to_read = (ssz as usize).min(256);
+                            let mut buf = vec![0u8; to_read];
+                            if file.read_exact(&mut buf).is_ok() {
+                                let parsed = parse_c_str(&buf);
+                                if !parsed.is_empty() {
+                                    name = parsed;
+                                }
+                            }
+                        }
+                        if file.seek(SeekFrom::Start(snext)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                b"sdta" => {
+                    // Only inspect subchunk headers; seek past raw PCM bytes without reading them.
+                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
+                        let spos = file.stream_position().unwrap_or(list_end);
+                        let sid = match read_fourcc(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let ssz = match read_exact_u32_le(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        if &sid == b"smpl" && ssz >= 2 {
+                            has_smpl = true;
+                        } else if &sid == b"sm24" && ssz > 0 {
+                            has_sm24 = true;
+                        }
+                        let snext = spos
+                            .saturating_add(8)
+                            .saturating_add(u64::from(ssz))
+                            .saturating_add(u64::from(ssz & 1));
+                        if file.seek(SeekFrom::Start(snext)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                b"pdta" => {
+                    while file.stream_position().unwrap_or(list_end) + 8 <= list_end {
+                        let spos = file.stream_position().unwrap_or(list_end);
+                        let sid = match read_fourcc(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let ssz = match read_exact_u32_le(&mut file) {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        };
+                        let snext = spos
+                            .saturating_add(8)
+                            .saturating_add(u64::from(ssz))
+                            .saturating_add(u64::from(ssz & 1));
+                        if &sid == b"phdr" && ssz >= 76 {
+                            let len = (ssz as usize).min(4 * 1024 * 1024);
+                            let mut phdr = vec![0u8; len];
+                            if file.read_exact(&mut phdr).is_ok() {
+                                let count = phdr.len() / 38;
+                                // Last record is the EOP sentinel.
+                                for i in 0..count.saturating_sub(1) {
+                                    let off = i * 38;
+                                    let preset =
+                                        u16::from_le_bytes([phdr[off + 20], phdr[off + 21]]);
+                                    let bank = u16::from_le_bytes([phdr[off + 22], phdr[off + 23]]);
+                                    let bag0 = u16::from_le_bytes([phdr[off + 24], phdr[off + 25]]);
+                                    let bag1 = u16::from_le_bytes([
+                                        phdr[off + 38 + 24],
+                                        phdr[off + 38 + 25],
+                                    ]);
+                                    if bag1 > bag0 && preset < 128 {
+                                        presets.insert(bank, preset as u8);
+                                    }
+                                }
+                            }
+                        }
+                        if file.seek(SeekFrom::Start(snext)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        let midi_samples = std::mem::take(&mut self.sample_buffer);
-        if out.len() < midi_samples.len() {
-            out.resize(midi_samples.len(), 0.0);
-        }
-        for (dst, &src) in out.iter_mut().zip(midi_samples.iter()) {
-            *dst = (*dst + src).clamp(-1.0, 1.0);
+
+        if next_pos <= chunk_start || file.seek(SeekFrom::Start(next_pos)).is_err() {
+            break;
         }
     }
+
+    if !has_smpl {
+        return Err("SoundFont does not contain a valid 16-bit PCM 'smpl' chunk".to_string());
+    }
+    if presets.preset_count() == 0 {
+        return Err("SoundFont contains no usable presets in 'phdr'".to_string());
+    }
+
+    let preset_count = presets.preset_count();
+    let bank_count = presets.bank_count();
+    Ok(Sf2Metadata {
+        name,
+        version_major,
+        version_minor,
+        file_size,
+        preset_count,
+        bank_count,
+        has_sm24,
+        presets,
+    })
+}
+
+/// Loads a SoundFont 2 (`.sf2`) file using a 4 MB buffered reader, reusing the cached
+/// `Arc<SoundFont>` if the same unmodified file is already loaded.
+/// Automatically falls back to zero-copy `SanitizingSf2Reader` if `rustysynth` rejects
+/// minor SF2 quirks (such as `sm24` chunks or ROM sample flags).
+pub fn load_sf2_file(path: &Path) -> Result<LoadedSoundFont, String> {
+    let fs_meta =
+        fs::metadata(path).map_err(|e| format!("SoundFont not found '{}': {e}", path.display()))?;
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache_key = Sf2CacheKey {
+        canonical_path,
+        file_size: fs_meta.len(),
+        modified: fs_meta.modified().ok(),
+    };
+
+    if let Ok(guard) = sf2_cache().lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.key == cache_key {
+                log::info!(
+                    "Reusing cached SoundFont '{}' ({})",
+                    entry.loaded.metadata().name,
+                    entry.loaded.metadata().size_label()
+                );
+                return Ok(entry.loaded.clone());
+            }
+        }
+    }
+
+    let metadata = probe_sf2_file(path)?;
+
+    let sound_font = if metadata.has_sm24 {
+        log::info!(
+            "SoundFont '{}' contains 24-bit 'sm24' chunk; streaming 16-bit view",
+            path.display()
+        );
+        let mut reader = SanitizingSf2Reader::open(path)?;
+        SoundFont::new(&mut reader)
+            .map_err(|e| format!("Failed to parse SoundFont '{}': {e}", path.display()))?
+    } else {
+        let file = File::open(path)
+            .map_err(|e| format!("Failed to open SoundFont '{}': {e}", path.display()))?;
+        let mut reader = BufReader::with_capacity(SF2_READ_BUF_BYTES, file);
+        match SoundFont::new(&mut reader) {
+            Ok(sf) => sf,
+            Err(first_err) => {
+                log::warn!(
+                    "Direct rustysynth parse failed for '{}' ({first_err}); retrying with streaming sanitizer",
+                    path.display()
+                );
+                let mut san = SanitizingSf2Reader::open(path)?;
+                SoundFont::new(&mut san).map_err(|san_err| {
+                    format!(
+                        "Failed to parse SoundFont '{}': {first_err} (sanitized retry: {san_err})",
+                        path.display()
+                    )
+                })?
+            }
+        }
+    };
+
+    log::info!(
+        "Loaded SoundFont '{}' v{}.{} ({}, {} presets across {} banks)",
+        metadata.name,
+        metadata.version_major,
+        metadata.version_minor,
+        metadata.size_label(),
+        metadata.preset_count,
+        metadata.bank_count
+    );
+
+    let loaded = LoadedSoundFont {
+        inner: Arc::new(LoadedSoundFontInner {
+            sound_font: Arc::new(sound_font),
+            metadata,
+            path: Some(path.to_path_buf()),
+        }),
+    };
+
+    if let Ok(mut guard) = sf2_cache().lock() {
+        *guard = Some(Sf2CacheEntry {
+            key: cache_key,
+            loaded: loaded.clone(),
+        });
+    }
+
+    Ok(loaded)
+}
+
+/// Process-wide single-slot cache so huge SF2 files (e.g. 395MB Timbres of Heaven)
+/// are not re-parsed on emulator Apply & Restart when the file is unchanged.
+fn sf2_cache() -> &'static Mutex<Option<Sf2CacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<Sf2CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_exact_u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_fourcc<R: Read>(r: &mut R) -> io::Result<[u8; 4]> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn parse_c_str(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
 }
 
 #[cfg(test)]

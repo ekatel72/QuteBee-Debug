@@ -61,12 +61,6 @@ pub struct Ports {
     high_write8: HashMap<u16, PortsCalleeId>,
 }
 
-impl Default for Ports {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Ports {
     pub fn new() -> Ports {
         Ports {
@@ -156,5 +150,11 @@ impl Ports {
         for &port in ports {
             self.unregister_port(port);
         }
+    }
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        Self::new()
     }
 }

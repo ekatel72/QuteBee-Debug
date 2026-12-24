@@ -75,12 +75,6 @@ pub struct MemoryMap {
     bank_a0000: u8,
 }
 
-impl Default for MemoryMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MemoryMap {
     pub fn new() -> MemoryMap {
         let memory: Box<[u8; MEMORY_RANGE]> = vec![0u8; MEMORY_RANGE]
@@ -659,6 +653,12 @@ impl MemoryMap {
     #[cfg(debug_assertions)]
     pub fn dump_memory(&self) -> &[u8] {
         &*self.memory
+    }
+}
+
+impl Default for MemoryMap {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

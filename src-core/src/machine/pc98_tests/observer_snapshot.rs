@@ -1,16 +1,125 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::collections::VecDeque;
-
 use super::{make_p22_emu_core, make_pc98_machine};
 use crate::{
-    machine::{Machine, MachineConfig, Pc98Config},
+    emu_api::{
+        CpuRegPatch, DmaDirection, DmaTransferEvent, ExecutionObserver, FrameCaptureOptions,
+        HddImage, InstructionEvent, IoAccessEvent, IoTarget, IrqDeliveredEvent, IrqEvent,
+        MemoryAccessEvent, ObserverControl, RunOptions, SoftwareIntEvent, StopReason,
+        CBUS_KIND_SOUND86, CPU_MODEL_V30,
+    },
+    machine::{
+        modules::disk::hdd::SASI_SPECS, observer::OBS_DMA, Machine, MachineConfig, Pc98Config,
+    },
     types::{PC98_BIOS_ROM_SIZE, PC98_DEFAULT_SPEED, PC98_ITF_ROM_SIZE},
 };
+use std::collections::VecDeque;
+
+struct PcBreakObserver {
+    target_cs: u16,
+    target_ip: u16,
+}
+
+impl ExecutionObserver for PcBreakObserver {
+    const WANTS_INSTRUCTION: bool = true;
+    fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
+        if evt.cs == self.target_cs && evt.ip == self.target_ip {
+            ObserverControl::Break(42)
+        } else {
+            ObserverControl::Continue
+        }
+    }
+}
+
+struct BusWatchObserver {
+    saw_mem_write: bool,
+    saw_onboard_io: bool,
+    saw_cbus_io: bool,
+    saw_unmapped_io: bool,
+    break_on_cbus: bool,
+}
+
+impl ExecutionObserver for BusWatchObserver {
+    const WANTS_INSTRUCTION: bool = false;
+    const WANTS_MEMORY: bool = true;
+    const WANTS_IO: bool = true;
+
+    fn on_memory_access(&mut self, evt: &MemoryAccessEvent) -> ObserverControl {
+        if evt.is_write && !evt.is_fetch && evt.phys_addr24 == 0x000500 && evt.value == 0x5A {
+            self.saw_mem_write = true;
+        }
+        ObserverControl::Continue
+    }
+
+    fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
+        match evt.target {
+            IoTarget::Onboard if evt.port == 0x0031 && !evt.is_write => {
+                self.saw_onboard_io = true;
+            }
+            IoTarget::Unmapped if evt.port == 0x0333 && !evt.is_write => {
+                self.saw_unmapped_io = true;
+            }
+            IoTarget::Cbus(0) if evt.port == 0x0188 && !evt.is_write => {
+                self.saw_cbus_io = true;
+                if self.break_on_cbus {
+                    return ObserverControl::Break(99);
+                }
+            }
+            _ => {}
+        }
+        ObserverControl::Continue
+    }
+}
+
+struct IntObserver {
+    sw_ints: Vec<(u8, u16)>,
+    irqs_raised: Vec<u8>,
+    irqs_delivered: Vec<(u8, u8)>,
+    break_on_sw_int: Option<u8>,
+    break_on_irq: Option<u8>,
+}
+
+impl ExecutionObserver for IntObserver {
+    const WANTS_INSTRUCTION: bool = false;
+    const WANTS_INTERRUPT: bool = true;
+
+    fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
+        self.sw_ints.push((evt.int_num, evt.ax));
+        if self.break_on_sw_int == Some(evt.int_num) {
+            ObserverControl::Break(21)
+        } else {
+            ObserverControl::Continue
+        }
+    }
+
+    fn on_irq_raised(&mut self, evt: &IrqEvent) -> ObserverControl {
+        self.irqs_raised.push(evt.irq);
+        if self.break_on_irq == Some(evt.irq) {
+            ObserverControl::Break(100 + evt.irq as u32)
+        } else {
+            ObserverControl::Continue
+        }
+    }
+
+    fn on_irq_delivered(&mut self, evt: &IrqDeliveredEvent) -> ObserverControl {
+        self.irqs_delivered.push((evt.irq, evt.vector));
+        ObserverControl::Continue
+    }
+}
+
+struct DmaCollector(Vec<DmaTransferEvent>);
+
+impl ExecutionObserver for DmaCollector {
+    const WANTS_INSTRUCTION: bool = false;
+    const WANTS_DMA: bool = true;
+    fn on_dma_transfer(&mut self, evt: &DmaTransferEvent) -> ObserverControl {
+        self.0.push(*evt);
+        ObserverControl::Continue
+    }
+}
 
 #[test]
 fn p22_step_instruction_and_run_cycles_stop_reasons() {
-    use crate::emu_api::StopReason;
     // F800:0000:
     //   B8 34 12  MOV AX, 1234h
     //   40        INC AX
@@ -57,25 +166,6 @@ fn p22_step_instruction_and_run_cycles_stop_reasons() {
 
 #[test]
 fn p22_observer_pc_breakpoint_stops_before_instruction() {
-    use crate::emu_api::{
-        ExecutionObserver, InstructionEvent, ObserverControl, RunOptions, StopReason,
-    };
-
-    struct PcBreakObserver {
-        target_cs: u16,
-        target_ip: u16,
-    }
-    impl ExecutionObserver for PcBreakObserver {
-        const WANTS_INSTRUCTION: bool = true;
-        fn on_instruction_pre(&mut self, evt: &InstructionEvent) -> ObserverControl {
-            if evt.cs == self.target_cs && evt.ip == self.target_ip {
-                ObserverControl::Break(42)
-            } else {
-                ObserverControl::Continue
-            }
-        }
-    }
-
     // F800:0000: MOV AX, 0x1111 (3B)
     // F800:0003: MOV AX, 0x2222 (3B) <- breakpoint here
     // F800:0006: JMP $
@@ -103,50 +193,6 @@ fn p22_observer_pc_breakpoint_stops_before_instruction() {
 
 #[test]
 fn p22_observer_memory_io_and_cbus_breakpoints() {
-    use crate::emu_api::{
-        ExecutionObserver, IoAccessEvent, IoTarget, MemoryAccessEvent, ObserverControl, RunOptions,
-        StopReason,
-    };
-
-    struct BusWatchObserver {
-        saw_mem_write: bool,
-        saw_onboard_io: bool,
-        saw_cbus_io: bool,
-        saw_unmapped_io: bool,
-        break_on_cbus: bool,
-    }
-    impl ExecutionObserver for BusWatchObserver {
-        const WANTS_INSTRUCTION: bool = false;
-        const WANTS_MEMORY: bool = true;
-        const WANTS_IO: bool = true;
-
-        fn on_memory_access(&mut self, evt: &MemoryAccessEvent) -> ObserverControl {
-            if evt.is_write && !evt.is_fetch && evt.phys_addr24 == 0x000500 && evt.value == 0x5A {
-                self.saw_mem_write = true;
-            }
-            ObserverControl::Continue
-        }
-
-        fn on_io_access(&mut self, evt: &IoAccessEvent) -> ObserverControl {
-            match evt.target {
-                IoTarget::Onboard if evt.port == 0x0031 && !evt.is_write => {
-                    self.saw_onboard_io = true;
-                }
-                IoTarget::Unmapped if evt.port == 0x0333 && !evt.is_write => {
-                    self.saw_unmapped_io = true;
-                }
-                IoTarget::Cbus(0) if evt.port == 0x0188 && !evt.is_write => {
-                    self.saw_cbus_io = true;
-                    if self.break_on_cbus {
-                        return ObserverControl::Break(99);
-                    }
-                }
-                _ => {}
-            }
-            ObserverControl::Continue
-        }
-    }
-
     // F800:0000:
     //   31 C0        XOR AX, AX
     //   8E D8        MOV DS, AX
@@ -180,46 +226,6 @@ fn p22_observer_memory_io_and_cbus_breakpoints() {
 
 #[test]
 fn p22_observer_irq_and_software_int_breakpoints() {
-    use crate::emu_api::{
-        ExecutionObserver, IrqDeliveredEvent, IrqEvent, ObserverControl, RunOptions,
-        SoftwareIntEvent, StopReason,
-    };
-
-    struct IntObserver {
-        sw_ints: Vec<(u8, u16)>,
-        irqs_raised: Vec<u8>,
-        irqs_delivered: Vec<(u8, u8)>,
-        break_on_sw_int: Option<u8>,
-        break_on_irq: Option<u8>,
-    }
-    impl ExecutionObserver for IntObserver {
-        const WANTS_INSTRUCTION: bool = false;
-        const WANTS_INTERRUPT: bool = true;
-
-        fn on_software_int(&mut self, evt: &SoftwareIntEvent) -> ObserverControl {
-            self.sw_ints.push((evt.int_num, evt.ax));
-            if self.break_on_sw_int == Some(evt.int_num) {
-                ObserverControl::Break(21)
-            } else {
-                ObserverControl::Continue
-            }
-        }
-
-        fn on_irq_raised(&mut self, evt: &IrqEvent) -> ObserverControl {
-            self.irqs_raised.push(evt.irq);
-            if self.break_on_irq == Some(evt.irq) {
-                ObserverControl::Break(100 + evt.irq as u32)
-            } else {
-                ObserverControl::Continue
-            }
-        }
-
-        fn on_irq_delivered(&mut self, evt: &IrqDeliveredEvent) -> ObserverControl {
-            self.irqs_delivered.push((evt.irq, evt.vector));
-            ObserverControl::Continue
-        }
-    }
-
     // F800:0000:
     //   B8 00 4C  MOV AX, 4C00h
     //   CD 21     INT 21h
@@ -254,9 +260,6 @@ fn p22_observer_irq_and_software_int_breakpoints() {
 
 #[test]
 fn p22_observer_dma_transfer_hook() {
-    use crate::emu_api::{DmaDirection, DmaTransferEvent, ExecutionObserver, ObserverControl};
-    use crate::machine::observer::OBS_DMA;
-
     // Verify FDC DMA read emits DmaTransferEvent when OBS_DMA is active on DataBus
     let mut bios = vec![0x90; PC98_BIOS_ROM_SIZE];
     bios[0] = 0x90;
@@ -286,16 +289,6 @@ fn p22_observer_dma_transfer_hook() {
         m.data_bus.write_port_u8(0x92, b);
     }
 
-    struct DmaCollector(Vec<DmaTransferEvent>);
-    impl ExecutionObserver for DmaCollector {
-        const WANTS_INSTRUCTION: bool = false;
-        const WANTS_DMA: bool = true;
-        fn on_dma_transfer(&mut self, evt: &DmaTransferEvent) -> ObserverControl {
-            self.0.push(*evt);
-            ObserverControl::Continue
-        }
-    }
-
     let events = m.data_bus.take_observed_events();
     let mut collector = DmaCollector(Vec::new());
     for evt in &events {
@@ -318,8 +311,6 @@ fn p22_observer_dma_transfer_hook() {
 
 #[test]
 fn p22_system_snapshot_pod_and_side_effect_free_memory_api() {
-    use crate::emu_api::{CBUS_KIND_SOUND86, CPU_MODEL_V30};
-
     let code = [0x90, 0xEB, 0xFD];
     let mut core = make_p22_emu_core(&code, true);
     let _ = core.step_instruction();
@@ -414,8 +405,6 @@ fn p22_text_screen_utf8_ank_kana_box_and_kanji() {
 
 #[test]
 fn p22_frame_output_and_headless_determinism() {
-    use crate::emu_api::{FrameCaptureOptions, StopReason};
-
     // Simple deterministic loop exercising memory, I/O, and CPU registers
     // F800:0000: 40 (INC AX); E6 5F (OUT 5Fh, AL); EB FB (JMP -5)
     let code = [0x40, 0xE6, 0x5F, 0xEB, 0xFB];
@@ -523,8 +512,6 @@ fn p22_poke_phys_respects_extended_bank_windows() {
 
 #[test]
 fn d1_poke_seg_off_flushes_prefetch_and_updates_ram() {
-    use crate::emu_api::{CpuRegPatch, StopReason};
-
     // F800:0000: NOP; JMP FAR 0000:0500
     let itf_code = [0x90, 0xEA, 0x00, 0x05, 0x00, 0x00];
     let mut core = make_p22_emu_core(&itf_code, true);
@@ -559,8 +546,6 @@ fn d1_poke_seg_off_flushes_prefetch_and_updates_ram() {
 
 #[test]
 fn d1_cpu_reg_patch_updates_real_mode_regs_flags_and_seg_cache() {
-    use crate::emu_api::CpuRegPatch;
-
     let mut core = make_p22_emu_core(&[0x90, 0xEB, 0xFD], true);
     let patch = CpuRegPatch::empty()
         .with_ax(0x1234)
@@ -603,8 +588,6 @@ fn d1_cpu_reg_patch_updates_real_mode_regs_flags_and_seg_cache() {
 
 #[test]
 fn d1_skip_render_returns_empty_framebuffer() {
-    use crate::emu_api::FrameCaptureOptions;
-
     let mut core = make_p22_emu_core(&[0x90, 0xEB, 0xFD], true);
     let skipped = core.step_frame_queued(FrameCaptureOptions {
         skip_render: true,
@@ -624,9 +607,6 @@ fn d1_skip_render_returns_empty_framebuffer() {
 
 #[test]
 fn d1_hdd_cow_overlay_never_modifies_host_file() {
-    use crate::emu_api::HddImage;
-    use crate::machine::modules::disk::hdd::SASI_SPECS;
-
     let tmp_path = std::env::temp_dir().join(format!(
         "qutebee_d1_cow_{}_{}.hdi",
         std::process::id(),

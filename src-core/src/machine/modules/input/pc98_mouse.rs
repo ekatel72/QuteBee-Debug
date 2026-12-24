@@ -44,12 +44,6 @@ pub struct Pc98Mouse {
     btn: u8,
 }
 
-impl Default for Pc98Mouse {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Pc98Mouse {
     pub const PC98_PORTS: &'static [u16] = &[0x7FD9, 0x7FDB, 0x7FDD];
     pub const PC98_CTRL_PORT: u16 = 0x7FDF; // 8255 control / BSR (write-only)
@@ -305,6 +299,12 @@ impl Pc98Mouse {
             ret |= ((!dipsw[0]) >> 4) & 0x03;
         }
         ret
+    }
+}
+
+impl Default for Pc98Mouse {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

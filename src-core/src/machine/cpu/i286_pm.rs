@@ -19,14 +19,6 @@ use super::{
 };
 use crate::machine::data_bus::DataBus;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TaskSwitchKind {
-    Jmp,
-    Call,
-    Iret,
-    Int(Option<u16>),
-}
-
 impl Cpu {
     #[inline]
     pub fn flush_prefetch(&mut self) {
@@ -47,6 +39,108 @@ impl Cpu {
         let pm = self.is_protected_mode();
         self.prefetch
             .refill(cs.base, cs.limit, ip, pm, |phys| databus.read8_fetch(phys));
+    }
+
+    #[inline]
+    pub fn is_protected_mode(&self) -> bool {
+        self.cpu_model == CpuModel::I286 && (self.msw & MSW_PE) != 0
+    }
+
+    /// Atomically applies a debugger `CpuRegPatch`, keeping hidden 80286 segment caches,
+    /// CPL, REP continuation state, and the 6-byte prefetch queue consistent.
+    pub fn apply_patch(
+        &mut self,
+        databus: &mut DataBus,
+        patch: &CpuRegPatch,
+    ) -> Result<(), String> {
+        let mask = patch.mask;
+        if mask == 0 {
+            return Ok(());
+        }
+
+        let pm = self.is_protected_mode();
+        let seg_specs: [(u32, usize, u16); 4] = [
+            (CPU_PATCH_ES, REG_ES, patch.es),
+            (CPU_PATCH_CS, REG_CS, patch.cs),
+            (CPU_PATCH_SS, REG_SS, patch.ss),
+            (CPU_PATCH_DS, REG_DS, patch.ds),
+        ];
+
+        // Phase 1: Validate all requested segment selectors before mutating any state.
+        let mut resolved_caches: [Option<(u16, SegmentCache)>; 4] = [None; 4];
+        for (bit, seg_id, sel) in seg_specs {
+            if (mask & bit) != 0 {
+                let cache = if pm {
+                    self.resolve_pm_segment_for_debugger(databus, seg_id, sel)?
+                } else {
+                    SegmentCache::real_mode(sel)
+                };
+                resolved_caches[seg_id] = Some((sel, cache));
+            }
+        }
+
+        // Phase 2: Commit all validated changes.
+        if (mask & CPU_PATCH_AX) != 0 {
+            self.regs[REG_AX] = patch.ax;
+        }
+        if (mask & CPU_PATCH_BX) != 0 {
+            self.regs[REG_BX] = patch.bx;
+        }
+        if (mask & CPU_PATCH_CX) != 0 {
+            self.regs[REG_CX] = patch.cx;
+        }
+        if (mask & CPU_PATCH_DX) != 0 {
+            self.regs[REG_DX] = patch.dx;
+        }
+        if (mask & CPU_PATCH_SP) != 0 {
+            self.regs[REG_SP] = patch.sp;
+        }
+        if (mask & CPU_PATCH_BP) != 0 {
+            self.regs[REG_BP] = patch.bp;
+        }
+        if (mask & CPU_PATCH_SI) != 0 {
+            self.regs[REG_SI] = patch.si;
+        }
+        if (mask & CPU_PATCH_DI) != 0 {
+            self.regs[REG_DI] = patch.di;
+        }
+
+        let mut code_ptr_changed = false;
+        for (seg_id, entry) in resolved_caches.into_iter().enumerate() {
+            if let Some((sel, cache)) = entry {
+                self.seg_regs[seg_id] = sel;
+                self.seg_cache[seg_id] = cache;
+                if seg_id == REG_CS {
+                    if pm {
+                        self.cpl = (sel & 3) as u8;
+                    }
+                    code_ptr_changed = true;
+                }
+            }
+        }
+
+        if (mask & CPU_PATCH_IP) != 0 {
+            self.ip = patch.ip;
+            code_ptr_changed = true;
+        }
+
+        if code_ptr_changed {
+            self.first_ip = self.ip;
+            self.rep_resume = None;
+            self.flush_prefetch();
+        }
+
+        if (mask & CPU_PATCH_FLAGS) != 0 {
+            if pm {
+                // Debugger privilege: allow updating IF/IOPL/NT regardless of current CPL.
+                self.parse_flags_word_pm(patch.flags, 0, 3);
+            } else {
+                self.parse_flags_word(patch.flags);
+            }
+            self.trap_toggle = false;
+        }
+
+        Ok(())
     }
 
     #[inline]
@@ -100,13 +194,36 @@ impl Cpu {
         lo | (hi << 8)
     }
 
-    #[inline]
-    fn seg_fault(seg_id: usize) -> CpuFault {
-        if seg_id == REG_SS {
-            CpuFault::ss(0)
-        } else {
-            CpuFault::gp(0)
+    /// Raises an 80286 fault: rewinds `IP` to `first_ip`, rolls back `SP` to `fault_restore_sp`,
+    /// marks `faulted = true`, and delivers the exception vector (with `#DF` / Triple Fault handling).
+    pub(crate) fn raise_fault(&mut self, databus: &mut DataBus, fault: CpuFault) {
+        if self.faulted {
+            return;
         }
+        self.faulted = true;
+        self.rep_resume = None;
+        self.ip = self.first_ip;
+        self.regs[REG_SP] = self.fault_restore_sp;
+        self.deliver_exception_chain(databus, fault, false);
+    }
+
+    /// Delivers a hardware IRQ from PIC (or single-step trap `INT 1`).
+    pub(crate) fn deliver_hardware_int(
+        &mut self,
+        databus: &mut DataBus,
+        vector: u8,
+        external: bool,
+    ) {
+        // If interrupting mid-REP on 80286, return IP must point to the REP prefix.
+        if let Some(resume) = self.rep_resume.take() {
+            self.ip = resume.first_ip;
+        }
+        self.hlt_state = false;
+        if self.cpu_model == CpuModel::V30 {
+            self.int_call(databus, vector);
+            return;
+        }
+        self.deliver_exception_chain(databus, CpuFault::new(vector), external);
     }
 
     #[inline]
@@ -275,28 +392,6 @@ impl Cpu {
         true
     }
 
-    #[inline]
-    fn read_phys_u16(databus: &mut DataBus, phys: u32) -> u16 {
-        let lo = databus.read8(phys & 0xFF_FFFF) as u16;
-        let hi = databus.read8(phys.wrapping_add(1) & 0xFF_FFFF) as u16;
-        lo | (hi << 8)
-    }
-
-    #[inline]
-    fn write_phys_u16(databus: &mut DataBus, phys: u32, val: u16) {
-        databus.write8(phys & 0xFF_FFFF, val as u8);
-        databus.write8(phys.wrapping_add(1) & 0xFF_FFFF, (val >> 8) as u8);
-    }
-
-    #[inline]
-    fn read_phys_bytes8(databus: &mut DataBus, phys: u32) -> [u8; 8] {
-        let mut b = [0u8; 8];
-        for (i, slot) in b.iter_mut().enumerate() {
-            *slot = databus.read8(phys.wrapping_add(i as u32) & 0xFF_FFFF);
-        }
-        b
-    }
-
     /// Reads an 8-byte descriptor from GDT (`TI=0`) or LDT (`TI=1`).
     /// Does not check null selector; caller handles `(selector & 0xFFFC) == 0`.
     pub(super) fn read_descriptor(
@@ -415,78 +510,6 @@ impl Cpu {
         self.seg_regs[seg_id] = selector;
         self.seg_cache[seg_id] = desc.to_cache();
         true
-    }
-
-    /// Nullifies `DS` / `ES` on outer-privilege returns if their cached DPL < new CPL.
-    fn validate_data_segs_after_priv_drop(&mut self) {
-        for &seg_id in &[REG_DS, REG_ES] {
-            let c = self.seg_cache[seg_id];
-            if c.valid && !c.is_conforming() && c.dpl() < self.cpl {
-                self.seg_regs[seg_id] = 0;
-                self.seg_cache[seg_id] = SegmentCache::invalid();
-            }
-        }
-    }
-
-    /// Reads `(SP, SS)` for target ring `dpl` (`0..=2`) from the current 286 TSS.
-    fn read_tss_ring_stack(&self, databus: &mut DataBus, dpl: u8) -> Result<(u16, u16), CpuFault> {
-        if !self.tr_cache.valid || !self.tr_cache.is_present() {
-            return Err(CpuFault::ts(self.tr & 0xFFFC));
-        }
-        let off = 2u32 + (dpl as u32) * 4;
-        if off + 3 > self.tr_cache.limit as u32 {
-            return Err(CpuFault::ts(self.tr & 0xFFFC));
-        }
-        let phys = (self.tr_cache.base.wrapping_add(off)) & 0xFF_FFFF;
-        let sp = Self::read_phys_u16(databus, phys);
-        let ss = Self::read_phys_u16(databus, phys.wrapping_add(2));
-        Ok((sp, ss))
-    }
-
-    /// Validates a new stack segment loaded from TSS during an inner-level call or interrupt.
-    fn validate_inner_ss(
-        &self,
-        databus: &mut DataBus,
-        ss_sel: u16,
-        target_cpl: u8,
-    ) -> Result<RawDescriptor, CpuFault> {
-        let err_sel = ss_sel & 0xFFFC;
-        if err_sel == 0 {
-            return Err(CpuFault::ts(0));
-        }
-        let desc = self
-            .read_descriptor(databus, ss_sel)
-            .map_err(|_| CpuFault::ts(err_sel))?;
-        let c = desc.to_cache();
-        if (ss_sel & 3) as u8 != target_cpl || !c.is_writable() || c.dpl() != target_cpl {
-            return Err(CpuFault::ts(err_sel));
-        }
-        if !c.is_present() {
-            return Err(CpuFault::ss(err_sel));
-        }
-        Ok(desc)
-    }
-
-    /// Pushes a 16-bit word onto an explicit `(ss_cache, sp)` pair, returning `#SS(0)` on limit violation.
-    fn push_to_stack(
-        databus: &mut DataBus,
-        ss_cache: SegmentCache,
-        sp: &mut u16,
-        val: u16,
-        err_code: u16,
-    ) -> Result<(), CpuFault> {
-        let new_sp = sp.wrapping_sub(2);
-        if !ss_cache.valid
-            || !ss_cache.is_present()
-            || !ss_cache.is_writable()
-            || !ss_cache.check_limit(new_sp, 2)
-        {
-            return Err(CpuFault::ss(err_code));
-        }
-        *sp = new_sp;
-        let phys = (ss_cache.base.wrapping_add(new_sp as u32)) & 0xFF_FFFF;
-        Self::write_phys_u16(databus, phys, val);
-        Ok(())
     }
 
     pub(super) fn far_jmp(&mut self, databus: &mut DataBus, new_cs: u16, new_ip: u16) {
@@ -1085,38 +1108,6 @@ impl Cpu {
         }
     }
 
-    /// Raises an 80286 fault: rewinds `IP` to `first_ip`, rolls back `SP` to `fault_restore_sp`,
-    /// marks `faulted = true`, and delivers the exception vector (with `#DF` / Triple Fault handling).
-    pub(crate) fn raise_fault(&mut self, databus: &mut DataBus, fault: CpuFault) {
-        if self.faulted {
-            return;
-        }
-        self.faulted = true;
-        self.rep_resume = None;
-        self.ip = self.first_ip;
-        self.regs[REG_SP] = self.fault_restore_sp;
-        self.deliver_exception_chain(databus, fault, false);
-    }
-
-    /// Delivers a hardware IRQ from PIC (or single-step trap `INT 1`).
-    pub(crate) fn deliver_hardware_int(
-        &mut self,
-        databus: &mut DataBus,
-        vector: u8,
-        external: bool,
-    ) {
-        // If interrupting mid-REP on 80286, return IP must point to the REP prefix.
-        if let Some(resume) = self.rep_resume.take() {
-            self.ip = resume.first_ip;
-        }
-        self.hlt_state = false;
-        if self.cpu_model == CpuModel::V30 {
-            self.int_call(databus, vector);
-            return;
-        }
-        self.deliver_exception_chain(databus, CpuFault::new(vector), external);
-    }
-
     /// Delivers a software interrupt (`INT imm8`, `INT 3`, `INTO`).
     pub(super) fn deliver_software_int(&mut self, databus: &mut DataBus, vector: u8) {
         if self.faulted {
@@ -1137,190 +1128,6 @@ impl Cpu {
             // Software INT failed (e.g. DPL check `#GP` or `#NP`): treat as fault at `first_ip`.
             self.raise_fault(databus, f);
         }
-    }
-
-    fn deliver_exception_chain(
-        &mut self,
-        databus: &mut DataBus,
-        mut fault: CpuFault,
-        external: bool,
-    ) {
-        self.add_cycles_type(TimingType::Exception);
-        loop {
-            match self.deliver_vector(databus, fault.vector, fault.error_code, false, external) {
-                Ok(()) => {
-                    self.exc_depth = 0;
-                    return;
-                }
-                Err(second) => {
-                    if self.exc_depth == 0 {
-                        if fault.is_contributory() && second.is_contributory() {
-                            self.exc_depth = 1;
-                            fault = CpuFault::with_code(EXC_DF, 0);
-                        } else {
-                            self.exc_depth = 1;
-                            fault = second;
-                        }
-                    } else {
-                        // 80286 Triple Fault -> Shutdown Cycle -> PC-98 hardware CPU Reset.
-                        log::warn!(
-                            "80286 Triple Fault (Shutdown) during vector {:02X}h at {:04X}:{:04X}; triggering CPU reset",
-                            fault.vector,
-                            self.seg_regs[REG_CS],
-                            self.ip
-                        );
-                        self.exc_depth = 0;
-                        databus.trigger_cpu_shutdown_reset();
-                        self.reset();
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    fn deliver_vector(
-        &mut self,
-        databus: &mut DataBus,
-        vector: u8,
-        error_code: Option<u16>,
-        is_software: bool,
-        external: bool,
-    ) -> Result<(), CpuFault> {
-        if !self.is_protected_mode() {
-            // 80286 Real Mode: uses IDTR (default base=0, limit=0x03FF), no error code pushed.
-            let idt_off = (vector as u32) * 4;
-            if idt_off + 3 > self.idtr.limit as u32 {
-                return Err(CpuFault::gp(0));
-            }
-            let flags = self.build_flags_word();
-            let old_cs = self.seg_regs[REG_CS];
-            let old_ip = self.ip;
-            let mut sp = self.regs[REG_SP];
-            let ss_cache = self.seg_cache[REG_SS];
-            Self::push_to_stack(databus, ss_cache, &mut sp, flags, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
-            self.regs[REG_SP] = sp;
-
-            let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
-            let new_ip = Self::read_phys_u16(databus, phys);
-            let new_cs = Self::read_phys_u16(databus, phys.wrapping_add(2));
-            self.seg_regs[REG_CS] = new_cs;
-            self.seg_cache[REG_CS] = SegmentCache::real_mode(new_cs);
-            self.ip = new_ip;
-            self.ifl = 0;
-            self.tf = 0;
-            self.flush_prefetch();
-            return Ok(());
-        }
-
-        // Protected Mode IDT gate lookup
-        let ext_bit: u16 = u16::from(external || !is_software);
-        let idt_err = ((vector as u16) << 3) | 2 | ext_bit;
-        let idt_off = (vector as u32) * 8;
-        if idt_off + 7 > self.idtr.limit as u32 {
-            return Err(CpuFault::gp(idt_err));
-        }
-
-        let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
-        let gate = RawDescriptor::from_bytes(Self::read_phys_bytes8(databus, phys), phys);
-        if !gate.is_system() {
-            return Err(CpuFault::gp(idt_err));
-        }
-        let gtype = gate.sys_type();
-        if !matches!(
-            gtype,
-            SYS_TYPE_TASK_GATE | SYS_TYPE_INT_GATE | SYS_TYPE_TRAP_GATE
-        ) {
-            return Err(CpuFault::gp(idt_err));
-        }
-        if is_software && self.cpl > gate.dpl() {
-            return Err(CpuFault::gp(((vector as u16) << 3) | 2));
-        }
-        if !gate.is_present() {
-            return Err(CpuFault::np(idt_err));
-        }
-
-        if gtype == SYS_TYPE_TASK_GATE {
-            let tss_sel = gate.gate_selector();
-            return self.task_switch(databus, tss_sel, TaskSwitchKind::Int(error_code));
-        }
-
-        // Interrupt Gate (0x06) or Trap Gate (0x07)
-        let target_sel = gate.gate_selector();
-        let target_off = gate.gate_offset();
-        let t_err = (target_sel & 0xFFFC) | ext_bit;
-        if (target_sel & 0xFFFC) == 0 {
-            return Err(CpuFault::gp(ext_bit));
-        }
-        let mut t_desc = self
-            .read_descriptor(databus, target_sel)
-            .map_err(|_| CpuFault::gp(t_err))?;
-        let t_cache = t_desc.to_cache();
-        if !t_cache.is_code() || t_cache.dpl() > self.cpl {
-            return Err(CpuFault::gp(t_err));
-        }
-        if !t_cache.is_present() {
-            return Err(CpuFault::np(t_err));
-        }
-        if target_off > t_cache.limit {
-            return Err(CpuFault::gp(0));
-        }
-
-        let new_cpl = if t_cache.is_conforming() {
-            self.cpl
-        } else {
-            t_cache.dpl()
-        };
-        let old_flags = self.build_flags_word();
-        let old_cs = self.seg_regs[REG_CS];
-        let old_ip = self.ip;
-
-        if new_cpl < self.cpl {
-            // Privilege transition: switch stack via TSS
-            let (mut new_sp, new_ss) = self.read_tss_ring_stack(databus, new_cpl)?;
-            let mut new_ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
-            let new_ss_cache = new_ss_desc.to_cache();
-
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.seg_regs[REG_SS], 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.regs[REG_SP], 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_flags, 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_cs, 0)?;
-            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_ip, 0)?;
-            if let Some(ec) = error_code {
-                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec, 0)?;
-            }
-
-            Self::mark_descriptor_accessed(databus, &mut new_ss_desc);
-            self.cpl = new_cpl;
-            self.seg_regs[REG_SS] = new_ss;
-            self.seg_cache[REG_SS] = new_ss_desc.to_cache();
-            self.regs[REG_SP] = new_sp;
-        } else {
-            // Same privilege level
-            let mut sp = self.regs[REG_SP];
-            let ss_cache = self.seg_cache[REG_SS];
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_flags, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
-            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
-            if let Some(ec) = error_code {
-                Self::push_to_stack(databus, ss_cache, &mut sp, ec, 0)?;
-            }
-            self.regs[REG_SP] = sp;
-        }
-
-        Self::mark_descriptor_accessed(databus, &mut t_desc);
-        self.seg_regs[REG_CS] = (target_sel & !3) | (self.cpl as u16);
-        self.seg_cache[REG_CS] = t_desc.to_cache();
-        self.ip = target_off;
-        if gtype == SYS_TYPE_INT_GATE {
-            self.ifl = 0;
-        }
-        self.tf = 0;
-        self.nt = 0;
-        self.flush_prefetch();
-        Ok(())
     }
 
     pub(super) fn task_switch(
@@ -1595,8 +1402,290 @@ impl Cpu {
     }
 
     #[inline]
-    pub fn is_protected_mode(&self) -> bool {
-        self.cpu_model == CpuModel::I286 && (self.msw & MSW_PE) != 0
+    fn seg_fault(seg_id: usize) -> CpuFault {
+        if seg_id == REG_SS {
+            CpuFault::ss(0)
+        } else {
+            CpuFault::gp(0)
+        }
+    }
+
+    #[inline]
+    fn read_phys_u16(databus: &mut DataBus, phys: u32) -> u16 {
+        let lo = databus.read8(phys & 0xFF_FFFF) as u16;
+        let hi = databus.read8(phys.wrapping_add(1) & 0xFF_FFFF) as u16;
+        lo | (hi << 8)
+    }
+
+    #[inline]
+    fn write_phys_u16(databus: &mut DataBus, phys: u32, val: u16) {
+        databus.write8(phys & 0xFF_FFFF, val as u8);
+        databus.write8(phys.wrapping_add(1) & 0xFF_FFFF, (val >> 8) as u8);
+    }
+
+    #[inline]
+    fn read_phys_bytes8(databus: &mut DataBus, phys: u32) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = databus.read8(phys.wrapping_add(i as u32) & 0xFF_FFFF);
+        }
+        b
+    }
+
+    /// Nullifies `DS` / `ES` on outer-privilege returns if their cached DPL < new CPL.
+    fn validate_data_segs_after_priv_drop(&mut self) {
+        for &seg_id in &[REG_DS, REG_ES] {
+            let c = self.seg_cache[seg_id];
+            if c.valid && !c.is_conforming() && c.dpl() < self.cpl {
+                self.seg_regs[seg_id] = 0;
+                self.seg_cache[seg_id] = SegmentCache::invalid();
+            }
+        }
+    }
+
+    /// Reads `(SP, SS)` for target ring `dpl` (`0..=2`) from the current 286 TSS.
+    fn read_tss_ring_stack(&self, databus: &mut DataBus, dpl: u8) -> Result<(u16, u16), CpuFault> {
+        if !self.tr_cache.valid || !self.tr_cache.is_present() {
+            return Err(CpuFault::ts(self.tr & 0xFFFC));
+        }
+        let off = 2u32 + (dpl as u32) * 4;
+        if off + 3 > self.tr_cache.limit as u32 {
+            return Err(CpuFault::ts(self.tr & 0xFFFC));
+        }
+        let phys = (self.tr_cache.base.wrapping_add(off)) & 0xFF_FFFF;
+        let sp = Self::read_phys_u16(databus, phys);
+        let ss = Self::read_phys_u16(databus, phys.wrapping_add(2));
+        Ok((sp, ss))
+    }
+
+    /// Validates a new stack segment loaded from TSS during an inner-level call or interrupt.
+    fn validate_inner_ss(
+        &self,
+        databus: &mut DataBus,
+        ss_sel: u16,
+        target_cpl: u8,
+    ) -> Result<RawDescriptor, CpuFault> {
+        let err_sel = ss_sel & 0xFFFC;
+        if err_sel == 0 {
+            return Err(CpuFault::ts(0));
+        }
+        let desc = self
+            .read_descriptor(databus, ss_sel)
+            .map_err(|_| CpuFault::ts(err_sel))?;
+        let c = desc.to_cache();
+        if (ss_sel & 3) as u8 != target_cpl || !c.is_writable() || c.dpl() != target_cpl {
+            return Err(CpuFault::ts(err_sel));
+        }
+        if !c.is_present() {
+            return Err(CpuFault::ss(err_sel));
+        }
+        Ok(desc)
+    }
+
+    /// Pushes a 16-bit word onto an explicit `(ss_cache, sp)` pair, returning `#SS(0)` on limit violation.
+    fn push_to_stack(
+        databus: &mut DataBus,
+        ss_cache: SegmentCache,
+        sp: &mut u16,
+        val: u16,
+        err_code: u16,
+    ) -> Result<(), CpuFault> {
+        let new_sp = sp.wrapping_sub(2);
+        if !ss_cache.valid
+            || !ss_cache.is_present()
+            || !ss_cache.is_writable()
+            || !ss_cache.check_limit(new_sp, 2)
+        {
+            return Err(CpuFault::ss(err_code));
+        }
+        *sp = new_sp;
+        let phys = (ss_cache.base.wrapping_add(new_sp as u32)) & 0xFF_FFFF;
+        Self::write_phys_u16(databus, phys, val);
+        Ok(())
+    }
+
+    fn deliver_exception_chain(
+        &mut self,
+        databus: &mut DataBus,
+        mut fault: CpuFault,
+        external: bool,
+    ) {
+        self.add_cycles_type(TimingType::Exception);
+        loop {
+            match self.deliver_vector(databus, fault.vector, fault.error_code, false, external) {
+                Ok(()) => {
+                    self.exc_depth = 0;
+                    return;
+                }
+                Err(second) => {
+                    if self.exc_depth == 0 {
+                        if fault.is_contributory() && second.is_contributory() {
+                            self.exc_depth = 1;
+                            fault = CpuFault::with_code(EXC_DF, 0);
+                        } else {
+                            self.exc_depth = 1;
+                            fault = second;
+                        }
+                    } else {
+                        // 80286 Triple Fault -> Shutdown Cycle -> PC-98 hardware CPU Reset.
+                        log::warn!(
+                            "80286 Triple Fault (Shutdown) during vector {:02X}h at {:04X}:{:04X}; triggering CPU reset",
+                            fault.vector,
+                            self.seg_regs[REG_CS],
+                            self.ip
+                        );
+                        self.exc_depth = 0;
+                        databus.trigger_cpu_shutdown_reset();
+                        self.reset();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn deliver_vector(
+        &mut self,
+        databus: &mut DataBus,
+        vector: u8,
+        error_code: Option<u16>,
+        is_software: bool,
+        external: bool,
+    ) -> Result<(), CpuFault> {
+        if !self.is_protected_mode() {
+            // 80286 Real Mode: uses IDTR (default base=0, limit=0x03FF), no error code pushed.
+            let idt_off = (vector as u32) * 4;
+            if idt_off + 3 > self.idtr.limit as u32 {
+                return Err(CpuFault::gp(0));
+            }
+            let flags = self.build_flags_word();
+            let old_cs = self.seg_regs[REG_CS];
+            let old_ip = self.ip;
+            let mut sp = self.regs[REG_SP];
+            let ss_cache = self.seg_cache[REG_SS];
+            Self::push_to_stack(databus, ss_cache, &mut sp, flags, 0)?;
+            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
+            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
+            self.regs[REG_SP] = sp;
+
+            let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
+            let new_ip = Self::read_phys_u16(databus, phys);
+            let new_cs = Self::read_phys_u16(databus, phys.wrapping_add(2));
+            self.seg_regs[REG_CS] = new_cs;
+            self.seg_cache[REG_CS] = SegmentCache::real_mode(new_cs);
+            self.ip = new_ip;
+            self.ifl = 0;
+            self.tf = 0;
+            self.flush_prefetch();
+            return Ok(());
+        }
+
+        // Protected Mode IDT gate lookup
+        let ext_bit: u16 = u16::from(external || !is_software);
+        let idt_err = ((vector as u16) << 3) | 2 | ext_bit;
+        let idt_off = (vector as u32) * 8;
+        if idt_off + 7 > self.idtr.limit as u32 {
+            return Err(CpuFault::gp(idt_err));
+        }
+
+        let phys = (self.idtr.base.wrapping_add(idt_off)) & 0xFF_FFFF;
+        let gate = RawDescriptor::from_bytes(Self::read_phys_bytes8(databus, phys), phys);
+        if !gate.is_system() {
+            return Err(CpuFault::gp(idt_err));
+        }
+        let gtype = gate.sys_type();
+        if !matches!(
+            gtype,
+            SYS_TYPE_TASK_GATE | SYS_TYPE_INT_GATE | SYS_TYPE_TRAP_GATE
+        ) {
+            return Err(CpuFault::gp(idt_err));
+        }
+        if is_software && self.cpl > gate.dpl() {
+            return Err(CpuFault::gp(((vector as u16) << 3) | 2));
+        }
+        if !gate.is_present() {
+            return Err(CpuFault::np(idt_err));
+        }
+
+        if gtype == SYS_TYPE_TASK_GATE {
+            let tss_sel = gate.gate_selector();
+            return self.task_switch(databus, tss_sel, TaskSwitchKind::Int(error_code));
+        }
+
+        // Interrupt Gate (0x06) or Trap Gate (0x07)
+        let target_sel = gate.gate_selector();
+        let target_off = gate.gate_offset();
+        let t_err = (target_sel & 0xFFFC) | ext_bit;
+        if (target_sel & 0xFFFC) == 0 {
+            return Err(CpuFault::gp(ext_bit));
+        }
+        let mut t_desc = self
+            .read_descriptor(databus, target_sel)
+            .map_err(|_| CpuFault::gp(t_err))?;
+        let t_cache = t_desc.to_cache();
+        if !t_cache.is_code() || t_cache.dpl() > self.cpl {
+            return Err(CpuFault::gp(t_err));
+        }
+        if !t_cache.is_present() {
+            return Err(CpuFault::np(t_err));
+        }
+        if target_off > t_cache.limit {
+            return Err(CpuFault::gp(0));
+        }
+
+        let new_cpl = if t_cache.is_conforming() {
+            self.cpl
+        } else {
+            t_cache.dpl()
+        };
+        let old_flags = self.build_flags_word();
+        let old_cs = self.seg_regs[REG_CS];
+        let old_ip = self.ip;
+
+        if new_cpl < self.cpl {
+            // Privilege transition: switch stack via TSS
+            let (mut new_sp, new_ss) = self.read_tss_ring_stack(databus, new_cpl)?;
+            let mut new_ss_desc = self.validate_inner_ss(databus, new_ss, new_cpl)?;
+            let new_ss_cache = new_ss_desc.to_cache();
+
+            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.seg_regs[REG_SS], 0)?;
+            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, self.regs[REG_SP], 0)?;
+            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_flags, 0)?;
+            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_cs, 0)?;
+            Self::push_to_stack(databus, new_ss_cache, &mut new_sp, old_ip, 0)?;
+            if let Some(ec) = error_code {
+                Self::push_to_stack(databus, new_ss_cache, &mut new_sp, ec, 0)?;
+            }
+
+            Self::mark_descriptor_accessed(databus, &mut new_ss_desc);
+            self.cpl = new_cpl;
+            self.seg_regs[REG_SS] = new_ss;
+            self.seg_cache[REG_SS] = new_ss_desc.to_cache();
+            self.regs[REG_SP] = new_sp;
+        } else {
+            // Same privilege level
+            let mut sp = self.regs[REG_SP];
+            let ss_cache = self.seg_cache[REG_SS];
+            Self::push_to_stack(databus, ss_cache, &mut sp, old_flags, 0)?;
+            Self::push_to_stack(databus, ss_cache, &mut sp, old_cs, 0)?;
+            Self::push_to_stack(databus, ss_cache, &mut sp, old_ip, 0)?;
+            if let Some(ec) = error_code {
+                Self::push_to_stack(databus, ss_cache, &mut sp, ec, 0)?;
+            }
+            self.regs[REG_SP] = sp;
+        }
+
+        Self::mark_descriptor_accessed(databus, &mut t_desc);
+        self.seg_regs[REG_CS] = (target_sel & !3) | (self.cpl as u16);
+        self.seg_cache[REG_CS] = t_desc.to_cache();
+        self.ip = target_off;
+        if gtype == SYS_TYPE_INT_GATE {
+            self.ifl = 0;
+        }
+        self.tf = 0;
+        self.nt = 0;
+        self.flush_prefetch();
+        Ok(())
     }
 
     /// Validates a segment selector in 80286 Protected Mode without raising guest faults.
@@ -1666,101 +1755,12 @@ impl Cpu {
         }
         Ok(cache)
     }
+}
 
-    /// Atomically applies a debugger `CpuRegPatch`, keeping hidden 80286 segment caches,
-    /// CPL, REP continuation state, and the 6-byte prefetch queue consistent.
-    pub fn apply_patch(
-        &mut self,
-        databus: &mut DataBus,
-        patch: &CpuRegPatch,
-    ) -> Result<(), String> {
-        let mask = patch.mask;
-        if mask == 0 {
-            return Ok(());
-        }
-
-        let pm = self.is_protected_mode();
-        let seg_specs: [(u32, usize, u16); 4] = [
-            (CPU_PATCH_ES, REG_ES, patch.es),
-            (CPU_PATCH_CS, REG_CS, patch.cs),
-            (CPU_PATCH_SS, REG_SS, patch.ss),
-            (CPU_PATCH_DS, REG_DS, patch.ds),
-        ];
-
-        // Phase 1: Validate all requested segment selectors before mutating any state.
-        let mut resolved_caches: [Option<(u16, SegmentCache)>; 4] = [None; 4];
-        for (bit, seg_id, sel) in seg_specs {
-            if (mask & bit) != 0 {
-                let cache = if pm {
-                    self.resolve_pm_segment_for_debugger(databus, seg_id, sel)?
-                } else {
-                    SegmentCache::real_mode(sel)
-                };
-                resolved_caches[seg_id] = Some((sel, cache));
-            }
-        }
-
-        // Phase 2: Commit all validated changes.
-        if (mask & CPU_PATCH_AX) != 0 {
-            self.regs[REG_AX] = patch.ax;
-        }
-        if (mask & CPU_PATCH_BX) != 0 {
-            self.regs[REG_BX] = patch.bx;
-        }
-        if (mask & CPU_PATCH_CX) != 0 {
-            self.regs[REG_CX] = patch.cx;
-        }
-        if (mask & CPU_PATCH_DX) != 0 {
-            self.regs[REG_DX] = patch.dx;
-        }
-        if (mask & CPU_PATCH_SP) != 0 {
-            self.regs[REG_SP] = patch.sp;
-        }
-        if (mask & CPU_PATCH_BP) != 0 {
-            self.regs[REG_BP] = patch.bp;
-        }
-        if (mask & CPU_PATCH_SI) != 0 {
-            self.regs[REG_SI] = patch.si;
-        }
-        if (mask & CPU_PATCH_DI) != 0 {
-            self.regs[REG_DI] = patch.di;
-        }
-
-        let mut code_ptr_changed = false;
-        for (seg_id, entry) in resolved_caches.into_iter().enumerate() {
-            if let Some((sel, cache)) = entry {
-                self.seg_regs[seg_id] = sel;
-                self.seg_cache[seg_id] = cache;
-                if seg_id == REG_CS {
-                    if pm {
-                        self.cpl = (sel & 3) as u8;
-                    }
-                    code_ptr_changed = true;
-                }
-            }
-        }
-
-        if (mask & CPU_PATCH_IP) != 0 {
-            self.ip = patch.ip;
-            code_ptr_changed = true;
-        }
-
-        if code_ptr_changed {
-            self.first_ip = self.ip;
-            self.rep_resume = None;
-            self.flush_prefetch();
-        }
-
-        if (mask & CPU_PATCH_FLAGS) != 0 {
-            if pm {
-                // Debugger privilege: allow updating IF/IOPL/NT regardless of current CPL.
-                self.parse_flags_word_pm(patch.flags, 0, 3);
-            } else {
-                self.parse_flags_word(patch.flags);
-            }
-            self.trap_toggle = false;
-        }
-
-        Ok(())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskSwitchKind {
+    Jmp,
+    Call,
+    Iret,
+    Int(Option<u16>),
 }
