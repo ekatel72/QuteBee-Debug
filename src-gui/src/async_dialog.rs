@@ -21,6 +21,58 @@ impl Wake for RepaintWaker {
 
 type DialogFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>;
 
+/// Applies file-type filters to an open dialog.
+///
+/// On macOS, `rfd` 0.17 flattens all filters into deprecated `NSOpenPanel::setAllowedFileTypes`
+/// without a format switcher dropdown, turns `"*"` into a literal dynamic UTI (`prefExt=*`)
+/// instead of a wildcard, and `openAndSavePanelService` can spuriously gray out `.img` files
+/// due to UTI/cache mismatches after atomic writes. Omitting filters on macOS lets the user
+/// pick any file while QuteBee validates the image format on load.
+pub fn apply_open_dialog_filters(
+    dialog: rfd::AsyncFileDialog,
+    filter_name: &str,
+    extensions: &[&str],
+    all_files_label: &str,
+) -> rfd::AsyncFileDialog {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (filter_name, extensions, all_files_label);
+        dialog
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        dialog
+            .add_filter(filter_name, extensions)
+            .add_filter(all_files_label, &["*"])
+    }
+}
+
+/// Applies file-type filters to a save dialog.
+///
+/// On macOS, omits the `"*"` fallback filter because `rfd` 0.17 passes it verbatim to
+/// `NSSavePanel::setAllowedFileTypes`, which treats `"*"` as a literal `.*` extension
+/// rather than a wildcard.
+pub fn apply_save_dialog_filters(
+    dialog: rfd::AsyncFileDialog,
+    filter_name: &str,
+    extensions: &[&str],
+    all_files_label: Option<&str>,
+) -> rfd::AsyncFileDialog {
+    let dialog = dialog.add_filter(filter_name, extensions);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = all_files_label;
+        dialog
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match all_files_label {
+            Some(label) => dialog.add_filter(label, &["*"]),
+            None => dialog,
+        }
+    }
+}
+
 /// Non-blocking wrapper around `rfd::AsyncFileDialog` polled from `eframe::App::ui()`.
 ///
 /// Using `rfd::AsyncFileDialog` avoids synchronous `NSOpenPanel::runModal()` on macOS,

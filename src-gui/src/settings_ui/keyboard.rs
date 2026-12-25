@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::{SettingsDialogTarget, SettingsUiState};
+use crate::async_dialog::{apply_open_dialog_filters, apply_save_dialog_filters};
 use crate::color_map::{
     CAPTURE_PROMPT_AMBER, CUSTOM_BINDING_BLUE, DUPLICATE_KEYMAP_WARNING, STATUS_ERROR, STATUS_OK,
 };
@@ -78,10 +79,12 @@ impl SettingsUiState {
                 .clicked()
             {
                 self.capturing_pc98_id = None;
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(tr.kbd_load_dialog)
-                    .add_filter(tr.filter_keymap_toml, KEYMAP_DIALOG_EXTENSIONS)
-                    .add_filter(tr.filter_all_files, &["*"]);
+                let mut dialog = apply_open_dialog_filters(
+                    rfd::AsyncFileDialog::new().set_title(tr.kbd_load_dialog),
+                    tr.filter_keymap_toml,
+                    KEYMAP_DIALOG_EXTENSIONS,
+                    tr.filter_all_files,
+                );
                 let dir = ConfigStore::config_base_dir(config_path);
                 if dir.is_dir() {
                     dialog = dialog.set_directory(dir);
@@ -95,11 +98,14 @@ impl SettingsUiState {
                 .clicked()
             {
                 self.capturing_pc98_id = None;
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(tr.kbd_save_dialog)
-                    .set_file_name("keymap.toml")
-                    .add_filter(tr.filter_keymap_toml, KEYMAP_DIALOG_EXTENSIONS)
-                    .add_filter(tr.filter_all_files, &["*"]);
+                let mut dialog = apply_save_dialog_filters(
+                    rfd::AsyncFileDialog::new()
+                        .set_title(tr.kbd_save_dialog)
+                        .set_file_name("keymap.toml"),
+                    tr.filter_keymap_toml,
+                    KEYMAP_DIALOG_EXTENSIONS,
+                    Some(tr.filter_all_files),
+                );
                 let dir = ConfigStore::config_base_dir(config_path);
                 if dir.is_dir() {
                     dialog = dialog.set_directory(dir);

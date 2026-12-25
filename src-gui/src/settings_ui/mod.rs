@@ -6,7 +6,7 @@ mod sound;
 mod switches;
 mod system;
 
-use crate::async_dialog::PendingFileDialog;
+use crate::async_dialog::{apply_open_dialog_filters, PendingFileDialog};
 use crate::color_map::{STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::i18n::{
@@ -183,10 +183,12 @@ impl SettingsUiState {
                 )
                 .clicked()
             {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(dialog_title)
-                    .add_filter(filter_name, extensions)
-                    .add_filter(tr.filter_all_files, &["*"]);
+                let mut dialog = apply_open_dialog_filters(
+                    rfd::AsyncFileDialog::new().set_title(dialog_title),
+                    filter_name,
+                    extensions,
+                    tr.filter_all_files,
+                );
                 let initial_dir = slot
                     .as_deref()
                     .map(|s| ConfigStore::resolve_entry_path(config_path, s))

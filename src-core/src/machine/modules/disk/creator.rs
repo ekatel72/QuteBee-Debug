@@ -2,6 +2,8 @@
 //
 // Blank raw PC-9801 disk image (`*.img`) creator for FDD (2HD/2DD), SASI HDD (5MB..=40MB), and IDE HDD (64MB..=1GB).
 
+use crate::types::generate_temp_path_for;
+#[cfg(test)]
 use crate::types::generate_temp_path_in;
 use anyhow::{Context, Result};
 use std::fs::{self, File};
@@ -167,7 +169,7 @@ pub fn create_raw_disk_image(path: &Path, kind: DiskImageKind, fill: DiskInitFil
     fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
-    let tmp = generate_temp_path_in(parent, "newimg");
+    let tmp = generate_temp_path_for(path, "newimg");
     let write_res = (|| -> Result<()> {
         let file = File::create(&tmp)
             .with_context(|| format!("Failed to create temp image: {}", tmp.display()))?;

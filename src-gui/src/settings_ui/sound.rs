@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::{SettingsDialogTarget, SettingsUiState};
+use crate::async_dialog::apply_open_dialog_filters;
 use crate::color_map::{INACTIVE_HINT_GRAY, RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::i18n::{
@@ -189,10 +190,12 @@ impl SettingsUiState {
                 )
                 .clicked()
             {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(tr.snd_sf2_dialog)
-                    .add_filter(tr.filter_sf2_files, SF2_DIALOG_EXTENSIONS)
-                    .add_filter(tr.filter_all_files, &["*"]);
+                let mut dialog = apply_open_dialog_filters(
+                    rfd::AsyncFileDialog::new().set_title(tr.snd_sf2_dialog),
+                    tr.filter_sf2_files,
+                    SF2_DIALOG_EXTENSIONS,
+                    tr.filter_all_files,
+                );
                 let default_sf2_dir =
                     ConfigStore::config_base_dir(config_path).join("bin98/sound_font2");
                 let initial_dir = slot

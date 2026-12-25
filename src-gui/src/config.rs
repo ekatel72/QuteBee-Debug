@@ -5,7 +5,7 @@ use crate::keymap::{normalize_host_key_list, pc98_key_def, KeyMapConfig};
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
 use qutebee_core::machine::{AudioVolumeConfig, MachineConfig};
-use qutebee_core::types::generate_temp_path_in;
+use qutebee_core::types::{generate_temp_path_for, generate_temp_path_in};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -562,7 +562,7 @@ impl ConfigStore {
         fs::create_dir_all(&parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
 
-        let tmp = generate_temp_path_in(&parent, "config");
+        let tmp = generate_temp_path_for(config_path, "config");
         fs::write(&tmp, content)
             .with_context(|| format!("Failed to write temp config: {}", tmp.display()))?;
         fs::rename(&tmp, config_path).with_context(|| {

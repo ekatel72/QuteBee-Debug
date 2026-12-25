@@ -14,6 +14,8 @@
 // Format layouts referenced from NP2 (`fdd/fdd_d88.c`, `fdd/fdd_xdf.c`) and
 // MAME (`src/lib/formats/nfd_dsk.cpp`, `dcp_dsk.cpp`, `dip_dsk.cpp`, `pc98_dsk.cpp`).
 
+use crate::types::generate_temp_path_for;
+#[cfg(test)]
 use crate::types::generate_temp_path_in;
 
 use anyhow::{bail, Context, Result};
@@ -453,8 +455,7 @@ impl FloppyDiskImage {
         let Some(ref path) = self.path else {
             return Ok(());
         };
-        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let tmp = generate_temp_path_in(parent, "fdd");
+        let tmp = generate_temp_path_for(path, "fdd");
         fs::write(&tmp, &self.data)
             .with_context(|| format!("Failed to write temp FDD image: {}", tmp.display()))?;
         fs::rename(&tmp, path).with_context(|| {

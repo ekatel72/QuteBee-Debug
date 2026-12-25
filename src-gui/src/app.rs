@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use crate::async_dialog::PendingFileDialog;
+use crate::async_dialog::{
+    apply_open_dialog_filters, apply_save_dialog_filters, PendingFileDialog,
+};
 use crate::cli::CliOptions;
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
 use crate::config::{
@@ -673,10 +675,12 @@ impl QuteBeeApp {
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
 
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title(fmt_fdd_open_title(lang, drive))
-            .add_filter(tr.filter_pc98_floppy, FDD_DIALOG_EXTENSIONS)
-            .add_filter(tr.filter_all_files, &["*"]);
+        let mut dialog = apply_open_dialog_filters(
+            rfd::AsyncFileDialog::new().set_title(fmt_fdd_open_title(lang, drive)),
+            tr.filter_pc98_floppy,
+            FDD_DIALOG_EXTENSIONS,
+            tr.filter_all_files,
+        );
         if let Some(dir) = initial_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
@@ -700,11 +704,14 @@ impl QuteBeeApp {
             DiagnosticFormat::Json => (tr.diag_save_dialog_title_json, tr.filter_json_files),
         };
         let default_dir = ConfigStore::config_base_dir(&self.config_path);
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title(title)
-            .set_file_name(fmt.default_filename())
-            .add_filter(filter_name, &[fmt.extension()])
-            .add_filter(tr.filter_all_files, &["*"]);
+        let mut dialog = apply_save_dialog_filters(
+            rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .set_file_name(fmt.default_filename()),
+            filter_name,
+            &[fmt.extension()],
+            Some(tr.filter_all_files),
+        );
         if default_dir.is_dir() {
             dialog = dialog.set_directory(default_dir);
         }

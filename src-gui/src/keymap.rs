@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result};
 use eframe::egui;
+use qutebee_core::types::generate_temp_path_for;
+#[cfg(test)]
 use qutebee_core::types::generate_temp_path_in;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -985,7 +987,7 @@ impl KeyMapConfig {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        let tmp = generate_temp_path_in(parent, "keymap");
+        let tmp = generate_temp_path_for(path, "keymap");
         fs::write(&tmp, content)
             .with_context(|| format!("Failed to write temp keymap: {}", tmp.display()))?;
         fs::rename(&tmp, path).with_context(|| {

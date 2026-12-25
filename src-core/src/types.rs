@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,6 +102,36 @@ pub fn generate_temp_path_in(dir: &Path, prefix: &str) -> PathBuf {
     dir.join(file_name)
 }
 
+/// Generates a unique hidden temporary file path in `target`'s parent directory,
+/// preserving `target`'s filename extension (falling back to `"tmp"` when none is present).
+///
+/// Preserving the extension prevents macOS `openAndSavePanelService` / FinderKit from
+/// briefly observing a newly created inode under a disallowed `.tmp` UTI right before
+/// `fs::rename` replaces `target`.
+pub fn generate_temp_path_for(target: &Path, prefix: &str) -> PathBuf {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let seq = TEMP_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut file_name = OsString::from(format!(
+        ".{}_{}_{}_{}.",
+        prefix,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    match target.extension().filter(|e| !e.is_empty()) {
+        Some(ext) => file_name.push(ext),
+        None => file_name.push("tmp"),
+    }
+    parent.join(file_name)
+}
+
 /// Clamps extended memory size into `[0, 14_976]` KB and aligns down to 128KB units.
 #[inline]
 pub const fn normalize_ext_mem_kb(kb: u32) -> u32 {
@@ -139,5 +170,31 @@ pub const fn normalize_mpu98ii_irq(irq: u8) -> u8 {
     match irq {
         3 | 5 | 6 | 12 => irq,
         _ => PC98_MPU98II_DEFAULT_IRQ,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_temp_path_for_preserves_parent_and_extension() {
+        let target = Path::new("/tmp/bin98/msdos33.img");
+        let tmp = generate_temp_path_for(target, "fdd");
+        assert_eq!(tmp.parent(), Some(Path::new("/tmp/bin98")));
+        assert_eq!(tmp.extension().and_then(|e| e.to_str()), Some("img"));
+        let name = tmp.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.starts_with(".fdd_"));
+        assert_ne!(tmp, target);
+    }
+
+    #[test]
+    fn generate_temp_path_for_falls_back_to_tmp_without_extension() {
+        let target = Path::new("diskimage");
+        let tmp = generate_temp_path_for(target, "newimg");
+        assert_eq!(tmp.parent(), Some(Path::new(".")));
+        assert_eq!(tmp.extension().and_then(|e| e.to_str()), Some("tmp"));
+        let name = tmp.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.starts_with(".newimg_"));
     }
 }
