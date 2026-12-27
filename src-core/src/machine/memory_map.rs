@@ -16,7 +16,9 @@ use std::cmp::min;
 pub const MEMORY_RANGE: usize = 0x100000;
 pub const MEMORY_MASK: u32 = 0x0FFFFF;
 pub const MEMORY_MASK_24: u32 = 0xFF_FFFF;
-pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x6E];
+// Default Memory Switch (SW1..SW8): MSW4 bit3 (0x08) enables the 0xCC000 Sound ROM
+// to match QuteBee's default PC-9801-86 expansion board configuration.
+pub const PC98_DEFAULT_MEMSW: [u8; 8] = [0x48, 0x05, 0x04, 0x08, 0x01, 0x00, 0x00, 0x6E];
 pub const PC98_EXT_ROM_MIN: usize = 0xC0000;
 pub const PC98_EXT_ROM_MAX: usize = 0xE0000;
 
@@ -603,10 +605,16 @@ impl MemoryMap {
         .expect("Failed to map Sound ROM");
     }
 
-    /// Installs NP2's minimal Sound BIOS stub at 0xCC000 + 0x2E00 when no `sound.rom` is provided.
+    /// Installs a minimal safe Sound BIOS stub at `0xCC000` when `enable_sound86 = true`
+    /// and no external `sound.rom` is provided:
+    /// - `+0x0000` (`CC00:0000`): `RETF` (`0xCB`) so N88-BASIC(86) `CALL FAR` returns cleanly
+    ///   when MSW4 bit 3 (`0x08`) is enabled.
+    /// - `+0x2E00` (`CEE0:0000`): Sound BIOS vector table pointing `INT D2h` to `+0x2E08` (`IRET`).
+    /// - Unused EPROM space filled with `0xFF`.
     pub fn set_pc98_default_sound_rom(&mut self) {
-        const DEF_SOUND_ROM: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB];
-        let mut rom = vec![0u8; PC98_SOUND_ROM_SIZE];
+        const DEF_SOUND_ROM: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCF];
+        let mut rom = vec![0xFFu8; PC98_SOUND_ROM_SIZE];
+        rom[0] = 0xCB; // RETF for CC00:0000 N88-BASIC(86) extension init entry
         rom[0x2E00..0x2E00 + DEF_SOUND_ROM.len()].copy_from_slice(&DEF_SOUND_ROM);
         self.register_ext_rom(
             CbusSlotId::SOUND86,

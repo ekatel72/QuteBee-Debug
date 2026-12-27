@@ -19,6 +19,13 @@ pub const MIN_WINDOW_COORD: i32 = -16_000;
 pub const MAX_WINDOW_COORD: i32 = 16_000;
 
 const CONFIG_FILE_NAME: &str = "config.toml";
+
+const BUNDLED_ROM_DIR_NAME: &str = "qb-bios";
+const BUNDLED_BIOS_ROM_FILE: &str = "qb_bios.rom";
+const BUNDLED_ITF_ROM_FILE: &str = "qb_itf.rom";
+const BUNDLED_FONT_ROM_FILE: &str = "qb_font.rom";
+const BUNDLED_SOUND_ROM_FILE: &str = "qb_sound.rom";
+
 const APP_DIRS_QUALIFIER: &str = "";
 const APP_DIRS_ORGANIZATION: &str = "";
 const APP_DIRS_APPLICATION: &str = "qutebee-debug";
@@ -436,6 +443,17 @@ impl ConfigStore {
         }
 
         let default_path = Self::default_save_config_path();
+        let mut config = EditableConfig::default().normalized();
+        let cwd = std::env::current_dir().ok();
+        let exe = std::env::current_exe().ok();
+        let rom_dirs = bundled_rom_search_dirs(&default_path, cwd.as_deref(), exe.as_deref());
+        if let Some(dir) = populate_bundled_default_roms(&default_path, &mut config, &rom_dirs) {
+            log::info!(
+                "Pre-populated default ROM paths from bundled {} set: {}",
+                BUNDLED_ROM_DIR_NAME,
+                dir.display()
+            );
+        }
         log::warn!(
             "No existing {} found; starting launcher with default settings (save target: {})",
             CONFIG_FILE_NAME,
@@ -444,7 +462,7 @@ impl ConfigStore {
         Ok(ConfigStore {
             config_path: default_path,
             config_existed: false,
-            config: EditableConfig::default().normalized(),
+            config,
         })
     }
 
@@ -638,6 +656,53 @@ fn is_macos_app_bundle_exe(exe_path: &Path) -> bool {
             && w[1].eq_ignore_ascii_case("Contents")
             && w[2].eq_ignore_ascii_case("MacOS")
     })
+}
+
+fn bundled_rom_search_dirs(
+    config_path: &Path,
+    cwd: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(ConfigStore::config_base_dir(config_path).join(BUNDLED_ROM_DIR_NAME));
+    if let Some(dir) = cwd {
+        dirs.push(dir.join(BUNDLED_ROM_DIR_NAME));
+    }
+    if let Some(exe) = exe_path {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.join(BUNDLED_ROM_DIR_NAME));
+            if is_macos_app_bundle_exe(exe) {
+                dirs.push(exe_dir.join("../Resources").join(BUNDLED_ROM_DIR_NAME));
+            }
+        }
+    }
+    dirs
+}
+
+fn populate_bundled_default_roms(
+    config_path: &Path,
+    config: &mut EditableConfig,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    for dir in search_dirs {
+        let bios = dir.join(BUNDLED_BIOS_ROM_FILE);
+        let itf = dir.join(BUNDLED_ITF_ROM_FILE);
+        if bios.is_file() && itf.is_file() {
+            let p = &mut config.machine.pc98;
+            p.bios_rom = Some(ConfigStore::path_to_config_string(config_path, &bios));
+            p.itf_rom = Some(ConfigStore::path_to_config_string(config_path, &itf));
+            let font = dir.join(BUNDLED_FONT_ROM_FILE);
+            if font.is_file() {
+                p.font_rom = Some(ConfigStore::path_to_config_string(config_path, &font));
+            }
+            let sound = dir.join(BUNDLED_SOUND_ROM_FILE);
+            if sound.is_file() {
+                p.sound_rom = Some(ConfigStore::path_to_config_string(config_path, &sound));
+            }
+            return Some(dir.clone());
+        }
+    }
+    None
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -1419,5 +1484,44 @@ mouse_sensitivity = 0.75
         assert_eq!(bad.y, None);
         assert_eq!(bad.width, Some(MIN_WINDOW_WIDTH));
         assert_eq!(bad.height, Some(MIN_WINDOW_HEIGHT));
+    }
+
+    #[test]
+    fn populate_bundled_default_roms_discovers_qb_bios_set() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "cfg_bundled_roms");
+        let rom_dir = root.join(BUNDLED_ROM_DIR_NAME);
+        fs::create_dir_all(&rom_dir).unwrap();
+        for name in [
+            BUNDLED_BIOS_ROM_FILE,
+            BUNDLED_ITF_ROM_FILE,
+            BUNDLED_FONT_ROM_FILE,
+            BUNDLED_SOUND_ROM_FILE,
+        ] {
+            fs::write(rom_dir.join(name), b"stub").unwrap();
+        }
+
+        let cfg_path = root.join("config.toml");
+        let mut cfg = EditableConfig::default();
+        let search_dirs = bundled_rom_search_dirs(&cfg_path, Some(&root), None);
+        let found = populate_bundled_default_roms(&cfg_path, &mut cfg, &search_dirs);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found, Some(rom_dir));
+        assert_eq!(
+            cfg.machine.pc98.bios_rom.as_deref(),
+            Some("./qb-bios/qb_bios.rom")
+        );
+        assert_eq!(
+            cfg.machine.pc98.itf_rom.as_deref(),
+            Some("./qb-bios/qb_itf.rom")
+        );
+        assert_eq!(
+            cfg.machine.pc98.font_rom.as_deref(),
+            Some("./qb-bios/qb_font.rom")
+        );
+        assert_eq!(
+            cfg.machine.pc98.sound_rom.as_deref(),
+            Some("./qb-bios/qb_sound.rom")
+        );
     }
 }

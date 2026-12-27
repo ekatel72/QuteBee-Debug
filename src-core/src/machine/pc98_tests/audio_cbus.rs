@@ -622,3 +622,28 @@ fn p19_mpu98ii_uart_midi_synthesizes_mixed_audio_if_sf2_present() {
         "Expected audible MIDI output from MPU-PC98II, got peak={peak}"
     );
 }
+
+#[test]
+fn pc98_default_sound_rom_stub_and_memsw_sw4_defaults() {
+    let cfg = make_p20_test_config(true);
+    assert!(cfg.pc98.sound_data.is_none());
+    assert_eq!(
+        cfg.pc98.memsw[3] & 0x08,
+        0x08,
+        "Default MSW4 bit3 should enable 0xCC000 Sound ROM for PC-9801-86"
+    );
+
+    let mut m = Machine::new();
+    m.init(cfg);
+
+    // CC00:0000 returns cleanly via RETF (0xCB); unused EPROM space is 0xFF
+    assert_eq!(m.data_bus.read8(0xCC000), 0xCB);
+    assert_eq!(m.data_bus.read8(0xCC001), 0xFF);
+    assert_eq!(m.data_bus.read8(0xCEDFF), 0xFF);
+    // CEE0:0000 header maps INT D2h -> CEE0:0008 which returns via IRET (0xCF)
+    assert_eq!(m.data_bus.read8(0xCEE00), 0x01);
+    assert_eq!(m.data_bus.read8(0xCEE04), 0xD2);
+    assert_eq!(m.data_bus.read8(0xCEE06), 0x08);
+    assert_eq!(m.data_bus.read8(0xCEE08), 0xCF);
+    assert_eq!(m.data_bus.read8(0xCEE09), 0xFF);
+}

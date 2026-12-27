@@ -1,14 +1,16 @@
 # QuteBee-Debug PC-9801VX configuration template.
-# Copy to config.toml and fill in your local ROM/disk paths (relative to config.toml or absolute).
+# Copy to config.toml and adjust ROM/disk paths as needed (relative to config.toml or absolute).
+# Uses the bundled clean-room QB-BIOS ROM set (`./qb-bios/`) by default; replace with your own
+# hardware ROM dumps if you need genuine N88-BASIC(86) or strict original-ROM compatibility.
 
 [machine]
 clock_mhz = 10.0
 
 [machine.pc98]
-# bios_rom = "./roms98/bios.rom"
-# itf_rom = "./roms98/itf.rom"
-# font_rom = "./roms98/font.rom"
-# sound_rom = "./roms98/sound.rom"
+bios_rom = "./qb-bios/qb_bios.rom"
+itf_rom = "./qb-bios/qb_itf.rom"
+font_rom = "./qb-bios/qb_font.rom"
+sound_rom = "./qb-bios/qb_sound.rom"
 # sasi_rom = "./roms98/sasi.rom"
 # fd0 = "./disks/boot.fdi"
 # fd1 = ""

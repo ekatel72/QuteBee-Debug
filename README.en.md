@@ -69,13 +69,24 @@
 
 ## Quick Start
 
-### 1. Prepare ROMs & Configuration
+### 1. ROM Files & Configuration (Bundled Default & Optional Hardware ROMs)
 
-NEC PC-9801 ROMs and MS-DOS boot disks are **not** bundled. Supply your own ROM dumps (required: `bios.rom`, `itf.rom`; recommended: `font.rom`; optional: `sound.rom`, `sasi.rom`, `2608_*.wav`) and configure paths in `config.toml`:
+QuteBee-Debug bundles a clean-room alternative ROM set (**QB-BIOS Rom Set**) under `qb-bios/` and configures it as the default in `config.example.toml` (and the GUI auto-detects `qb-bios/` when starting without a `config.toml`), so FreeDOS(98) and patched NEC MS-DOS can boot out of the box without real NEC hardware ROMs.
+
+Proprietary NEC PC-9801 ROMs, SoundFont (`.sf2`) files, and MS-DOS boot disks are **not** bundled. If you need genuine N88-BASIC(86) or strict original-ROM compatibility, you can replace these paths in Settings or `config.toml` with ROM dumps from your own hardware:
+
+| Default File (`qb-bios/`) | Size | Role |
+|---|---|---|
+| `qb_bios.rom` (`bios.rom`) | 96 KB (`0x18000`) | Required (System BIOS) |
+| `qb_itf.rom` (`itf.rom`) | 32 KB (`0x08000`) | Required (ITF ROM) |
+| `qb_font.rom` (`font.rom`) | 288,768 bytes (`0x46800`) | Recommended (required for Japanese glyphs) |
+| `qb_sound.rom` (`sound.rom`) | 16 KB (`0x04000`) | Optional (PC-9801-26K / 86 compatible Sound ROM) |
+| `sasi.rom` *(user-supplied)* | 4 KB (`0x01000`) | Optional (built-in stub used when omitted) |
+| `2608_*.wav` *(user-supplied)* | 6 WAV files | Optional (auto-detected next to `sound_rom` / `bios_rom` for OPNA rhythm) |
 
 ```bash
 cp config.example.toml config.toml
-# Edit bios_rom, itf_rom, font_rom, fd0 / hd0, etc. in config.toml
+# Edit fd0 / hd0 or replace ROM paths in config.toml as needed
 ```
 
 ### 2. Build Rust Artifacts
@@ -156,6 +167,21 @@ PYTHONPATH=python python3 -m qutebee_debug.gdb_rsp --attach tcp://127.0.0.1:5432
 PYTHONPATH=python python3 -m qutebee_debug.mcp_server
 ```
 
+## Patching NEC MS-DOS Images (`tools/qb_dospatch.py`)
+
+Because the bundled clean-room `qb-bios/qb_bios.rom` intentionally omits NEC copyright strings, genuine NEC MS-DOS (`3.10–3.30C`, `3.30D`, `5.00A`, `5.00A-H`) fails its `IO.SYS` machine check on boot. Use `tools/qb_dospatch.py` to create a **non-destructive patched copy** of your own MS-DOS floppy or HDD image (the source image is never modified):
+
+```bash
+# Inspect IO.SYS without modifying anything
+python3 tools/qb_dospatch.py --check path/to/dos.img
+
+# Create a patched copy (source image remains untouched)
+python3 tools/qb_dospatch.py path/to/dos.img -o path/to/dos_patched.img
+```
+
+- **Supported containers**: Raw `.img` (FDD/HDD), Anex86 `.fdi` / `.hdi`, T98-Next `.nhd`, T98 `.thd`, Virtual98 `.vhd`.
+- **Extra options**: `--partition N` selects a FAT volume on multi-partition HDD images; `--force` overwrites an existing `--output` file (refuses to overwrite the input file).
+
 ## Example Scripts (`python/examples/`)
 
 | Script | Description |
@@ -189,7 +215,7 @@ python3 scripts/run_ci_tests.py
 
 ## License & Third-Party Attributions
 
-- **QuteBee-Debug** (Rust crates and Python package) is licensed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**. See [LICENSE](LICENSE) for the full text and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for upstream attributions and dependency notices.
+- **QuteBee-Debug** (Rust crates and Python package) is licensed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**. See [LICENSE](LICENSE) for the full text and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for upstream attributions, dependency notices, and bundled `qb-bios/qb_font.rom` bitmap font licenses (Shinonome and Misaki).
 - **Third-Party DOS Software in Sample Disk Images** (`python/examples/mouse_test.img` and `python/examples/mimpi.img`) is **not** covered by `GPL-2.0-or-later` and remains subject to the respective authors' copyright notices and distribution terms (including non-commercial / free-of-charge restrictions):
   - **LSI C-86 Ver 3.30 Trial Edition (試食版)** (LSI Japan Co., Ltd., [Vector](https://www.vector.co.jp/soft/maker/lsi/se001169.html)) — Used to build the DOS sample executables (`MDEMO.EXE`, `GTEST.EXE`) inside `mouse_test.img`.
   - **Kyodo Seisaku Graphic Library (共同製作 Graphic Library)** (Misick, Priss, Riddle ][ / 謎の二面相, Kem / けむ, [Vector](https://www.vector.co.jp/soft/dos/prog/se008423.html)) — Linked into the DOS sample executables and included inside `mouse_test.img`.

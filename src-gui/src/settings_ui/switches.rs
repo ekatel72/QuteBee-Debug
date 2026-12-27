@@ -128,6 +128,22 @@ impl SettingsUiState {
                     }
                 }
             });
+
+            let msw4 = &mut cfg.machine.pc98.memsw[3];
+            ui.horizontal_wrapped(|ui| {
+                let mut sound_rom = (*msw4 & 0x08) != 0;
+                if ui
+                    .checkbox(&mut sound_rom, tr.sw_msw4_sound_rom)
+                    .on_hover_text(tr.sw_msw4_sound_rom_hover)
+                    .changed()
+                {
+                    if sound_rom {
+                        *msw4 |= 0x08;
+                    } else {
+                        *msw4 &= !0x08;
+                    }
+                }
+            });
         }
         ui.add_space(4.0);
 

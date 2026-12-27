@@ -69,13 +69,24 @@
 
 ## クイックスタート
 
-### 1. ROM・設定ファイルの準備
+### 1. ROM・設定ファイルの準備（同梱代替 ROM セット＆実機 ROM 差し替え）
 
-本リポジトリには PC-9801 ROM や MS-DOS ディスクイメージは同梱されていません。ご自身の環境から用意した ROM（必須: `bios.rom`, `itf.rom`、推奨: `font.rom`、任意: `sound.rom`, `sasi.rom`, `2608_*.wav`）およびブートディスクを設定してください。
+本リポジトリにはクリーンルーム実装の代替 ROM セット（**QB-BIOS Rom Set**）が `qb-bios/` に同梱されており、`config.example.toml` のデフォルトとして設定されています（GUI で `config.toml` 未作成のまま初回起動した場合も `qb-bios/` を自動検出します）。実機 NEC ROM を用意しなくても FreeDOS(98) やパッチ適用済み NEC MS-DOS をすぐに起動できます。
+
+プロプライエタリな実機 NEC PC-9801 ROM や SoundFont (`.sf2`)、MS-DOS ディスクイメージは同梱されていません。実機 N88-BASIC(86) や厳密な実機 ROM 互換性が必要な場合は、設定画面または `config.toml` でご自身の環境から用意した ROM ダンプに差し替えてください。
+
+| デフォルトファイル (`qb-bios/`) | サイズ | 役割 |
+|---|---|---|
+| `qb_bios.rom` (`bios.rom`) | 96 KB (`0x18000`) | 必須（システム BIOS） |
+| `qb_itf.rom` (`itf.rom`) | 32 KB (`0x08000`) | 必須（ITF ROM） |
+| `qb_font.rom` (`font.rom`) | 288,768 バイト (`0x46800`) | 推奨（日本語フォント表示に必要） |
+| `qb_sound.rom` (`sound.rom`) | 16 KB (`0x04000`) | 任意（PC-9801-26K / 86 互換サウンド ROM） |
+| `sasi.rom` *（ユーザー用意）* | 4 KB (`0x01000`) | 任意（省略時は内蔵スタブを使用） |
+| `2608_*.wav` *（ユーザー用意）* | WAV 6 ファイル | 任意（`sound_rom` / `bios_rom` と同フォルダから OPNA リズム音源を自動検出） |
 
 ```bash
 cp config.example.toml config.toml
-# config.toml 内の bios_rom / itf_rom / font_rom / fd0 (または hd0) などを編集
+# 必要に応じて config.toml 内の fd0 / hd0 や実機 ROM パスなどを編集
 ```
 
 ### 2. ビルド（Rust）
@@ -156,6 +167,21 @@ PYTHONPATH=python python3 -m qutebee_debug.gdb_rsp --attach tcp://127.0.0.1:5432
 PYTHONPATH=python python3 -m qutebee_debug.mcp_server
 ```
 
+## NEC MS-DOS イメージへのパッチ適用（`tools/qb_dospatch.py`）
+
+同梱のクリーンルーム `qb-bios/qb_bios.rom` は NEC の著作権文字列を意図的に含まないため、純正 NEC MS-DOS（`3.10–3.30C`、`3.30D`、`5.00A`、`5.00A-H`）は起動時の `IO.SYS` 機種判定チェックで停止します。`tools/qb_dospatch.py` を使うと、元のフロッピー／HDD イメージを変更せずに**非破壊のパッチ済みコピー**を作成できます（元イメージは一切書き換えられません）。
+
+```bash
+# 何も変更せずに IO.SYS の状態を確認
+python3 tools/qb_dospatch.py --check path/to/dos.img
+
+# パッチ済みコピーを作成（元イメージは無変更のまま保持）
+python3 tools/qb_dospatch.py path/to/dos.img -o path/to/dos_patched.img
+```
+
+- **対応コンテナ形式**: ベタイメージ `.img`（FDD/HDD）、Anex86 `.fdi` / `.hdi`、T98-Next `.nhd`、T98 `.thd`、Virtual98 `.vhd`。
+- **主なオプション**: `--partition N` で複数パーティション HDD の対象 FAT ボリュームを選択、`--force` で既存の `--output` ファイルを上書き（入力ファイル自身への上書きは拒否されます）。
+
 ## サンプルスクリプト（`python/examples/`）
 
 | スクリプト | 内容 |
@@ -189,7 +215,7 @@ python3 scripts/run_ci_tests.py
 
 ## ライセンスとサードパーティ表記
 
-- **QuteBee-Debug 本体**（Rust クレートおよび Python パッケージ）は **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)** の下で配布されます。全文は [LICENSE](LICENSE)、クレートおよび参照元の帰属一覧は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を参照してください。
+- **QuteBee-Debug 本体**（Rust クレートおよび Python パッケージ）は **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)** の下で配布されます。全文は [LICENSE](LICENSE)、クレート・参照元および同梱 `qb-bios/qb_font.rom` に含まれるフリーフォント（東雲フォント・美咲フォント）の帰属一覧は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を参照してください。
 - **サンプル用ディスクイメージ内のサードパーティ DOS ソフトウェア**（`python/examples/mouse_test.img` および `python/examples/mimpi.img`）は QuteBee-Debug 本体の `GPL-2.0-or-later` の適用対象外であり、各著作者の著作権および配布条件（無償・非商用頒布限定など）に従います。
   - **LSI C-86 Ver 3.30 試食版**（エル・エス・アイ ジャパン（株）、[Vector](https://www.vector.co.jp/soft/maker/lsi/se001169.html)）— `mouse_test.img` 内サンプルプログラム（`MDEMO.EXE`, `GTEST.EXE`）のビルドに使用
   - **共同製作 Graphic Library**（Misick 氏, Priss 氏, 謎の二面相 氏, けむ(Kem) 氏、[Vector](https://www.vector.co.jp/soft/dos/prog/se008423.html)）— `mouse_test.img` 内のライブラリおよびサンプルプログラムに使用・格納

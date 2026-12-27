@@ -282,6 +282,8 @@ pub struct Texts {
     pub sw_msw3_ndp_v30_hover: &'static str,
     pub sw_msw3_ndp_286: &'static str,
     pub sw_msw3_ndp_286_hover: &'static str,
+    pub sw_msw4_sound_rom: &'static str,
+    pub sw_msw4_sound_rom_hover: &'static str,
     pub dipsw1_bits: [&'static str; 8],
     pub dipsw2_bits: [&'static str; 8],
     pub dipsw3_bits: [&'static str; 8],
@@ -579,6 +581,9 @@ pub const TEXTS_ENG: Texts = Texts {
     sw_msw3_ndp_286: "MSW3 bit4: NDP/FPU (286/386+)",
     sw_msw3_ndp_286_hover:
         "Numeric Data Processor (80287/387) present flag. Keep OFF if game audio breaks.",
+    sw_msw4_sound_rom: "MSW4 bit3: Sound ROM (0xCC000)",
+    sw_msw4_sound_rom_hover:
+        "Enables the PC-9801-26K/86 Sound ROM at 0xCC000 for N88-BASIC(86). Turn OFF if the PC-9801-86 board is disabled.",
     dipsw1_bits: [
         "bit0: Scan freq (0=24kHz Hi-Res / 1=15kHz)",
         "bit1: BASIC / GDC mode (SW1-2)",
@@ -613,7 +618,7 @@ pub const TEXTS_ENG: Texts = Texts {
         "Display / Text scroll / CRT scan",
         "RS-232C speed, parity & stop bits",
         "RAM size & NDP/FPU (bit3:V30, bit4:286+)",
-        "Extended ROM / N88-BASIC options",
+        "Extended ROM / N88-BASIC (bit3: Sound ROM 0xCC000)",
         "Boot device & drive priority",
         "Modem / Hardcopy / Monitor mode",
         "RAM drive / Expansion / Reserved",
@@ -920,6 +925,9 @@ pub const TEXTS_JPN: Texts = Texts {
     sw_msw3_ndp_286: "MSW3 bit4: 数値演算プロセッサ (286/386+)",
     sw_msw3_ndp_286_hover:
         "286/386+ 用 NDP (80287/387) 搭載フラグ。ゲームの音声がおかしい場合は OFF のままにしてください。",
+    sw_msw4_sound_rom: "MSW4 bit3: サウンド ROM (0xCC000)",
+    sw_msw4_sound_rom_hover:
+        "N88-BASIC(86) 向けに 0xCC000 のサウンドボード拡張 ROM を有効化します。PC-9801-86 を無効にする場合は OFF にしてください。",
     dipsw1_bits: [
         "bit0: 水平走査周波数 (0=24kHz 高解像 / 1=15kHz)",
         "bit1: BASIC / GDC モード (SW1-2)",
@@ -954,7 +962,7 @@ pub const TEXTS_JPN: Texts = Texts {
         "画面表示・テキストスクロール・CRT 走査",
         "RS-232C 通信速度・パリティ・ストップビット",
         "RAM 容量・NDP/FPU (bit3:V30, bit4:286+)",
-        "拡張 ROM・N88-BASIC オプション",
+        "拡張 ROM・N88-BASIC (bit3: サウンド ROM 0xCC000)",
         "起動デバイス・ドライブ優先順位",
         "モデム・ハードコピー・モニタモード",
         "RAM ドライブ・拡張・予約領域",
