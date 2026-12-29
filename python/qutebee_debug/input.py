@@ -186,7 +186,7 @@ ASCII_TO_PC98: dict[str, tuple[Key, bool]] = {
     ">": (Key.PERIOD, True),
     "/": (Key.SLASH, False),
     "?": (Key.SLASH, True),
-    "_": (Key.UNDERSCORE, False),
+    "_": (Key.UNDERSCORE, True),
 }
 
 _LETTER_KEYS: dict[str, Key] = {

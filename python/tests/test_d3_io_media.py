@@ -80,7 +80,7 @@ enable_sound86 = true
 
 class TestD3IoMediaAndArchive(unittest.TestCase):
     def test_pc98_jis_ascii_mapping(self) -> None:
-        seq = ascii_to_pc98_sequence("DIR A:\\*.*\r\n")
+        seq = ascii_to_pc98_sequence("DIR A:\\*._*\r\n")
         self.assertEqual(
             seq,
             [
@@ -93,6 +93,7 @@ class TestD3IoMediaAndArchive(unittest.TestCase):
                 (Key.YEN, False),
                 (Key.COLON, True),  # JIS Shift+':' = '*'
                 (Key.PERIOD, False),
+                (Key.UNDERSCORE, True),  # PC-9801 Shift+0x33 = '_'
                 (Key.COLON, True),
                 (Key.RETURN, False),
             ],
