@@ -5,8 +5,9 @@
 #
 # Works on raw disk images (*.img) as created by QuteBee (blank FDD 2HD/2DD/1.44MB
 # and SASI/IDE HDD images) after they have been formatted with PC-98 MS-DOS
-# (FORMAT command inside the emulator), plus common HDD containers (HDI / NHD /
-# THD / VHD of Virtual98).
+# (FORMAT command inside the emulator), plus Anex86 FDD images (*.fdi),
+# D88 / D98 FDD images (*.d88 / *.d98), and common HDD containers
+# (HDI / NHD / THD / VHD of Virtual98).
 #
 # Supported volumes: FAT12 / FAT16 (standard BPB at offset 0x0B written by
 # PC-98 MS-DOS; 256/512/1024/2048 bytes per logical sector, 8.3 Shift-JIS names).
@@ -86,6 +87,17 @@ ATTR_VFAT = 0x0F
 NHD_SIG = b"T98HDDIMAGE.R0\x00"
 VHD_SIG = b"VHD1."
 THD_HEADER_SIZE = 0x100
+FDI_SECTOR_SIZES = (128, 256, 512, 1024, 2048, 4096)
+FDI_PDA_HIGH_NIBBLES = (0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0)
+D88_HEADER_MIN = 0x2A0  # 32B header + 160 * 4B track table (standard 164 = 0x2B0)
+D88_MAX_TRACKS = 164
+D88_SEC_HEADER_SIZE = 16
+D88_DISK_TYPES = {
+    0x00: "2D",
+    0x10: "2DD",
+    0x20: "2HD",
+    0x30: "2HD",
+}
 HDD_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 ERR_NO_VOLUME = 3  # exit code: no MS-DOS volume found (e.g. N88-BASIC(86) disk)
@@ -186,8 +198,93 @@ class Container:
         return self.surfaces * self.sectors * self.sector_size
 
 
-def detect_container(file_len: int, head: bytes) -> Container:
-    # --- HDD container headers -------------------------------------------
+def _looks_like_fdi_header(
+    file_len: int,
+    head: bytes,
+    *,
+    require_known_type: bool,
+) -> Optional[tuple[int, int, int, int, int]]:
+    """Validate an Anex86 FDI 32-byte header.
+
+    Returns (header_size, sector_size, surfaces, sectors, cylinders) on match.
+    """
+    if len(head) < 32:
+        return None
+    dummy, fdd_type, hs, fdd_size, ssz, sec, sur, cyl = struct.unpack_from("<8I", head, 0)
+    if dummy != 0:
+        return None
+    if not (
+        32 <= hs <= file_len
+        and ssz in FDI_SECTOR_SIZES
+        and 0 < sec < 256
+        and sur in (1, 2)
+        and 0 < cyl < 128
+    ):
+        return None
+    body_size = cyl * sur * sec * ssz
+    if hs + body_size > file_len:
+        return None
+    if fdd_size != 0 and hs + fdd_size > file_len:
+        return None
+    if require_known_type:
+        if fdd_type > 0xFF or (fdd_type & 0xF0) not in FDI_PDA_HIGH_NIBBLES:
+            return None
+        if hs + body_size != file_len:
+            return None
+        if fdd_size not in (0, body_size):
+            return None
+    return hs, ssz, sur, sec, cyl
+
+
+def _looks_like_d88_header(file_len: int, head: bytes, *, strict: bool) -> Optional[str]:
+    """Validate the first disk header of a D88/D98 container.
+
+    Returns the media label ('2D' / '2DD' / '2HD') on match, or None.
+    """
+    min_hdr = D88_HEADER_MIN if strict else 0x20
+    if file_len < min_hdr or len(head) < min_hdr:
+        return None
+    wp_raw = head[0x1A]
+    disk_type_raw = head[0x1B]
+    disk_type_hi = disk_type_raw & 0xF0
+    if disk_type_hi not in D88_DISK_TYPES:
+        return None
+    if strict:
+        if wp_raw not in (0x00, 0x10):
+            return None
+        if disk_type_raw not in D88_DISK_TYPES:
+            return None
+        if head[0x11:0x1A] != b"\x00" * 9:
+            return None
+    declared_size = struct.unpack_from("<I", head, 0x1C)[0]
+    if declared_size < min_hdr or declared_size > file_len:
+        return None
+
+    table_limit = min(len(head), declared_size) - 0x20
+    max_slots = min(D88_MAX_TRACKS, table_limit // 4)
+    seen_track = False
+    for i in range(max_slots):
+        if i >= max_slots:
+            break
+        ptr = struct.unpack_from("<I", head, 0x20 + i * 4)[0]
+        if ptr != 0:
+            if ptr < 0x20 or ptr >= declared_size:
+                return None
+            limit_slots = min(D88_MAX_TRACKS, (ptr - 0x20) // 4)
+            if i >= limit_slots:
+                return None
+            if limit_slots < max_slots:
+                max_slots = limit_slots
+            seen_track = True
+    if strict and declared_size > D88_HEADER_MIN and not seen_track:
+        return None
+    return D88_DISK_TYPES[disk_type_hi]
+
+
+def detect_container(file_len: int, head: bytes, suffix: str = "") -> Container:
+    suf = suffix.lower()
+
+    # --- HDD container headers with explicit magic -----------------------
     if head[:15] == NHD_SIG and len(head) >= 0x11E:
         hs, cyl = struct.unpack_from("<II", head, 0x110)
         sur, sec, ssz = struct.unpack_from("<HHH", head, 0x118)
@@ -197,7 +294,31 @@ def detect_container(file_len: int, head: bytes) -> Container:
         sec, sur = head[0x90], head[0x91]
         cyl = struct.unpack_from("<H", head, 0x92)[0]
         return Container("VHD (Virtual98)", 0xDC, ssz, sur, sec, cyl)
-    if len(head) >= 32:
+
+    # --- Anex86 FDI floppy container (must precede HDI for 256/512B FDD) --
+    if suf == ".fdi":
+        fdi = _looks_like_fdi_header(file_len, head, require_known_type=False)
+        if fdi is not None:
+            hs, ssz, sur, sec, cyl = fdi
+            return Container("FDI (Anex86 FDD)", hs, ssz, sur, sec, cyl)
+    elif suf not in (".hdi", ".d88", ".d98"):
+        fdi = _looks_like_fdi_header(file_len, head, require_known_type=True)
+        if fdi is not None:
+            hs, ssz, sur, sec, cyl = fdi
+            return Container("FDI (Anex86 FDD)", hs, ssz, sur, sec, cyl)
+
+    # --- D88 / D98 floppy container --------------------------------------
+    if suf in (".d88", ".d98"):
+        media_label = _looks_like_d88_header(file_len, head, strict=False)
+        if media_label is not None:
+            return Container(f"D88/D98 ({media_label} FDD)", 0, 0, 0, 0, 0)
+    elif suf != ".hdi":
+        media_label = _looks_like_d88_header(file_len, head, strict=True)
+        if media_label is not None:
+            return Container(f"D88/D98 ({media_label} FDD)", 0, 0, 0, 0, 0)
+
+    # --- Anex86 HDI / T98 THD HDD containers -----------------------------
+    if len(head) >= 32 and suf not in (".fdi", ".d88", ".d98"):
         hs = struct.unpack_from("<I", head, 8)[0]
         ssz, sec, sur, cyl = struct.unpack_from("<IIII", head, 16)
         if (
@@ -240,8 +361,315 @@ def detect_container(file_len: int, head: bytes) -> Container:
 
     raise ToolError(
         f"未対応のディスクイメージ形式です (size={fmt_size(file_len)})。\n"
-        "QuteBeeで作成した *.img (FDD / SASI・IDE HDD) か、HDI / NHD / THD / VHD を指定してください。"
+        "QuteBeeで作成した *.img (FDD / SASI・IDE HDD) か、FDI / D88 / D98 / HDI / NHD / THD / VHD を指定してください。"
     )
+
+
+# ---------------------------------------------------------------------------
+# D88 / D98 logical-sector view (in-place read/write over sector headers)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class D88Sector:
+    c: int
+    h: int
+    r: int
+    n: int
+    density: int
+    deleted: int
+    status: int
+    file_offset: int
+    data_size: int
+
+
+class D88DiskView:
+    """File-like flat logical view of a single disk inside a D88/D98 file.
+
+    Maps logical byte offsets directly to each sector's data payload inside
+    the underlying file, preserving all D88/D98 headers, track tables, sector
+    headers, interleave order, and any sibling disks in multi-disk images.
+    """
+
+    def __init__(
+        self,
+        raw_f,
+        disk_index: int,
+        disk_offset: int,
+        declared_size: int,
+        disk_name: str,
+        media_label: str,
+        write_protected: bool,
+        tracks: list[list[D88Sector]],
+    ):
+        self.raw_f = raw_f
+        self.disk_index = disk_index
+        self.disk_offset = disk_offset
+        self.declared_size = declared_size
+        self.disk_name = disk_name
+        self.media_label = media_label
+        self.write_protected = write_protected
+        self._pos = 0
+        self.sector_size = 0
+        self.sectors = 0
+        self.surfaces = 0
+        self.cylinders = 0
+        self.lba_map: dict[int, D88Sector] = {}
+        self.virtual_size = 0
+        self._build_lba_map(tracks)
+
+    @staticmethod
+    def _sector_rank(s: D88Sector) -> tuple[int, int, int]:
+        return (1 if s.deleted == 0 else 0, 1 if (s.density & 0x40) == 0 else 0, 1 if s.status == 0 else 0)
+
+    def _pick_track_sectors(self, secs: list[D88Sector], expected_size: Optional[int] = None) -> dict[int, D88Sector]:
+        chosen: dict[int, D88Sector] = {}
+        for s in secs:
+            if s.r == 0 or s.data_size == 0:
+                continue
+            if expected_size is not None and s.data_size != expected_size:
+                continue
+            prev = chosen.get(s.r)
+            if prev is None or self._sector_rank(s) > self._sector_rank(prev):
+                chosen[s.r] = s
+        return chosen
+
+    def _build_lba_map(self, tracks: list[list[D88Sector]]) -> None:
+        t0 = self._pick_track_sectors(tracks[0]) if tracks else {}
+        boot_sec = t0.get(1)
+        if boot_sec is None:
+            return
+        ssz = boot_sec.data_size
+        t0_same = self._pick_track_sectors(tracks[0], expected_size=ssz)
+        if not t0_same:
+            return
+        spt = max(t0_same.keys())
+        non_empty = [t for t, secs in enumerate(tracks) if secs]
+        if not non_empty:
+            return
+        has_odd = any(t & 1 for t in non_empty)
+        if has_odd:
+            surfaces = 2
+            track_step = 1
+            max_t = non_empty[-1]
+            cylinders = (max_t // 2) + 1
+            num_logical_tracks = cylinders * 2
+        elif len(non_empty) > 1:
+            surfaces = 1
+            track_step = 2
+            max_t = non_empty[-1]
+            cylinders = (max_t // 2) + 1
+            num_logical_tracks = cylinders
+        else:
+            surfaces = 1
+            track_step = 1
+            cylinders = 1
+            num_logical_tracks = 1
+
+        lba_map: dict[int, D88Sector] = {}
+        for lt in range(num_logical_tracks):
+            pt = lt * track_step
+            if pt >= len(tracks) or not tracks[pt]:
+                continue
+            tmap = self._pick_track_sectors(tracks[pt], expected_size=ssz)
+            for r in range(1, spt + 1):
+                sec = tmap.get(r)
+                if sec is not None:
+                    lba_map[lt * spt + (r - 1)] = sec
+
+        self.sector_size = ssz
+        self.sectors = spt
+        self.surfaces = surfaces
+        self.cylinders = cylinders
+        self.lba_map = lba_map
+        self.virtual_size = num_logical_tracks * spt * ssz
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            new_pos = offset
+        elif whence == os.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == os.SEEK_END:
+            new_pos = self.virtual_size + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        if new_pos < 0:
+            raise ValueError("negative seek position")
+        self._pos = new_pos
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self.sector_size == 0 or self.virtual_size == 0:
+            return b""
+        if size < 0:
+            size = max(0, self.virtual_size - self._pos)
+        if size == 0 or self._pos >= self.virtual_size:
+            return b""
+        end = min(self._pos + size, self.virtual_size)
+        out = bytearray()
+        while self._pos < end:
+            lba = self._pos // self.sector_size
+            intra = self._pos % self.sector_size
+            take = min(end - self._pos, self.sector_size - intra)
+            sec = self.lba_map.get(lba)
+            if sec is not None:
+                self.raw_f.seek(sec.file_offset + intra)
+                chunk = self.raw_f.read(take)
+                if len(chunk) < take:
+                    chunk = chunk + b"\x00" * (take - len(chunk))
+            else:
+                chunk = b"\x00" * take
+            out += chunk
+            self._pos += take
+        return bytes(out)
+
+    def write(self, data) -> int:
+        if not self.writable():
+            raise ToolError("このD88/D98ディスクは書き込みできません (ライトプロテクトまたは読み取り専用)")
+        mv = memoryview(data).cast("B")
+        total = len(mv)
+        if total == 0:
+            return 0
+        if self.sector_size == 0 or self._pos + total > self.virtual_size:
+            raise ToolError("D88/D98イメージの範囲外に書き込もうとしました")
+        first_lba = self._pos // self.sector_size
+        last_lba = (self._pos + total - 1) // self.sector_size
+        for lba in range(first_lba, last_lba + 1):
+            if lba not in self.lba_map:
+                trk = lba // self.sectors
+                sec_r = (lba % self.sectors) + 1
+                raise ToolError(
+                    f"D88/D98イメージの対象セクタが未フォーマットのため書き込めません (track={trk}, R={sec_r})"
+                )
+        written = 0
+        while written < total:
+            lba = self._pos // self.sector_size
+            intra = self._pos % self.sector_size
+            take = min(total - written, self.sector_size - intra)
+            sec = self.lba_map[lba]
+            self.raw_f.seek(sec.file_offset + intra)
+            self.raw_f.write(mv[written : written + take])
+            self._pos += take
+            written += take
+        return total
+
+    def writable(self) -> bool:
+        return self.raw_f.writable() and not self.write_protected
+
+    def flush(self) -> None:
+        self.raw_f.flush()
+
+    def fileno(self) -> int:
+        return self.raw_f.fileno()
+
+    def close(self) -> None:
+        self.raw_f.close()
+
+
+def _parse_d88_disks(f, file_len: int, suffix: str) -> list[D88DiskView]:
+    """Parse one or more concatenated D88/D98 disks from an open file."""
+    strict = suffix.lower() not in (".d88", ".d98")
+    min_hdr = D88_HEADER_MIN if strict else 0x20
+    disks: list[D88DiskView] = []
+    pos = 0
+    disk_idx = 0
+    while pos + min_hdr <= file_len:
+        f.seek(pos)
+        hdr32 = f.read(0x20)
+        if len(hdr32) < 0x20:
+            break
+        disk_name = sjis_decode(hdr32[0:17].split(b"\x00", 1)[0]).rstrip(" ")
+        wp_raw = hdr32[0x1A]
+        disk_type_raw = hdr32[0x1B]
+        disk_type_hi = disk_type_raw & 0xF0
+        if disk_type_hi not in D88_DISK_TYPES:
+            break
+        if strict and (
+            wp_raw not in (0x00, 0x10)
+            or disk_type_raw not in D88_DISK_TYPES
+            or hdr32[0x11:0x1A] != b"\x00" * 9
+        ):
+            break
+        declared_size = struct.unpack_from("<I", hdr32, 0x1C)[0]
+        if declared_size < min_hdr or pos + declared_size > file_len:
+            break
+
+        table_len = min(D88_MAX_TRACKS * 4, declared_size - 0x20)
+        table_bytes = f.read(table_len)
+        max_slots = min(D88_MAX_TRACKS, len(table_bytes) // 4)
+        track_offsets = [0] * D88_MAX_TRACKS
+        valid_table = True
+        for i in range(max_slots):
+            if i >= max_slots:
+                break
+            ptr = struct.unpack_from("<I", table_bytes, i * 4)[0]
+            if ptr != 0:
+                if ptr < 0x20 or ptr >= declared_size:
+                    valid_table = False
+                    break
+                limit_slots = min(D88_MAX_TRACKS, (ptr - 0x20) // 4)
+                if i >= limit_slots:
+                    valid_table = False
+                    break
+                if limit_slots < max_slots:
+                    max_slots = limit_slots
+            track_offsets[i] = ptr
+        if not valid_table:
+            break
+
+        tracks: list[list[D88Sector]] = [[] for _ in range(D88_MAX_TRACKS)]
+        non_zero = [o for o in track_offsets if o != 0]
+        for t in range(D88_MAX_TRACKS):
+            start = track_offsets[t]
+            if start == 0:
+                continue
+            end = declared_size
+            for other in non_zero:
+                if start < other < end:
+                    end = other
+            cur = start
+            sec_idx = 0
+            while cur + D88_SEC_HEADER_SIZE <= end and sec_idx < 64:
+                f.seek(pos + cur)
+                sh = f.read(D88_SEC_HEADER_SIZE)
+                if len(sh) < D88_SEC_HEADER_SIZE:
+                    break
+                c, h, r, n = sh[0], sh[1], sh[2], sh[3]
+                num_sectors = struct.unpack_from("<H", sh, 4)[0]
+                density, deleted, status = sh[6], sh[7], sh[8]
+                data_size = struct.unpack_from("<H", sh, 14)[0]
+                data_offset = cur + D88_SEC_HEADER_SIZE
+                if data_offset + data_size > end:
+                    break
+                tracks[t].append(
+                    D88Sector(c, h, r, n, density, deleted, status, pos + data_offset, data_size)
+                )
+                cur = data_offset + data_size
+                sec_idx += 1
+                if num_sectors > 0 and sec_idx >= num_sectors:
+                    break
+
+        disks.append(
+            D88DiskView(
+                raw_f=f,
+                disk_index=disk_idx,
+                disk_offset=pos,
+                declared_size=declared_size,
+                disk_name=disk_name,
+                media_label=D88_DISK_TYPES[disk_type_hi],
+                write_protected=bool(wp_raw & 0x10),
+                tracks=tracks,
+            )
+        )
+        pos += declared_size
+        disk_idx += 1
+
+    if strict and pos != file_len:
+        return []
+    return disks
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +1009,8 @@ class Volume:
     # -- writing -------------------------------------------------------------
 
     def _alloc_clusters(self, count: int) -> list[int]:
+        if count <= 0:
+            return []
         free = self.free_clusters()
         if count > free:
             raise ToolError(
@@ -828,8 +1258,9 @@ class Volume:
         if e.is_dir:
             if self.list_dir(e.cluster):
                 raise ToolError("ディレクトリが空ではありません")
-        else:
+        if e.cluster >= 2:
             self._free_chain(e.cluster)
+            self.flush_fat()
         writer = self._reuse_slot(e)
         writer(b"\xe5" + b"\x00" * 31)
 
@@ -846,6 +1277,7 @@ class VolumeInfo:
     part_index: Optional[int]
     part_name: str
     part_mid: int
+    disk_desc: str = ""
 
 
 def open_image(path: str) -> tuple[object, Container, int, list[VolumeInfo], list[PartitionEntry]]:
@@ -858,24 +1290,76 @@ def open_image(path: str) -> tuple[object, Container, int, list[VolumeInfo], lis
         raise ToolError("イメージのサイズが0バイトです。QuteBeeで正しく作成されているか確認してください。")
     f = open(path, "r+b" if os.access(path, os.W_OK) else "rb")
     head = f.read(4096)
+    suffix = os.path.splitext(path)[1]
     try:
-        cont = detect_container(file_len, head)
+        cont = detect_container(file_len, head, suffix)
     except ToolError:
         f.close()
         raise
 
-    def try_volume(base: int) -> Optional[Volume]:
+    def try_volume(base: int, io_obj=f, max_len: int = file_len) -> Optional[Volume]:
         vol = None
         try:
-            vol = Volume(f, path, cont, base)
+            vol = Volume(io_obj, path, cont, base)
         except NoVolumeError:
             return None
-        if vol.volume_end > file_len:
+        if vol.volume_end > max_len:
             return None  # volume claims more space than the image provides
         return vol
 
     volumes: list[VolumeInfo] = []
     parts: list[PartitionEntry] = []
+
+    if cont.label.startswith("D88/D98"):
+        disks = _parse_d88_disks(f, file_len, suffix)
+        if not disks:
+            f.close()
+            raise ToolError("D88/D98ヘッダの解析に失敗しました (イメージが壊れている可能性があります)")
+        if len(disks) == 1:
+            d0 = disks[0]
+            cont = Container(
+                f"D88/D98 ({d0.media_label} FDD)",
+                0,
+                d0.sector_size,
+                d0.surfaces,
+                d0.sectors,
+                d0.cylinders,
+            )
+        else:
+            cont = Container(f"D88/D98 ({len(disks)}ディスク FDD)", 0, 0, 0, 0, 0)
+        for disk in disks:
+            if disk.virtual_size == 0:
+                continue
+            vol = try_volume(0, io_obj=disk, max_len=disk.virtual_size)
+            if vol is None:
+                continue
+            tags = [disk.media_label]
+            if disk.cylinders:
+                tags.append(f"C{disk.cylinders}xH{disk.surfaces}xS{disk.sectors}x{disk.sector_size}B")
+            if disk.write_protected:
+                tags.append("ライトプロテクト")
+            name_part = f"{disk.disk_name!r} " if disk.disk_name else ""
+            if len(disks) > 1:
+                disk_desc = f"Disk {disk.disk_index} {name_part}({', '.join(tags)})"
+                part_label = disk.disk_name or f"Disk {disk.disk_index}"
+            else:
+                disk_desc = f"{name_part}({', '.join(tags)})" if (disk.disk_name or disk.write_protected) else ""
+                part_label = disk.disk_name
+            volumes.append(
+                VolumeInfo(vol, disk.disk_offset, disk.disk_index if len(disks) > 1 else None, part_label, 0, disk_desc)
+            )
+        if not volumes:
+            f.close()
+            raise NoVolumeError(
+                "MS-DOS(FAT)ボリュームが見つかりませんでした。\n"
+                "このディスクは以下のいずれかの可能性があります:\n"
+                "  - N88-BASIC(86)でフォーマットされたディスク (対象外)\n"
+                "  - ゲーム独自形式のディスク (対象外)\n"
+                "  - まだフォーマットされていないブランクイメージ\n"
+                "    (QuteBee上でPC-98 MS-DOSのFORMATコマンドを実行してください)"
+            )
+        return f, cont, file_len, volumes, parts
+
     is_floppy = "FDD" in cont.label
 
     if is_floppy:
@@ -1010,7 +1494,9 @@ def cmd_info(args) -> int:
                 f"空き={fmt_size(vol.free_clusters() * vol.sectors_per_cluster * vol.bytes_per_sector)}"
             )
             print(f"      ルート: ファイル{files}件 / ディレクトリ{dirs}件")
-            if v.part_name:
+            if v.disk_desc:
+                print(f"      ディスク: {v.disk_desc}")
+            elif v.part_name:
                 print(f"      パーティション名: {v.part_name!r} (mid=0x{v.part_mid:02X})")
         return 0
     finally:
@@ -1165,6 +1651,10 @@ def cmd_put(args) -> int:
             raise ToolError(
                 "イメージが読み取り専用で開かれています (書き込み権限を確認してください)"
             )
+        if not vol.f.writable():
+            raise ToolError(
+                "このD88/D98ディスクはライトプロテクトされています (書き込みできません)"
+            )
         dest_dir = args.dir or "\\"
         try:
             return _put_impl(args, f, vol, dest_dir)
@@ -1270,9 +1760,9 @@ def _put_impl(args, f, vol: Volume, dest_dir: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="pc98dos.py",
-        description="PC-98 MS-DOS ディスクイメージ (*.img) 用ファイル転送CLIツール",
+        description="PC-98 MS-DOS ディスクイメージ (*.img / *.fdi / *.d88 / *.d98 等) 用ファイル転送CLIツール",
         epilog=(
-            "対象: QuteBeeで作成したFDD(2HD/2DD/1.44MB)・SASI/IDE HDDのrawイメージ、および HDI/NHD/THD/VHD。\n"
+            "対象: QuteBeeで作成したFDD(2HD/2DD/1.44MB)・SASI/IDE HDDのrawイメージ、および FDI/D88/D98/HDI/NHD/THD/VHD。\n"
             "N88-BASIC(86)形式・ゲーム独自形式のディスクは対象外です。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1280,8 +1770,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(sp):
-        sp.add_argument("image", help="ディスクイメージファイル (*.img など)")
-        sp.add_argument("-p", "--partition", type=int, default=None, help="ボリューム番号 (HDDで複数ボリューム時)")
+        sp.add_argument("image", help="ディスクイメージファイル (*.img / *.fdi / *.d88 / *.d98 など)")
+        sp.add_argument("-p", "--partition", type=int, default=None, help="ボリューム番号 (HDD複数パーティション / D88マルチディスク時)")
 
     sp = sub.add_parser("info", help="イメージとボリュームの情報を表示")
     common(sp)
