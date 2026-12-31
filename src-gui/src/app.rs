@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::async_dialog::{
-    apply_open_dialog_filters, apply_save_dialog_filters, PendingFileDialog,
+    apply_open_dialog_filters, apply_save_dialog_filters, existing_parent_dialog_dir,
+    normalize_dialog_dir, PendingFileDialog,
 };
 use crate::cli::CliOptions;
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR};
@@ -25,7 +26,9 @@ use crate::ipc_server::IpcServerHandle;
 use crate::settings_ui::{SettingsUiState, FDD_DIALOG_EXTENSIONS};
 use crate::soft_keyboard::SoftKeyboardState;
 use eframe::egui;
-use qutebee_core::emu_api::{load_sf2_file, DiagnosticCapture, LoadedSoundFont, ResetKind};
+use qutebee_core::emu_api::{
+    load_sf2_file, DiagnosticCapture, FddDriveStatus, LoadedSoundFont, ResetKind,
+};
 use qutebee_core::speed_control::clamp_clock_mhz;
 use qutebee_core::sync_state::EmuInputEvent;
 use std::fs;
@@ -667,13 +670,7 @@ impl QuteBeeApp {
         let lang = self.lang();
         let tr = texts(lang);
         let status = runner.status_snapshot();
-        let initial_dir: Option<PathBuf> = status
-            .fdd
-            .get(drive)
-            .and_then(|d| d.path.as_ref())
-            .or_else(|| status.fdd.iter().find_map(|d| d.path.as_ref()))
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf());
+        let initial_dir = resolve_runtime_fdd_initial_dir(&status.fdd, drive);
 
         let mut dialog = apply_open_dialog_filters(
             rfd::AsyncFileDialog::new().set_title(fmt_fdd_open_title(lang, drive)),
@@ -682,9 +679,7 @@ impl QuteBeeApp {
             tr.filter_all_files,
         );
         if let Some(dir) = initial_dir {
-            if dir.is_dir() {
-                dialog = dialog.set_directory(dir);
-            }
+            dialog = dialog.set_directory(dir);
         }
 
         self.pending_fdd_dialog.start_pick(ctx, drive, dialog);
@@ -703,7 +698,6 @@ impl QuteBeeApp {
             DiagnosticFormat::Text => (tr.diag_save_dialog_title_text, tr.filter_text_files),
             DiagnosticFormat::Json => (tr.diag_save_dialog_title_json, tr.filter_json_files),
         };
-        let default_dir = ConfigStore::config_base_dir(&self.config_path);
         let mut dialog = apply_save_dialog_filters(
             rfd::AsyncFileDialog::new()
                 .set_title(title)
@@ -712,8 +706,8 @@ impl QuteBeeApp {
             &[fmt.extension()],
             Some(tr.filter_all_files),
         );
-        if default_dir.is_dir() {
-            dialog = dialog.set_directory(default_dir);
+        if let Some(dir) = normalize_dialog_dir(&ConfigStore::config_base_dir(&self.config_path)) {
+            dialog = dialog.set_directory(dir);
         }
         self.pending_diag_dialog.start_save(ctx, fmt, dialog);
     }
@@ -1316,5 +1310,88 @@ impl eframe::App for QuteBeeApp {
         self.pending_diag_dialog.clear();
         self.pending_diag_capture = None;
         self.stop_emulator_and_ipc();
+    }
+}
+
+fn resolve_runtime_fdd_initial_dir(fdd: &[FddDriveStatus], drive: usize) -> Option<PathBuf> {
+    fdd.get(drive)
+        .and_then(|d| d.path.as_deref())
+        .and_then(existing_parent_dialog_dir)
+        .or_else(|| {
+            fdd.iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != drive)
+                .find_map(|(_, d)| d.path.as_deref().and_then(existing_parent_dialog_dir))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qutebee_core::types::generate_temp_path_in;
+
+    fn fdd_with_path(path: Option<PathBuf>) -> FddDriveStatus {
+        FddDriveStatus {
+            inserted: path.is_some(),
+            path,
+            ..FddDriveStatus::default()
+        }
+    }
+
+    #[test]
+    fn runtime_fdd_initial_dir_uses_other_drive_when_target_is_empty_or_invalid() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "runtime_fdd_dir");
+        let dir_a = root.join("set_a");
+        let dir_b = root.join("set_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let canon_a = normalize_dialog_dir(&dir_a).unwrap();
+        let canon_b = normalize_dialog_dir(&dir_b).unwrap();
+
+        // FDD1 mounted, FDD2 empty -> opening FDD2 uses FDD1's directory.
+        let status = [
+            fdd_with_path(Some(root.join(".").join("set_a").join("disk1.fdi"))),
+            fdd_with_path(None),
+        ];
+        assert_eq!(
+            resolve_runtime_fdd_initial_dir(&status, 1),
+            Some(canon_a.clone())
+        );
+
+        // FDD2 mounted, FDD1 empty -> opening FDD1 uses FDD2's directory.
+        let status = [
+            fdd_with_path(None),
+            fdd_with_path(Some(dir_b.join("disk2.fdi"))),
+        ];
+        assert_eq!(
+            resolve_runtime_fdd_initial_dir(&status, 0),
+            Some(canon_b.clone())
+        );
+
+        // Both mounted -> each drive uses its own directory.
+        let status = [
+            fdd_with_path(Some(dir_a.join("disk1.fdi"))),
+            fdd_with_path(Some(dir_b.join("disk2.fdi"))),
+        ];
+        assert_eq!(resolve_runtime_fdd_initial_dir(&status, 0), Some(canon_a));
+        assert_eq!(
+            resolve_runtime_fdd_initial_dir(&status, 1),
+            Some(canon_b.clone())
+        );
+
+        // Target drive has missing parent directory -> falls back to other drive's directory.
+        let status = [
+            fdd_with_path(Some(root.join("missing").join("ghost.fdi"))),
+            fdd_with_path(Some(dir_b.join("disk2.fdi"))),
+        ];
+        assert_eq!(resolve_runtime_fdd_initial_dir(&status, 0), Some(canon_b));
+
+        // Neither drive mounted -> None.
+        let status = [fdd_with_path(None), fdd_with_path(None)];
+        assert_eq!(resolve_runtime_fdd_initial_dir(&status, 0), None);
+        assert_eq!(resolve_runtime_fdd_initial_dir(&status, 1), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

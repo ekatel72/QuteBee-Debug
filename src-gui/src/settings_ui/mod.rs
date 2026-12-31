@@ -6,7 +6,9 @@ mod sound;
 mod switches;
 mod system;
 
-use crate::async_dialog::{apply_open_dialog_filters, PendingFileDialog};
+use crate::async_dialog::{
+    apply_open_dialog_filters, existing_parent_dialog_dir, normalize_dialog_dir, PendingFileDialog,
+};
 use crate::color_map::{STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::i18n::{
@@ -132,6 +134,7 @@ impl SettingsUiState {
         config_path: &Path,
         label: &str,
         slot: &mut Option<String>,
+        fallback_entry: Option<&str>,
         target: SettingsDialogTarget,
         dialog_title: &str,
         filter_name: &str,
@@ -189,13 +192,9 @@ impl SettingsUiState {
                     extensions,
                     tr.filter_all_files,
                 );
-                let initial_dir = slot
-                    .as_deref()
-                    .map(|s| ConfigStore::resolve_entry_path(config_path, s))
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .filter(|d| d.is_dir())
-                    .unwrap_or_else(|| ConfigStore::config_base_dir(config_path));
-                if initial_dir.is_dir() {
+                if let Some(initial_dir) =
+                    resolve_path_row_initial_dir(config_path, slot.as_deref(), fallback_entry)
+                {
                     dialog = dialog.set_directory(initial_dir);
                 }
                 self.pending_dialog.start_pick(ui.ctx(), target, dialog);
@@ -335,5 +334,85 @@ impl Default for SettingsUiState {
             base_keymap_cache: None,
             pending_dialog: PendingFileDialog::new(),
         }
+    }
+}
+
+pub(super) fn resolve_entry_dialog_dir(config_path: &Path, entry: Option<&str>) -> Option<PathBuf> {
+    let trimmed = entry.map(str::trim).filter(|s| !s.is_empty())?;
+    let resolved = ConfigStore::resolve_entry_path(config_path, trimmed);
+    existing_parent_dialog_dir(&resolved)
+}
+
+fn resolve_path_row_initial_dir(
+    config_path: &Path,
+    slot: Option<&str>,
+    fallback_entry: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_entry_dialog_dir(config_path, slot)
+        .or_else(|| resolve_entry_dialog_dir(config_path, fallback_entry))
+        .or_else(|| normalize_dialog_dir(&ConfigStore::config_base_dir(config_path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qutebee_core::types::generate_temp_path_in;
+    use std::fs;
+
+    #[test]
+    fn path_row_initial_dir_falls_back_to_other_fdd_before_config_dir() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "settings_fdd_dir");
+        let dir_a = root.join("disks_a");
+        let dir_b = root.join("disks_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let config_path = root.join("config.toml");
+        let fd0_rel = "./disks_a/disk1.fdi";
+        let fd1_abs = dir_b.join("disk2.fdi").to_string_lossy().into_owned();
+
+        let canon_root = normalize_dialog_dir(&root).unwrap();
+        let canon_a = normalize_dialog_dir(&dir_a).unwrap();
+        let canon_b = normalize_dialog_dir(&dir_b).unwrap();
+
+        // FDD1 set, FDD2 empty -> browsing FDD2 opens FDD1's directory.
+        assert_eq!(
+            resolve_path_row_initial_dir(&config_path, None, Some(fd0_rel)),
+            Some(canon_a.clone())
+        );
+
+        // FDD2 set, FDD1 empty/whitespace -> browsing FDD1 opens FDD2's directory.
+        assert_eq!(
+            resolve_path_row_initial_dir(&config_path, Some("   "), Some(&fd1_abs)),
+            Some(canon_b.clone())
+        );
+
+        // Both set -> each drive keeps its own directory.
+        assert_eq!(
+            resolve_path_row_initial_dir(&config_path, Some(fd0_rel), Some(&fd1_abs)),
+            Some(canon_a.clone())
+        );
+        assert_eq!(
+            resolve_path_row_initial_dir(&config_path, Some(&fd1_abs), Some(fd0_rel)),
+            Some(canon_b.clone())
+        );
+
+        // Own slot points to nonexistent directory -> falls back to other drive's directory.
+        assert_eq!(
+            resolve_path_row_initial_dir(
+                &config_path,
+                Some("./missing_dir/ghost.fdi"),
+                Some(fd0_rel),
+            ),
+            Some(canon_a)
+        );
+
+        // Neither drive set -> falls back to config base directory.
+        assert_eq!(
+            resolve_path_row_initial_dir(&config_path, None, None),
+            Some(canon_root)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

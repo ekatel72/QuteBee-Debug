@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use eframe::egui;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -20,6 +21,41 @@ impl Wake for RepaintWaker {
 }
 
 type DialogFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>;
+
+/// Normalizes an existing directory path into a clean absolute `PathBuf` suitable for
+/// `rfd::AsyncFileDialog::set_directory` across macOS, Linux, and Windows.
+///
+/// - On Unix/macOS, `fs::canonicalize` resolves relative paths and `.` / `..` components
+///   that `NSOpenPanel::setDirectoryURL:` can otherwise reject or ignore.
+/// - On Windows, `std::path::absolute` resolves relative paths and `.` / `..` without
+///   introducing the `\\?\` verbatim prefix that `IFileDialog` does not accept.
+pub fn normalize_dialog_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    let normalized = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(not(windows))]
+    let normalized = fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    normalized.is_dir().then_some(normalized)
+}
+
+/// Returns the normalized parent directory of a file path, or `None` if the parent
+/// does not exist as a directory.
+pub fn existing_parent_dialog_dir(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
+    };
+    let parent = abs.parent()?;
+    normalize_dialog_dir(parent)
+}
 
 /// Applies file-type filters to an open dialog.
 ///
@@ -153,5 +189,52 @@ impl<T> PendingFileDialog<T> {
                 self.active = Some((tag, fut));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qutebee_core::types::generate_temp_path_in;
+
+    #[test]
+    fn normalize_dialog_dir_handles_valid_dot_and_missing_dirs() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "dialog_norm");
+        let sub = root.join("disks");
+        fs::create_dir_all(&sub).unwrap();
+
+        let with_dot = root.join(".").join("disks");
+        let normalized = normalize_dialog_dir(&with_dot).expect("existing dir should normalize");
+        assert!(normalized.is_absolute());
+        assert_eq!(normalized, normalize_dialog_dir(&sub).unwrap());
+
+        assert_eq!(normalize_dialog_dir(Path::new("")), None);
+        assert_eq!(normalize_dialog_dir(&root.join("missing")), None);
+
+        let file_path = sub.join("disk.fdi");
+        fs::write(&file_path, b"test").unwrap();
+        assert_eq!(normalize_dialog_dir(&file_path), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_parent_dialog_dir_extracts_and_validates_parent() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "dialog_parent");
+        let sub = root.join("game");
+        fs::create_dir_all(&sub).unwrap();
+
+        let expected = normalize_dialog_dir(&sub).unwrap();
+        let file_with_dot = root.join(".").join("game").join("disk1.fdi");
+        assert_eq!(
+            existing_parent_dialog_dir(&file_with_dot),
+            Some(expected.clone())
+        );
+
+        let missing_dir_file = root.join("nonexistent").join("disk1.fdi");
+        assert_eq!(existing_parent_dialog_dir(&missing_dir_file), None);
+        assert_eq!(existing_parent_dialog_dir(Path::new("")), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

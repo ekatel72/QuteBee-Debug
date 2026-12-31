@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use super::{SettingsDialogTarget, SettingsUiState};
-use crate::async_dialog::apply_open_dialog_filters;
+use super::{resolve_entry_dialog_dir, SettingsDialogTarget, SettingsUiState};
+use crate::async_dialog::{apply_open_dialog_filters, normalize_dialog_dir};
 use crate::color_map::{INACTIVE_HINT_GRAY, RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
 use crate::config::{ConfigStore, EditableConfig};
 use crate::i18n::{
@@ -13,7 +13,7 @@ use qutebee_core::emu_api::{probe_sf2_file, AudioVolumeConfig};
 use qutebee_core::types::{
     normalize_mpu98ii_irq, normalize_mpu98ii_port, PC98_MPU98II_IRQS, PC98_MPU98II_PORTS,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SOUND86_IRQS: &[u8] = &[3, 10, 12, 13];
 const SF2_DIALOG_EXTENSIONS: &[&str] = &["sf2", "SF2"];
@@ -196,16 +196,7 @@ impl SettingsUiState {
                     SF2_DIALOG_EXTENSIONS,
                     tr.filter_all_files,
                 );
-                let default_sf2_dir =
-                    ConfigStore::config_base_dir(config_path).join("bin98/sound_font2");
-                let initial_dir = slot
-                    .as_deref()
-                    .map(|s| ConfigStore::resolve_entry_path(config_path, s))
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .filter(|d| d.is_dir())
-                    .or_else(|| default_sf2_dir.is_dir().then_some(default_sf2_dir))
-                    .unwrap_or_else(|| ConfigStore::config_base_dir(config_path));
-                if initial_dir.is_dir() {
+                if let Some(initial_dir) = resolve_sf2_initial_dir(config_path, slot.as_deref()) {
                     dialog = dialog.set_directory(initial_dir);
                 }
                 self.pending_dialog
@@ -270,5 +261,59 @@ impl SettingsUiState {
             *value = pct / 100.0;
         }
         ui.end_row();
+    }
+}
+
+fn resolve_sf2_initial_dir(config_path: &Path, slot: Option<&str>) -> Option<PathBuf> {
+    let base_dir = ConfigStore::config_base_dir(config_path);
+    let default_sf2_dir = base_dir.join("bin98/sound_font2");
+    resolve_entry_dialog_dir(config_path, slot)
+        .or_else(|| normalize_dialog_dir(&default_sf2_dir))
+        .or_else(|| normalize_dialog_dir(&base_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qutebee_core::types::generate_temp_path_in;
+    use std::fs;
+
+    #[test]
+    fn sf2_initial_dir_trims_whitespace_and_prefers_slot_then_default_sf2_then_config_dir() {
+        let root = generate_temp_path_in(&std::env::temp_dir(), "settings_sf2_dir");
+        let custom_dir = root.join("custom_sf2");
+        let default_sf2_dir = root.join("bin98/sound_font2");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let config_path = root.join("config.toml");
+
+        let canon_root = normalize_dialog_dir(&root).unwrap();
+        let canon_custom = normalize_dialog_dir(&custom_dir).unwrap();
+
+        // Whitespace-only slot without bin98/sound_font2 falls back to config_base_dir
+        // (not config_base_dir's parent).
+        assert_eq!(
+            resolve_sf2_initial_dir(&config_path, Some("   ")),
+            Some(canon_root)
+        );
+
+        // Once bin98/sound_font2 exists, empty/whitespace slot prefers it.
+        fs::create_dir_all(&default_sf2_dir).unwrap();
+        let canon_default_sf2 = normalize_dialog_dir(&default_sf2_dir).unwrap();
+        assert_eq!(
+            resolve_sf2_initial_dir(&config_path, Some("  ")),
+            Some(canon_default_sf2.clone())
+        );
+        assert_eq!(
+            resolve_sf2_initial_dir(&config_path, None),
+            Some(canon_default_sf2)
+        );
+
+        // Valid configured SF2 slot takes highest priority.
+        assert_eq!(
+            resolve_sf2_initial_dir(&config_path, Some("./custom_sf2/gm.sf2")),
+            Some(canon_custom)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

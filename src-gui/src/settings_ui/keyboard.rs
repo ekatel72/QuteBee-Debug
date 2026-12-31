@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::{SettingsDialogTarget, SettingsUiState};
-use crate::async_dialog::{apply_open_dialog_filters, apply_save_dialog_filters};
+use crate::async_dialog::{
+    apply_open_dialog_filters, apply_save_dialog_filters, normalize_dialog_dir,
+};
 use crate::color_map::{
     CAPTURE_PROMPT_AMBER, CUSTOM_BINDING_BLUE, DUPLICATE_KEYMAP_WARNING, STATUS_ERROR, STATUS_OK,
 };
@@ -85,8 +87,8 @@ impl SettingsUiState {
                     KEYMAP_DIALOG_EXTENSIONS,
                     tr.filter_all_files,
                 );
-                let dir = ConfigStore::config_base_dir(config_path);
-                if dir.is_dir() {
+                if let Some(dir) = normalize_dialog_dir(&ConfigStore::config_base_dir(config_path))
+                {
                     dialog = dialog.set_directory(dir);
                 }
                 self.pending_dialog
@@ -106,8 +108,8 @@ impl SettingsUiState {
                     KEYMAP_DIALOG_EXTENSIONS,
                     Some(tr.filter_all_files),
                 );
-                let dir = ConfigStore::config_base_dir(config_path);
-                if dir.is_dir() {
+                if let Some(dir) = normalize_dialog_dir(&ConfigStore::config_base_dir(config_path))
+                {
                     dialog = dialog.set_directory(dir);
                 }
                 self.pending_dialog

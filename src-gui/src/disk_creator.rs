@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use crate::async_dialog::{apply_save_dialog_filters, PendingFileDialog};
+use crate::async_dialog::{apply_save_dialog_filters, normalize_dialog_dir, PendingFileDialog};
 use crate::color_map::{RESTART_REQUIRED_WARNING, STATUS_ERROR, STATUS_OK};
 use crate::i18n::{
     fmt_disk_create_failed, fmt_disk_created, fmt_disk_fill_label, fmt_disk_geometry,
@@ -252,8 +252,8 @@ impl DiskCreatorDialog {
                             &["img", "IMG"],
                             None,
                         );
-                        if default_dir.is_dir() {
-                            dialog = dialog.set_directory(default_dir);
+                        if let Some(dir) = normalize_dialog_dir(default_dir) {
+                            dialog = dialog.set_directory(dir);
                         }
                         self.pending_save
                             .start_save(ctx, (kind, self.fill, mount), dialog);
